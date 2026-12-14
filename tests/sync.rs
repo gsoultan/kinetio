@@ -154,3 +154,53 @@ fn mpsc_dropping_receiver_drops_values_and_frees_senders() {
     });
     assert_eq!(n.load(Ordering::SeqCst), 3);
 }
+
+/// A tiny ring keeps both sides waiting on each other all the time, which
+/// exercises the receiver's waiting bit and the senders' wait queue.
+#[test]
+fn mpsc_tiny_ring_stress_across_cores() {
+    const PER: u64 = 50_000;
+    for cap in [1usize, 2, 8] {
+        let (tx, rx) = kinetio::sync::mpsc::channel::<u64>(cap);
+        // One sender per producing core; the original is dropped here.
+        let senders: Vec<_> = (0..3)
+            .map(|_| std::sync::Mutex::new(Some(tx.clone())))
+            .collect();
+        drop(tx);
+        let rx = std::sync::Mutex::new(Some(rx));
+        let out = kinetio::Builder::new()
+            .workers(4)
+            .run(|core| {
+                let rx = if core == 0 {
+                    rx.lock().unwrap().take()
+                } else {
+                    None
+                };
+                let tx = if core > 0 {
+                    senders[core - 1].lock().unwrap().take()
+                } else {
+                    None
+                };
+                async move {
+                    if let Some(mut rx) = rx {
+                        let (mut n, mut sum) = (0u64, 0u64);
+                        while let Some(v) = rx.recv().await {
+                            n += 1;
+                            sum += v;
+                        }
+                        (n, sum)
+                    } else {
+                        let tx = tx.unwrap();
+                        for i in 0..PER {
+                            tx.send(i).await.unwrap();
+                        }
+                        (0, 0)
+                    }
+                }
+            })
+            .unwrap();
+        let (n, sum) = out[0];
+        assert_eq!(n, 3 * PER, "capacity {cap}");
+        assert_eq!(sum, 3 * (PER * (PER - 1) / 2));
+    }
+}

@@ -2,9 +2,9 @@
 //!
 //! Values travel through a fixed ring of slots allocated when the channel
 //! is created, so sending and receiving never allocate. Senders claim slots
-//! with one compare-and-swap and the receiver needs no atomic read-modify-
-//! write at all; a send wakes the receiver only when it is actually
-//! waiting. Senders that find the ring full wait in a queue that is only
+//! with one compare-and-swap, which also tells them whether the receiver
+//! is waiting, so a send costs one atomic read-modify-write and wakes the
+//! receiver only when it is actually waiting. Senders that find the ring full wait in a queue that is only
 //! touched on that slow path.
 //!
 //! ```
@@ -47,7 +47,11 @@ struct Slot<T> {
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
+/// Low bit of `tail`: the receiver found the ring empty and waits.
+const RX_WAITING: usize = 1;
+
 struct Chan<T> {
+    /// Next position to claim, shifted left by one, plus `RX_WAITING`.
     tail: Padded<AtomicUsize>,
     /// Receiver only.
     head: Padded<Cell<usize>>,
@@ -55,8 +59,6 @@ struct Chan<T> {
     mask: usize,
     senders: AtomicUsize,
     rx_closed: AtomicBool,
-    /// The receiver found the ring empty and is about to wait.
-    rx_waiting: AtomicBool,
     rx_waker: AtomicWaker,
     /// Senders waiting for room. Slow path only.
     tx_waiters: Mutex<VecDeque<Waker>>,
@@ -67,13 +69,14 @@ unsafe impl<T: Send> Send for Chan<T> {}
 unsafe impl<T: Send> Sync for Chan<T> {}
 
 /// Create a channel holding up to `capacity` values (rounded up to a power
-/// of two).
+/// of two, and at least 2: with a single slot, "written" and "free again"
+/// would look the same to the ring).
 ///
 /// # Panics
 /// If `capacity` is 0.
 pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     assert!(capacity > 0, "mpsc capacity must be at least 1");
-    let cap = capacity.next_power_of_two();
+    let cap = capacity.next_power_of_two().max(2);
     let slots = (0..cap)
         .map(|i| Slot {
             seq: AtomicUsize::new(i),
@@ -87,7 +90,6 @@ pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
         mask: cap - 1,
         senders: AtomicUsize::new(1),
         rx_closed: AtomicBool::new(false),
-        rx_waiting: AtomicBool::new(false),
         rx_waker: AtomicWaker::new(),
         tx_waiters: Mutex::new(VecDeque::new()),
         tx_waiting: AtomicUsize::new(0),
@@ -98,30 +100,61 @@ pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
 impl<T> Chan<T> {
     /// Claim a slot and write `value`, or hand it back if the ring is full.
     fn push(&self, value: T) -> Result<(), T> {
-        let mut pos = self.tail.0.load(Relaxed);
+        let mut t = self.tail.0.load(Relaxed);
         loop {
+            let pos = t >> 1;
             let slot = &self.slots[pos & self.mask];
+            // SeqCst against `tx_waiting` (see `notify_tx`); a plain load
+            // on x86.
             let seq = slot.seq.load(SeqCst);
             let diff = seq.wrapping_sub(pos) as isize;
             if diff == 0 {
-                match self
-                    .tail
-                    .0
-                    .compare_exchange_weak(pos, pos.wrapping_add(1), Relaxed, Relaxed)
-                {
+                // Claiming the slot also clears RX_WAITING: if it was set,
+                // waking the receiver is now our job.
+                match self.tail.0.compare_exchange_weak(
+                    t,
+                    pos.wrapping_add(1) << 1,
+                    SeqCst,
+                    Relaxed,
+                ) {
                     Ok(_) => {
                         unsafe { (*slot.value.get()).write(value) };
-                        // A SeqCst swap orders this publish before the
-                        // sender's check of `rx_waiting` (see `notify_rx`).
-                        slot.seq.swap(pos.wrapping_add(1), SeqCst);
+                        slot.seq.store(pos.wrapping_add(1), Release);
+                        if t & RX_WAITING != 0 {
+                            self.rx_waker.wake();
+                        }
                         return Ok(());
                     }
-                    Err(p) => pos = p,
+                    Err(actual) => t = actual,
                 }
             } else if diff < 0 {
                 return Err(value);
             } else {
-                pos = self.tail.0.load(Relaxed);
+                t = self.tail.0.load(Relaxed);
+            }
+        }
+    }
+
+    /// Receiver only, with its waker registered. Mark the receiver as
+    /// waiting unless a value has been claimed since `head`. Returns false
+    /// if one has: it is on its way and nobody will wake us for it.
+    fn set_rx_waiting(&self) -> bool {
+        let head = self.head.0.get();
+        let mut t = self.tail.0.load(Relaxed);
+        loop {
+            if t >> 1 != head {
+                return false;
+            }
+            if t & RX_WAITING != 0 {
+                return true;
+            }
+            match self
+                .tail
+                .0
+                .compare_exchange_weak(t, t | RX_WAITING, SeqCst, Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => t = actual,
             }
         }
     }
@@ -130,7 +163,7 @@ impl<T> Chan<T> {
     fn pop(&self) -> Option<T> {
         let pos = self.head.0.get();
         let slot = &self.slots[pos & self.mask];
-        if slot.seq.load(SeqCst) != pos.wrapping_add(1) {
+        if slot.seq.load(Acquire) != pos.wrapping_add(1) {
             return None;
         }
         let v = unsafe { (*slot.value.get()).assume_init_read() };
@@ -139,16 +172,6 @@ impl<T> Chan<T> {
             .swap(pos.wrapping_add(self.mask).wrapping_add(1), SeqCst);
         self.head.0.set(pos.wrapping_add(1));
         Some(v)
-    }
-
-    /// After a send: wake the receiver if it is waiting.
-    #[inline]
-    fn notify_rx(&self) {
-        // Every access to `seq` and the waiting flags is SeqCst, so either
-        // the receiver sees our value or we see that it is waiting.
-        if self.rx_waiting.load(SeqCst) && self.rx_waiting.swap(false, SeqCst) {
-            self.rx_waker.wake();
-        }
     }
 
     /// After a receive made room: wake one waiting sender.
@@ -245,10 +268,7 @@ impl<T> Sender<T> {
             return Err(TrySendError::Closed(value));
         }
         match self.chan.push(value) {
-            Ok(()) => {
-                self.chan.notify_rx();
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(v) => Err(TrySendError::Full(v)),
         }
     }
@@ -286,7 +306,6 @@ impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
         if self.chan.senders.fetch_sub(1, AcqRel) == 1 {
             // Last sender: let the receiver see the end.
-            self.chan.rx_waiting.store(false, SeqCst);
             self.chan.rx_waker.wake();
         }
     }
@@ -385,12 +404,21 @@ impl<T> Receiver<T> {
             return Poll::Ready(None);
         }
         self.chan.rx_waker.register(cx.waker());
-        self.chan.rx_waiting.store(true, SeqCst);
+        if !self.chan.set_rx_waiting() {
+            // A sender claimed a slot and is still writing it. It saw no
+            // waiting receiver, so it will not wake us: look again soon.
+            return match self.try_recv() {
+                Ok(Some(v)) => Poll::Ready(Some(v)),
+                Ok(None) => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                Err(()) => Poll::Ready(None),
+            };
+        }
+        // Senders that dropped before our waker was registered.
         match self.try_recv() {
-            Ok(Some(v)) => {
-                self.chan.rx_waiting.store(false, Relaxed);
-                Poll::Ready(Some(v))
-            }
+            Ok(Some(v)) => Poll::Ready(Some(v)),
             Ok(None) => Poll::Pending,
             Err(()) => Poll::Ready(None),
         }

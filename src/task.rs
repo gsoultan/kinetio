@@ -260,9 +260,24 @@ unsafe fn waker_clone(p: *const ()) -> RawWaker {
     RawWaker::new(p, &WAKER_VTABLE)
 }
 
+/// Wake by value: the waker's reference becomes the run queue entry's, so
+/// the common case is one atomic step instead of two.
 unsafe fn waker_wake(p: *const ()) {
-    wake_by_ref(p as TaskRef);
-    ref_dec(p as TaskRef);
+    let h = p as TaskRef;
+    let state = &(*h).state;
+    let mut cur = state.load(Acquire);
+    loop {
+        if cur & (NOTIFIED | COMPLETE | CANCELLED) != 0 {
+            // Nothing to queue: just let go of the waker's reference.
+            ref_dec(h);
+            return;
+        }
+        match state.compare_exchange_weak(cur, cur | NOTIFIED, AcqRel, Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+    crate::runtime::schedule(h);
 }
 
 unsafe fn waker_wake_by_ref(p: *const ()) {
@@ -311,15 +326,17 @@ where
 /// Poll a task taken off a run queue. Consumes the queue's reference.
 /// Must run on the owner thread with the owner's context installed.
 pub(crate) unsafe fn run(h: TaskRef, bind: impl FnOnce(TaskRef)) {
+    // BOUND is only ever set on this thread, so a plain load sees it.
+    if (*h).state.load(Relaxed) & BOUND != 0 {
+        return run_bound(h);
+    }
     let state = (*h).state.fetch_and(!NOTIFIED, AcqRel);
     if state & COMPLETE != 0 {
         ref_dec(h);
         return;
     }
-    if state & BOUND == 0 {
-        (*h).state.fetch_or(BOUND, Relaxed);
-        bind(h);
-    }
+    (*h).state.fetch_or(BOUND, Relaxed);
+    bind(h);
     if state & CANCELLED != 0 {
         ((*h).vtable.cancel)(h);
         complete(h);
@@ -340,6 +357,56 @@ pub(crate) unsafe fn run(h: TaskRef, bind: impl FnOnce(TaskRef)) {
     } else {
         ref_dec(h);
     }
+}
+
+/// `run` for a task already on this core's task list. That list's reference
+/// keeps the task alive until it completes, so the queue entry's reference
+/// is dropped up front, in the same atomic step that clears `NOTIFIED`:
+/// one atomic operation per poll instead of two.
+#[inline]
+unsafe fn run_bound(h: TaskRef) {
+    let state = (*h).state.fetch_sub(NOTIFIED + REF_ONE, AcqRel);
+    debug_assert!(state & NOTIFIED != 0);
+    if state & COMPLETE != 0 {
+        // The task list let go already; ours may have been the last one.
+        if state & REF_MASK == REF_ONE {
+            dealloc(h);
+        }
+        return;
+    }
+    if state & CANCELLED == 0 {
+        (*h).running.set(true);
+        let done = ((*h).vtable.poll)(h);
+        (*h).running.set(false);
+        if done {
+            complete_and_release(h);
+            return;
+        }
+        if (*h).state.load(Acquire) & CANCELLED == 0 {
+            return;
+        }
+    }
+    ((*h).vtable.cancel)(h);
+    complete_and_release(h);
+}
+
+/// `complete` followed by dropping the task list's reference. When a
+/// `JoinHandle` on this thread still holds the task, it keeps the memory
+/// alive and cannot run concurrently, so COMPLETE is set and the reference
+/// dropped in one atomic step.
+#[inline]
+unsafe fn complete_and_release(h: TaskRef) {
+    // Only this thread clears JOIN_INTEREST of a task joined locally.
+    if !(*h).remote_join && (*h).state.load(Relaxed) & JOIN_INTEREST != 0 {
+        // COMPLETE is clear, so adding it sets it.
+        let prev = (*h).state.fetch_add(COMPLETE.wrapping_sub(REF_ONE), AcqRel);
+        debug_assert!(prev & COMPLETE == 0 && prev & REF_MASK >= 2 * REF_ONE);
+        wake_join(h);
+        crate::runtime::unlink_owned(h);
+        return;
+    }
+    complete(h);
+    ref_dec(h);
 }
 
 /// Publish the stored output and unlink the task from its owner's list.
