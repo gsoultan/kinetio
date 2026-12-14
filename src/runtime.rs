@@ -194,7 +194,10 @@ impl Core {
         shared: Arc<Shared>,
         siblings: Arc<[Arc<Shared>]>,
     ) -> io::Result<Box<Core>> {
-        let driver = Driver::new(builder.entries, shared.eventfd, builder.driver)?;
+        let mut driver = Driver::new(builder.entries, shared.eventfd, builder.driver)?;
+        if let Some((count, size)) = builder.buffer_ring {
+            driver.setup_pool(count, size)?;
+        }
         let fixed = match builder.fixed_buffers {
             Some((count, size)) => {
                 let pool =
@@ -384,6 +387,7 @@ pub struct Builder {
     fixed_buffers_required: bool,
     timer_capacity: usize,
     driver: DriverKind,
+    buffer_ring: Option<(usize, usize)>,
 }
 
 impl Default for Builder {
@@ -402,6 +406,7 @@ impl Builder {
             fixed_buffers_required: false,
             timer_capacity: 1024,
             driver: DriverKind::Auto,
+            buffer_ring: None,
         }
     }
 
@@ -435,6 +440,17 @@ impl Builder {
 
     pub fn require_fixed_buffers(mut self, required: bool) -> Self {
         self.fixed_buffers_required = required;
+        self
+    }
+
+    /// Give each core a pool of `count` buffers of `size` bytes for
+    /// [`TcpStream::recv_stream`](crate::net::TcpStream::recv_stream). With
+    /// io_uring (5.19+) it is registered as a provided-buffer ring, and
+    /// receives stay armed as one multishot request; otherwise buffers are
+    /// handed out from the pool one receive at a time. `count` is at most
+    /// 32768.
+    pub fn buffer_ring(mut self, count: usize, size: usize) -> Self {
+        self.buffer_ring = Some((count, size));
         self
     }
 
@@ -583,6 +599,7 @@ impl Runtime {
             defer_taskrun: d.uses_defer_taskrun(),
             ring_fd: d.ring_fd(),
             driver: d.kind_name(),
+            buffer_ring: d.pool().is_some_and(|p| p.kernel_mode()),
             fixed_buffers: self.core.fixed.is_some(),
         }
     }
@@ -624,6 +641,8 @@ pub struct Stats {
     pub ring_fd: i32,
     /// `"io_uring"` or `"epoll"`.
     pub driver: &'static str,
+    /// Whether the core's buffer pool is a kernel-registered buffer ring.
+    pub buffer_ring: bool,
     pub fixed_buffers: bool,
 }
 

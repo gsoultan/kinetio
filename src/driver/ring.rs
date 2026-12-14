@@ -322,6 +322,29 @@ impl Ring {
         .map(|_| ())
     }
 
+    /// Register a provided-buffer ring (Linux 5.19+).
+    pub(crate) unsafe fn register_buf_ring(
+        &self,
+        addr: *mut u8,
+        entries: u32,
+        bgid: u16,
+    ) -> io::Result<()> {
+        let reg = io_uring_buf_reg {
+            ring_addr: addr as u64,
+            ring_entries: entries,
+            bgid,
+            flags: 0,
+            resv: [0; 3],
+        };
+        register(
+            self.fd,
+            IORING_REGISTER_PBUF_RING,
+            &reg as *const _ as *const u8,
+            1,
+        )
+        .map(|_| ())
+    }
+
     #[allow(dead_code)]
     pub(crate) fn features(&self) -> u32 {
         self.features

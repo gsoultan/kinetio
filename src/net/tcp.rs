@@ -4,7 +4,13 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 
 use crate::buf::{IoBuf, IoBufMut};
-use crate::driver::{close_fd, Op};
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll};
+
+use crate::buf_ring::{BufPool, Lent, RingBuf, BGID};
+use crate::driver::{close_fd, MultiOp, Op};
 use crate::sys::{self, uring::*, SockAddrBuf};
 use crate::BufResult;
 
@@ -306,5 +312,228 @@ impl IntoRawFd for TcpStream {
 impl From<std::net::TcpStream> for TcpStream {
     fn from(s: std::net::TcpStream) -> Self {
         TcpStream::from_fd(Fd(s.into_raw_fd()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multishot accept and receive
+// ---------------------------------------------------------------------------
+
+impl TcpListener {
+    /// A stream of accepted connections. With io_uring it is one multishot
+    /// accept that stays armed (Linux 5.19+), so a busy listener costs no
+    /// submission per connection; elsewhere it falls back to [`accept`].
+    ///
+    /// [`accept`]: TcpListener::accept
+    pub fn incoming(&self) -> Incoming<'_> {
+        Incoming {
+            listener: self,
+            op: None,
+            multishot: crate::runtime::with_driver(|d| d.is_uring()),
+            delivered: 0,
+        }
+    }
+}
+
+/// Connections accepted by [`TcpListener::incoming`].
+pub struct Incoming<'a> {
+    listener: &'a TcpListener,
+    op: Option<MultiOp>,
+    multishot: bool,
+    delivered: u64,
+}
+
+impl Incoming<'_> {
+    /// The next accepted connection.
+    pub async fn next(&mut self) -> io::Result<TcpStream> {
+        loop {
+            if !self.multishot {
+                return self.listener.accept().await.map(|(s, _)| s);
+            }
+            if self.op.is_none() {
+                let fd = self.listener.fd.0;
+                self.op = Some(MultiOp::submit(true, |_| {
+                    let mut sqe = io_uring_sqe::new(IORING_OP_ACCEPT, fd);
+                    sqe.op_flags = sys::SOCK_CLOEXEC as u32;
+                    sqe.ioprio = IORING_ACCEPT_MULTISHOT;
+                    sqe
+                }));
+            }
+            let op = self.op.as_mut().unwrap();
+            match std::future::poll_fn(|cx| op.poll_next(cx)).await {
+                // The request ended (after an error, or a kernel limit):
+                // arm a new one.
+                None => self.op = None,
+                Some((res, _)) if res >= 0 => {
+                    self.delivered += 1;
+                    return Ok(TcpStream::from_fd(Fd(res)));
+                }
+                Some((res, _)) => {
+                    if res == -sys::EINVAL && self.delivered == 0 {
+                        // Kernel without multishot accept.
+                        self.multishot = false;
+                        self.op = None;
+                        continue;
+                    }
+                    return Err(io::Error::from_raw_os_error(-res));
+                }
+            }
+        }
+    }
+}
+
+impl TcpStream {
+    /// A stream of received data in buffers from the core's shared pool
+    /// (see [`Builder::buffer_ring`](crate::Builder::buffer_ring)), so a
+    /// connection holds no buffer while it waits.
+    ///
+    /// With io_uring and a registered buffer ring this is one multishot
+    /// receive that stays armed (Linux 6.0+); the kernel picks a free
+    /// buffer as data arrives. Otherwise each [`RecvStream::next`] borrows a
+    /// buffer from the pool only for the receive itself.
+    ///
+    /// When every buffer of the pool is in use, receivers wait for one to
+    /// be dropped (the data stays in the socket meanwhile), so a task that
+    /// holds on to all of the pool's buffers and then waits for more data
+    /// waits forever. Size the pool for the buffers held at once, not for
+    /// the number of connections.
+    ///
+    /// Fails if the runtime was built without a buffer pool.
+    pub fn recv_stream(&self) -> io::Result<RecvStream<'_>> {
+        let pool = crate::runtime::with_driver(|d| d.pool().cloned()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no buffer pool: build the runtime with Builder::buffer_ring",
+            )
+        })?;
+        Ok(RecvStream {
+            stream: self,
+            uring: crate::runtime::with_driver(|d| d.is_uring()),
+            multishot: pool.kernel_mode(),
+            pool,
+            op: None,
+            user_op: None,
+            delivered: 0,
+            eof: false,
+        })
+    }
+}
+
+/// Data received by [`TcpStream::recv_stream`].
+pub struct RecvStream<'a> {
+    stream: &'a TcpStream,
+    pool: Rc<BufPool>,
+    op: Option<MultiOp>,
+    user_op: Option<Op<Lent>>,
+    multishot: bool,
+    uring: bool,
+    delivered: u64,
+    eof: bool,
+}
+
+impl RecvStream<'_> {
+    /// The next chunk of data, `None` at end of stream.
+    pub async fn next(&mut self) -> Option<io::Result<RingBuf>> {
+        std::future::poll_fn(|cx| self.poll_next(cx)).await
+    }
+
+    /// Poll for the next chunk of data; `None` at end of stream.
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<RingBuf>>> {
+        let fd = self.stream.fd.0;
+        loop {
+            if self.eof {
+                return Poll::Ready(None);
+            }
+            // The epoll backend emulates buffer selection; only io_uring
+            // without a registered ring has to lend a buffer per receive.
+            if !self.pool.kernel_mode() && self.uring {
+                return self.poll_user(cx, fd);
+            }
+            if self.op.is_none() {
+                let multishot = self.multishot;
+                self.op = Some(MultiOp::submit(false, |_| {
+                    let mut sqe = io_uring_sqe::new(IORING_OP_RECV, fd);
+                    sqe.flags = IOSQE_BUFFER_SELECT;
+                    sqe.buf_index = BGID;
+                    sqe.ioprio = if multishot { IORING_RECV_MULTISHOT } else { 0 };
+                    sqe
+                }));
+                self.delivered = 0;
+            }
+            let item = match self.op.as_mut().unwrap().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(item) => item,
+            };
+            match item {
+                None => self.op = None,
+                Some((res, flags)) if res > 0 && flags & IORING_CQE_F_BUFFER != 0 => {
+                    let bid = (flags >> IORING_CQE_BUFFER_SHIFT) as u16;
+                    self.delivered += 1;
+                    return Poll::Ready(Some(Ok(RingBuf::new(
+                        self.pool.clone(),
+                        bid,
+                        res as usize,
+                    ))));
+                }
+                Some((res, _)) if res >= 0 => {
+                    self.eof = true;
+                    return Poll::Ready(None);
+                }
+                Some((res, _)) => {
+                    let err = -res;
+                    if err == sys::EINVAL && self.multishot && self.delivered == 0 {
+                        // Kernel without multishot receive: one at a time.
+                        self.multishot = false;
+                        continue;
+                    }
+                    if err == sys::ENOBUFS {
+                        // The pool ran dry. That is backpressure, not an
+                        // error: re-arm once a buffer comes back. The data
+                        // waits in the socket meanwhile.
+                        self.op = None;
+                        self.pool.wait_for_buffer(cx.waker());
+                        return Poll::Pending;
+                    }
+                    return Poll::Ready(Some(Err(io::Error::from_raw_os_error(err))));
+                }
+            }
+        }
+    }
+
+    fn poll_user(&mut self, cx: &mut Context<'_>, fd: i32) -> Poll<Option<io::Result<RingBuf>>> {
+        if self.user_op.is_none() {
+            let Some(bid) = self.pool.take() else {
+                self.pool.wait_for_buffer(cx.waker());
+                return Poll::Pending;
+            };
+            let lent = Lent {
+                pool: self.pool.clone(),
+                bid,
+            };
+            let ptr = self.pool.ptr(bid);
+            let len = self.pool.buf_size() as u32;
+            self.user_op = Some(Op::submit(lent, |_, _| {
+                let mut sqe = io_uring_sqe::new(IORING_OP_RECV, fd);
+                sqe.addr = ptr as u64;
+                sqe.len = len;
+                sqe
+            }));
+        }
+        let (c, mut lent) = match Pin::new(self.user_op.as_mut().unwrap()).poll(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(r) => r,
+        };
+        self.user_op = None;
+        match c.result() {
+            Ok(0) => {
+                self.eof = true;
+                Poll::Ready(None)
+            }
+            Ok(n) => {
+                let bid = std::mem::replace(&mut lent.bid, u16::MAX);
+                Poll::Ready(Some(Ok(RingBuf::new(self.pool.clone(), bid, n as usize))))
+            }
+            Err(e) => Poll::Ready(Some(Err(e))),
+        }
     }
 }

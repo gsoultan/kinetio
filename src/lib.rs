@@ -40,6 +40,7 @@
 mod atomic_waker;
 mod blocking;
 pub mod buf;
+pub mod buf_ring;
 mod driver;
 pub mod net;
 mod pool;

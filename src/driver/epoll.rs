@@ -231,12 +231,34 @@ impl Driver {
 
     /// Try the slot's operation once. Returns the result or `-errno`.
     fn epoll_attempt(&mut self, idx: u32) -> i32 {
-        let slot = self.slot(idx);
-        let s = slot.sqe;
+        let s = self.slot(idx).sqe;
         let fd = s.fd;
         loop {
             let r: isize = unsafe {
                 match s.opcode {
+                    IORING_OP_RECV if s.flags & IOSQE_BUFFER_SELECT != 0 => {
+                        // Emulated buffer selection: a pool buffer is used
+                        // only for the receive itself, never while waiting.
+                        let Some(pool) = self.pool.clone() else {
+                            return -sys::EINVAL;
+                        };
+                        let Some(bid) = pool.take() else {
+                            return -sys::ENOBUFS;
+                        };
+                        let r = sys::raw_recv(
+                            fd,
+                            pool.ptr(bid),
+                            pool.buf_size(),
+                            s.op_flags | sys::MSG_DONTWAIT,
+                        );
+                        if r > 0 {
+                            // Remember the buffer for the completion flags.
+                            self.slot(idx).sqe.addr3 = bid as u64 + 1;
+                        } else {
+                            pool.untake(bid);
+                        }
+                        r
+                    }
                     IORING_OP_RECV => sys::raw_recv(
                         fd,
                         s.addr as *mut u8,
@@ -262,7 +284,7 @@ impl Driver {
                         s.op_flags | sys::SOCK_NONBLOCK as u32,
                     ),
                     IORING_OP_CONNECT => {
-                        if slot.connecting {
+                        if self.slot(idx).connecting {
                             match sys::getsockopt_int(fd, sys::SOL_SOCKET, sys::SO_ERROR) {
                                 Ok(0) => 0,
                                 Ok(err) => -(err as isize),
@@ -273,7 +295,7 @@ impl Driver {
                                 r if r == -(sys::EINPROGRESS as isize)
                                     || r == -(sys::EALREADY as isize) =>
                                 {
-                                    slot.connecting = true;
+                                    self.slot(idx).connecting = true;
                                     -(sys::EAGAIN as isize)
                                 }
                                 r => r,
@@ -317,17 +339,41 @@ impl Driver {
     /// Record a result and wake (or release) whoever owns the slot.
     fn epoll_complete(&mut self, idx: u32, res: i32) {
         self.completions += 1;
+        let pool = self.pool.clone();
         let slot = self.slot(idx);
-        match std::mem::replace(&mut slot.state, SlotState::Done { res, flags: 0 }) {
+        let flags = if slot.sqe.addr3 != 0 && slot.sqe.flags & IOSQE_BUFFER_SELECT != 0 {
+            let bid = (slot.sqe.addr3 - 1) as u32;
+            slot.sqe.addr3 = 0;
+            IORING_CQE_F_BUFFER | (bid << IORING_CQE_BUFFER_SHIFT)
+        } else {
+            0
+        };
+        match &mut slot.state {
+            SlotState::Multi { waker, queue, done } => {
+                // Emulated requests are single-shot: this is the last result.
+                queue.push_back((res, flags));
+                *done = true;
+                if let Some(w) = waker.take() {
+                    w.wake();
+                }
+                return;
+            }
+            SlotState::MultiOrphan => {
+                let fd = slot.result_is_fd;
+                super::release_item(pool.as_deref(), fd, res, flags);
+                self.free_slot(idx);
+                return;
+            }
+            _ => {}
+        }
+        match std::mem::replace(&mut slot.state, SlotState::Done { res, flags }) {
             SlotState::Pending { waker } => {
                 if let Some(w) = waker {
                     w.wake();
                 }
             }
             SlotState::Orphan { .. } => {
-                if slot.result_is_fd && res >= 0 {
-                    sys::close(res);
-                }
+                super::release_item(pool.as_deref(), slot.result_is_fd, res, flags);
                 self.free_slot(idx);
             }
             other => slot.state = other,
@@ -338,7 +384,10 @@ impl Driver {
     pub(super) fn epoll_cancel(&mut self, idx: u32) {
         if !matches!(
             self.slot(idx).state,
-            SlotState::Pending { .. } | SlotState::Orphan { .. }
+            SlotState::Pending { .. }
+                | SlotState::Orphan { .. }
+                | SlotState::Multi { done: false, .. }
+                | SlotState::MultiOrphan
         ) {
             return;
         }
