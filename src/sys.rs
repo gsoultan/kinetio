@@ -1,0 +1,715 @@
+//! Raw Linux system calls and kernel ABI definitions.
+//!
+//! kinetio has no dependencies, not even `libc`: every syscall it needs is
+//! issued here with inline assembly, and every kernel structure it shares
+//! with io_uring is declared here with the kernel's exact layout.
+
+#![allow(dead_code, non_camel_case_types)]
+
+use std::io;
+
+// ---------------------------------------------------------------------------
+// Syscall numbers
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+mod nr {
+    pub const READ: usize = 0;
+    pub const WRITE: usize = 1;
+    pub const CLOSE: usize = 3;
+    pub const MMAP: usize = 9;
+    pub const MUNMAP: usize = 11;
+    pub const SOCKET: usize = 41;
+    pub const CONNECT: usize = 42;
+    pub const BIND: usize = 49;
+    pub const LISTEN: usize = 50;
+    pub const GETSOCKNAME: usize = 51;
+    pub const GETPEERNAME: usize = 52;
+    pub const SETSOCKOPT: usize = 54;
+    pub const GETSOCKOPT: usize = 55;
+    pub const GETRUSAGE: usize = 98;
+    pub const SCHED_SETAFFINITY: usize = 203;
+    pub const SCHED_GETAFFINITY: usize = 204;
+    pub const EVENTFD2: usize = 290;
+    pub const IO_URING_SETUP: usize = 425;
+    pub const IO_URING_ENTER: usize = 426;
+    pub const IO_URING_REGISTER: usize = 427;
+}
+
+#[cfg(target_arch = "aarch64")]
+mod nr {
+    pub const READ: usize = 63;
+    pub const WRITE: usize = 64;
+    pub const CLOSE: usize = 57;
+    pub const MMAP: usize = 222;
+    pub const MUNMAP: usize = 215;
+    pub const SOCKET: usize = 198;
+    pub const CONNECT: usize = 203;
+    pub const BIND: usize = 200;
+    pub const LISTEN: usize = 201;
+    pub const GETSOCKNAME: usize = 204;
+    pub const GETPEERNAME: usize = 205;
+    pub const SETSOCKOPT: usize = 208;
+    pub const GETSOCKOPT: usize = 209;
+    pub const GETRUSAGE: usize = 165;
+    pub const SCHED_SETAFFINITY: usize = 122;
+    pub const SCHED_GETAFFINITY: usize = 123;
+    pub const EVENTFD2: usize = 19;
+    pub const IO_URING_SETUP: usize = 425;
+    pub const IO_URING_ENTER: usize = 426;
+    pub const IO_URING_REGISTER: usize = 427;
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+compile_error!("kinetio currently supports Linux on x86_64 and aarch64 only");
+
+// ---------------------------------------------------------------------------
+// Raw syscall entry
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn raw6(
+    n: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> isize {
+    let ret: isize;
+    std::arch::asm!(
+        "syscall",
+        inlateout("rax") n as isize => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
+        in("r8") a5,
+        in("r9") a6,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn raw6(
+    n: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> isize {
+    let ret: isize;
+    std::arch::asm!(
+        "svc 0",
+        in("x8") n,
+        inlateout("x0") a1 as isize => ret,
+        in("x1") a2,
+        in("x2") a3,
+        in("x3") a4,
+        in("x4") a5,
+        in("x5") a6,
+        options(nostack),
+    );
+    ret
+}
+
+/// Convert a raw kernel return value (`-errno` on failure) into a `Result`.
+#[inline(always)]
+fn check(ret: isize) -> io::Result<usize> {
+    if ret < 0 && ret > -4096 {
+        Err(io::Error::from_raw_os_error((-ret) as i32))
+    } else {
+        Ok(ret as usize)
+    }
+}
+
+#[inline(always)]
+unsafe fn syscall(
+    n: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> io::Result<usize> {
+    check(raw6(n, a1, a2, a3, a4, a5, a6))
+}
+
+// ---------------------------------------------------------------------------
+// errno values used by the runtime
+// ---------------------------------------------------------------------------
+
+pub const EINTR: i32 = 4;
+pub const EAGAIN: i32 = 11;
+pub const ENOMEM: i32 = 12;
+pub const EBUSY: i32 = 16;
+pub const EINVAL: i32 = 22;
+pub const ETIME: i32 = 62;
+pub const ECANCELED: i32 = 125;
+pub const ENOSYS: i32 = 38;
+pub const EPERM: i32 = 1;
+
+// ---------------------------------------------------------------------------
+// Generic file and memory syscalls
+// ---------------------------------------------------------------------------
+
+pub const PROT_READ: usize = 1;
+pub const PROT_WRITE: usize = 2;
+pub const MAP_SHARED: usize = 0x01;
+pub const MAP_POPULATE: usize = 0x8000;
+const MAP_FAILED_MAX: usize = usize::MAX - 4095;
+
+pub unsafe fn mmap(
+    len: usize,
+    prot: usize,
+    flags: usize,
+    fd: i32,
+    off: u64,
+) -> io::Result<*mut u8> {
+    let p = syscall(nr::MMAP, 0, len, prot, flags, fd as usize, off as usize)?;
+    if p > MAP_FAILED_MAX {
+        return Err(io::Error::from_raw_os_error(ENOMEM));
+    }
+    Ok(p as *mut u8)
+}
+
+pub unsafe fn munmap(ptr: *mut u8, len: usize) {
+    let _ = syscall(nr::MUNMAP, ptr as usize, len, 0, 0, 0, 0);
+}
+
+pub fn close(fd: i32) {
+    unsafe {
+        let _ = syscall(nr::CLOSE, fd as usize, 0, 0, 0, 0, 0);
+    }
+}
+
+pub unsafe fn read(fd: i32, buf: *mut u8, len: usize) -> io::Result<usize> {
+    syscall(nr::READ, fd as usize, buf as usize, len, 0, 0, 0)
+}
+
+pub unsafe fn write(fd: i32, buf: *const u8, len: usize) -> io::Result<usize> {
+    syscall(nr::WRITE, fd as usize, buf as usize, len, 0, 0, 0)
+}
+
+pub const EFD_CLOEXEC: usize = 0o2000000;
+pub const EFD_NONBLOCK: usize = 0o4000;
+
+pub fn eventfd(flags: usize) -> io::Result<i32> {
+    unsafe { syscall(nr::EVENTFD2, 0, flags, 0, 0, 0, 0).map(|fd| fd as i32) }
+}
+
+/// Pin the calling thread to one CPU.
+pub fn pin_to_cpu(cpu: usize) -> io::Result<()> {
+    let mut mask = [0u64; 16]; // up to 1024 CPUs
+    if cpu >= mask.len() * 64 {
+        return Err(io::Error::from_raw_os_error(EINVAL));
+    }
+    mask[cpu / 64] |= 1 << (cpu % 64);
+    unsafe {
+        syscall(
+            nr::SCHED_SETAFFINITY,
+            0,
+            std::mem::size_of_val(&mask),
+            mask.as_ptr() as usize,
+            0,
+            0,
+            0,
+        )
+        .map(|_| ())
+    }
+}
+
+/// The CPUs this process may run on.
+pub fn allowed_cpus() -> Vec<usize> {
+    let mut mask = [0u64; 16];
+    let ok = unsafe {
+        syscall(
+            nr::SCHED_GETAFFINITY,
+            0,
+            std::mem::size_of_val(&mask),
+            mask.as_mut_ptr() as usize,
+            0,
+            0,
+            0,
+        )
+    };
+    if ok.is_err() {
+        let n = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        return (0..n).collect();
+    }
+    let mut cpus = Vec::new();
+    for (w, word) in mask.iter().enumerate() {
+        for b in 0..64 {
+            if word & (1 << b) != 0 {
+                cpus.push(w * 64 + b);
+            }
+        }
+    }
+    cpus
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct timeval {
+    pub tv_sec: i64,
+    pub tv_usec: i64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct rusage {
+    pub ru_utime: timeval,
+    pub ru_stime: timeval,
+    pub rest: [i64; 14],
+}
+
+pub const RUSAGE_SELF: i32 = 0;
+pub const RUSAGE_THREAD: i32 = 1;
+
+/// CPU time (user + system) consumed by the process or the calling thread.
+pub fn cpu_time(who: i32) -> std::time::Duration {
+    let mut ru = rusage::default();
+    unsafe {
+        let _ = syscall(
+            nr::GETRUSAGE,
+            who as usize,
+            &mut ru as *mut _ as usize,
+            0,
+            0,
+            0,
+            0,
+        );
+    }
+    let us = |t: timeval| t.tv_sec as u64 * 1_000_000 + t.tv_usec as u64;
+    std::time::Duration::from_micros(us(ru.ru_utime) + us(ru.ru_stime))
+}
+
+// ---------------------------------------------------------------------------
+// Sockets
+// ---------------------------------------------------------------------------
+
+pub const AF_INET: u16 = 2;
+pub const AF_INET6: u16 = 10;
+pub const SOCK_STREAM: usize = 1;
+pub const SOCK_CLOEXEC: usize = 0o2000000;
+pub const SOL_SOCKET: usize = 1;
+pub const SO_REUSEADDR: usize = 2;
+pub const SO_ERROR: usize = 4;
+pub const SO_REUSEPORT: usize = 15;
+pub const IPPROTO_TCP: usize = 6;
+pub const IPPROTO_IPV6: usize = 41;
+pub const TCP_NODELAY: usize = 1;
+pub const IPV6_V6ONLY: usize = 26;
+pub const MSG_NOSIGNAL: u32 = 0x4000;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct sockaddr_in {
+    pub sin_family: u16,
+    pub sin_port: u16,
+    pub sin_addr: [u8; 4],
+    pub sin_zero: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct sockaddr_in6 {
+    pub sin6_family: u16,
+    pub sin6_port: u16,
+    pub sin6_flowinfo: u32,
+    pub sin6_addr: [u8; 16],
+    pub sin6_scope_id: u32,
+}
+
+/// Storage large enough for any socket address kinetio uses.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct SockAddrBuf {
+    pub bytes: [u8; 128],
+}
+
+impl SockAddrBuf {
+    pub fn zeroed() -> Self {
+        SockAddrBuf { bytes: [0; 128] }
+    }
+
+    /// Encode a `SocketAddr`, returning the buffer and the address length.
+    pub fn from_std(addr: &std::net::SocketAddr) -> (Self, u32) {
+        let mut buf = Self::zeroed();
+        let len = match addr {
+            std::net::SocketAddr::V4(a) => {
+                let sa = sockaddr_in {
+                    sin_family: AF_INET,
+                    sin_port: a.port().to_be(),
+                    sin_addr: a.ip().octets(),
+                    sin_zero: [0; 8],
+                };
+                unsafe { std::ptr::write(buf.bytes.as_mut_ptr() as *mut sockaddr_in, sa) };
+                std::mem::size_of::<sockaddr_in>()
+            }
+            std::net::SocketAddr::V6(a) => {
+                let sa = sockaddr_in6 {
+                    sin6_family: AF_INET6,
+                    sin6_port: a.port().to_be(),
+                    sin6_flowinfo: a.flowinfo(),
+                    sin6_addr: a.ip().octets(),
+                    sin6_scope_id: a.scope_id(),
+                };
+                unsafe { std::ptr::write(buf.bytes.as_mut_ptr() as *mut sockaddr_in6, sa) };
+                std::mem::size_of::<sockaddr_in6>()
+            }
+        };
+        (buf, len as u32)
+    }
+
+    /// Decode into a `SocketAddr`.
+    pub fn to_std(&self) -> io::Result<std::net::SocketAddr> {
+        let family = u16::from_ne_bytes([self.bytes[0], self.bytes[1]]);
+        match family {
+            AF_INET => {
+                let sa = unsafe { std::ptr::read(self.bytes.as_ptr() as *const sockaddr_in) };
+                Ok(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                    sa.sin_addr.into(),
+                    u16::from_be(sa.sin_port),
+                )))
+            }
+            AF_INET6 => {
+                let sa = unsafe { std::ptr::read(self.bytes.as_ptr() as *const sockaddr_in6) };
+                Ok(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                    sa.sin6_addr.into(),
+                    u16::from_be(sa.sin6_port),
+                    sa.sin6_flowinfo,
+                    sa.sin6_scope_id,
+                )))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported address family",
+            )),
+        }
+    }
+}
+
+pub fn socket(family: u16, ty: usize) -> io::Result<i32> {
+    unsafe {
+        syscall(nr::SOCKET, family as usize, ty | SOCK_CLOEXEC, 0, 0, 0, 0).map(|fd| fd as i32)
+    }
+}
+
+pub fn setsockopt_int(fd: i32, level: usize, name: usize, value: i32) -> io::Result<()> {
+    unsafe {
+        syscall(
+            nr::SETSOCKOPT,
+            fd as usize,
+            level,
+            name,
+            &value as *const i32 as usize,
+            4,
+            0,
+        )
+        .map(|_| ())
+    }
+}
+
+pub fn getsockopt_int(fd: i32, level: usize, name: usize) -> io::Result<i32> {
+    let mut value: i32 = 0;
+    let mut len: u32 = 4;
+    unsafe {
+        syscall(
+            nr::GETSOCKOPT,
+            fd as usize,
+            level,
+            name,
+            &mut value as *mut i32 as usize,
+            &mut len as *mut u32 as usize,
+            0,
+        )?;
+    }
+    Ok(value)
+}
+
+pub fn bind(fd: i32, addr: &std::net::SocketAddr) -> io::Result<()> {
+    let (buf, len) = SockAddrBuf::from_std(addr);
+    unsafe {
+        syscall(
+            nr::BIND,
+            fd as usize,
+            buf.bytes.as_ptr() as usize,
+            len as usize,
+            0,
+            0,
+            0,
+        )
+        .map(|_| ())
+    }
+}
+
+pub fn listen(fd: i32, backlog: i32) -> io::Result<()> {
+    unsafe { syscall(nr::LISTEN, fd as usize, backlog as usize, 0, 0, 0, 0).map(|_| ()) }
+}
+
+fn sockname(n: usize, fd: i32) -> io::Result<std::net::SocketAddr> {
+    let mut buf = SockAddrBuf::zeroed();
+    let mut len: u32 = buf.bytes.len() as u32;
+    unsafe {
+        syscall(
+            n,
+            fd as usize,
+            buf.bytes.as_mut_ptr() as usize,
+            &mut len as *mut u32 as usize,
+            0,
+            0,
+            0,
+        )?;
+    }
+    buf.to_std()
+}
+
+pub fn getsockname(fd: i32) -> io::Result<std::net::SocketAddr> {
+    sockname(nr::GETSOCKNAME, fd)
+}
+
+pub fn getpeername(fd: i32) -> io::Result<std::net::SocketAddr> {
+    sockname(nr::GETPEERNAME, fd)
+}
+
+// ---------------------------------------------------------------------------
+// io_uring ABI (include/uapi/linux/io_uring.h)
+// ---------------------------------------------------------------------------
+
+pub mod uring {
+    use super::*;
+
+    pub const IORING_SETUP_CLAMP: u32 = 1 << 4;
+    pub const IORING_SETUP_SUBMIT_ALL: u32 = 1 << 7;
+    pub const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
+    pub const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;
+    pub const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
+    pub const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
+
+    pub const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
+    pub const IORING_FEAT_NODROP: u32 = 1 << 1;
+    pub const IORING_FEAT_EXT_ARG: u32 = 1 << 8;
+
+    pub const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+    pub const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
+    pub const IORING_ENTER_REGISTERED_RING: u32 = 1 << 4;
+
+    pub const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
+    pub const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
+    pub const IORING_SQ_TASKRUN: u32 = 1 << 2;
+
+    pub const IORING_OFF_SQ_RING: u64 = 0;
+    pub const IORING_OFF_CQ_RING: u64 = 0x8000000;
+    pub const IORING_OFF_SQES: u64 = 0x10000000;
+
+    pub const IORING_REGISTER_BUFFERS: u32 = 0;
+    pub const IORING_REGISTER_RING_FDS: u32 = 20;
+
+    pub const IOSQE_ASYNC: u8 = 1 << 4;
+    pub const IOSQE_CQE_SKIP_SUCCESS: u8 = 1 << 6;
+
+    pub const IORING_OP_NOP: u8 = 0;
+    pub const IORING_OP_READ_FIXED: u8 = 4;
+    pub const IORING_OP_WRITE_FIXED: u8 = 5;
+    pub const IORING_OP_TIMEOUT: u8 = 11;
+    pub const IORING_OP_ACCEPT: u8 = 13;
+    pub const IORING_OP_ASYNC_CANCEL: u8 = 14;
+    pub const IORING_OP_CONNECT: u8 = 16;
+    pub const IORING_OP_CLOSE: u8 = 19;
+    pub const IORING_OP_READ: u8 = 22;
+    pub const IORING_OP_WRITE: u8 = 23;
+    pub const IORING_OP_SEND: u8 = 26;
+    pub const IORING_OP_RECV: u8 = 27;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct io_sqring_offsets {
+        pub head: u32,
+        pub tail: u32,
+        pub ring_mask: u32,
+        pub ring_entries: u32,
+        pub flags: u32,
+        pub dropped: u32,
+        pub array: u32,
+        pub resv1: u32,
+        pub user_addr: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct io_cqring_offsets {
+        pub head: u32,
+        pub tail: u32,
+        pub ring_mask: u32,
+        pub ring_entries: u32,
+        pub overflow: u32,
+        pub cqes: u32,
+        pub flags: u32,
+        pub resv1: u32,
+        pub user_addr: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct io_uring_params {
+        pub sq_entries: u32,
+        pub cq_entries: u32,
+        pub flags: u32,
+        pub sq_thread_cpu: u32,
+        pub sq_thread_idle: u32,
+        pub features: u32,
+        pub wq_fd: u32,
+        pub resv: [u32; 3],
+        pub sq_off: io_sqring_offsets,
+        pub cq_off: io_cqring_offsets,
+    }
+
+    /// Submission queue entry, 64 bytes.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct io_uring_sqe {
+        pub opcode: u8,
+        pub flags: u8,
+        pub ioprio: u16,
+        pub fd: i32,
+        pub off: u64,
+        pub addr: u64,
+        pub len: u32,
+        pub op_flags: u32,
+        pub user_data: u64,
+        pub buf_index: u16,
+        pub personality: u16,
+        pub file_index: u32,
+        pub addr3: u64,
+        pub pad2: u64,
+    }
+
+    impl io_uring_sqe {
+        #[inline(always)]
+        pub const fn new(opcode: u8, fd: i32) -> Self {
+            io_uring_sqe {
+                opcode,
+                flags: 0,
+                ioprio: 0,
+                fd,
+                off: 0,
+                addr: 0,
+                len: 0,
+                op_flags: 0,
+                user_data: 0,
+                buf_index: 0,
+                personality: 0,
+                file_index: 0,
+                addr3: 0,
+                pad2: 0,
+            }
+        }
+    }
+
+    /// Completion queue entry, 16 bytes.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct io_uring_cqe {
+        pub user_data: u64,
+        pub res: i32,
+        pub flags: u32,
+    }
+
+    #[repr(C)]
+    pub struct kernel_timespec {
+        pub tv_sec: i64,
+        pub tv_nsec: i64,
+    }
+
+    #[repr(C)]
+    pub struct io_uring_getevents_arg {
+        pub sigmask: u64,
+        pub sigmask_sz: u32,
+        pub min_wait_usec: u32,
+        pub ts: u64,
+    }
+
+    #[repr(C)]
+    pub struct io_uring_rsrc_update {
+        pub offset: u32,
+        pub resv: u32,
+        pub data: u64,
+    }
+
+    #[repr(C)]
+    pub struct iovec {
+        pub iov_base: *mut u8,
+        pub iov_len: usize,
+    }
+
+    const _: () = assert!(std::mem::size_of::<io_uring_sqe>() == 64);
+    const _: () = assert!(std::mem::size_of::<io_uring_cqe>() == 16);
+    const _: () = assert!(std::mem::size_of::<io_uring_params>() == 120);
+
+    pub fn setup(entries: u32, p: &mut io_uring_params) -> io::Result<i32> {
+        unsafe {
+            syscall(
+                nr::IO_URING_SETUP,
+                entries as usize,
+                p as *mut _ as usize,
+                0,
+                0,
+                0,
+                0,
+            )
+            .map(|fd| fd as i32)
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn enter(
+        fd: i32,
+        to_submit: u32,
+        min_complete: u32,
+        flags: u32,
+        arg: *const u8,
+        argsz: usize,
+    ) -> io::Result<usize> {
+        syscall(
+            nr::IO_URING_ENTER,
+            fd as usize,
+            to_submit as usize,
+            min_complete as usize,
+            flags as usize,
+            arg as usize,
+            argsz,
+        )
+    }
+
+    pub unsafe fn register(
+        fd: i32,
+        opcode: u32,
+        arg: *const u8,
+        nr_args: u32,
+    ) -> io::Result<usize> {
+        syscall(
+            nr::IO_URING_REGISTER,
+            fd as usize,
+            opcode as usize,
+            arg as usize,
+            nr_args as usize,
+            0,
+            0,
+        )
+    }
+}

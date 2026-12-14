@@ -1,0 +1,181 @@
+//! Proves the hot paths do not allocate once warmed up.
+//!
+//! A counting global allocator tallies allocations made by the test thread
+//! (the runtime's core). Each scenario runs once to warm caches, then again
+//! while counting; the second run must allocate nothing.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::time::Duration;
+
+use kinetio::net::{TcpListener, TcpStream};
+use kinetio::{spawn, Runtime};
+
+struct Counting;
+
+thread_local! {
+    static ALLOCS: Cell<u64> = const { Cell::new(0) };
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+        System.alloc(l)
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+        System.alloc_zeroed(l)
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+        System.realloc(p, l, n)
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        System.dealloc(p, l)
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+fn allocs() -> u64 {
+    ALLOCS.with(|c| c.get())
+}
+
+/// Run `scenario` twice inside one runtime; return allocations in the second run.
+fn measure<F, Fut>(rt: &Runtime, scenario: F) -> u64
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    rt.block_on(async {
+        scenario().await;
+        let before = allocs();
+        scenario().await;
+        allocs() - before
+    })
+}
+
+#[test]
+fn spawn_and_join_does_not_allocate() {
+    let rt = Runtime::new().unwrap();
+    let n = measure(&rt, || async {
+        for i in 0..10_000u64 {
+            let h = spawn(async move { i + 1 });
+            assert_eq!(h.await.unwrap(), i + 1);
+        }
+    });
+    assert_eq!(n, 0, "spawn/join allocated {n} times");
+}
+
+#[test]
+fn many_concurrent_tasks_do_not_allocate() {
+    let rt = Runtime::new().unwrap();
+    let n = measure(&rt, || async {
+        // Fixed-size array of handles so the test itself does not allocate.
+        let mut handles: [Option<kinetio::JoinHandle<u32>>; 256] = std::array::from_fn(|_| None);
+        for round in 0..20u32 {
+            for (i, h) in handles.iter_mut().enumerate() {
+                *h = Some(spawn(async move {
+                    kinetio::yield_now().await;
+                    round + i as u32
+                }));
+            }
+            for h in handles.iter_mut() {
+                h.take().unwrap().await.unwrap();
+            }
+        }
+    });
+    assert_eq!(n, 0, "concurrent spawn allocated {n} times");
+}
+
+#[test]
+fn wakers_and_yield_do_not_allocate() {
+    let rt = Runtime::new().unwrap();
+    let n = measure(&rt, || async {
+        for _ in 0..10_000 {
+            kinetio::yield_now().await;
+        }
+    });
+    assert_eq!(n, 0, "yield allocated {n} times");
+}
+
+#[test]
+fn timers_do_not_allocate() {
+    let rt = Runtime::new().unwrap();
+    let n = measure(&rt, || async {
+        for _ in 0..200 {
+            kinetio::time::sleep(Duration::from_micros(50)).await;
+        }
+        // Cancelled timers too.
+        for _ in 0..200 {
+            let r = kinetio::time::timeout(Duration::from_secs(5), async { 1 }).await;
+            assert_eq!(r, Ok(1));
+        }
+    });
+    assert_eq!(n, 0, "timers allocated {n} times");
+}
+
+#[test]
+fn tcp_round_trips_do_not_allocate() {
+    let rt = Runtime::new().unwrap();
+    let (server, client) = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c = spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (s, _) = listener.accept().await.unwrap();
+        (s, c.await.unwrap())
+    });
+    client.set_nodelay(true).unwrap();
+    let server = std::rc::Rc::new(server);
+    let client = std::rc::Rc::new(client);
+    let bufs = std::cell::RefCell::new(Some((
+        Vec::with_capacity(64),
+        Vec::with_capacity(64),
+        Vec::with_capacity(64),
+    )));
+    let n = measure(&rt, || {
+        let server = server.clone();
+        let client = client.clone();
+        let (mut sbuf, mut out, mut inb) = bufs.borrow_mut().take().unwrap();
+        let bufs = &bufs;
+        async move {
+            let echo = spawn(async move {
+                for _ in 0..1000 {
+                    sbuf.clear();
+                    let (r, b) = server.read(sbuf).await;
+                    assert!(r.unwrap() > 0);
+                    let (r, b) = server.write_all(b).await;
+                    r.unwrap();
+                    sbuf = b;
+                }
+                sbuf
+            });
+            for i in 0..1000u32 {
+                out.clear();
+                out.extend_from_slice(&i.to_le_bytes());
+                let (r, o) = client.write_all(out).await;
+                r.unwrap();
+                out = o;
+                inb.clear();
+                while inb.len() < 4 {
+                    let (r, b) = client.read(inb).await;
+                    assert!(r.unwrap() > 0);
+                    inb = b;
+                }
+                assert_eq!(&inb[..], &i.to_le_bytes());
+            }
+            let sbuf = echo.await.unwrap();
+            *bufs.borrow_mut() = Some((sbuf, out, inb));
+        }
+    });
+    assert_eq!(n, 0, "TCP echo allocated {n} times");
+}
+
+#[test]
+fn counter_sees_allocations() {
+    let before = allocs();
+    let b = std::hint::black_box(Box::new(7u64));
+    drop(b);
+    assert!(allocs() > before, "the counting allocator is not counting");
+}

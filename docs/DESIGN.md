@@ -1,0 +1,124 @@
+# kinetio design
+
+kinetio aims to combine the low latency of thread-per-core io_uring runtimes
+(Monoio, Glommio, Compio) with the robustness people rely on in Tokio, while
+staying dependency-free, allocation-free on hot paths, and idle-quiet.
+
+## Goals
+
+| Goal | How |
+|---|---|
+| Lowest latency | Thread-per-core, shared-nothing. A task never leaves its core, so the hot path takes no locks and touches only core-local cache lines. |
+| Native io_uring | Every socket operation is an SQE. A core flushes all pending SQEs in one `io_uring_enter` per scheduler tick. |
+| Zero allocation | Task memory, I/O op slots, timer entries and wakers are recycled after warmup. Verified by `tests/zero_alloc.rs`. |
+| Lowest CPU | No busy polling. An idle core sleeps inside a single `io_uring_enter` with the next timer deadline as its timeout. Rings use `SINGLE_ISSUER` + `DEFER_TASKRUN` so completion work runs on the owning core without inter-processor interrupts. The ring fd is registered so `io_uring_enter` skips the fd lookup. |
+| Handles CPU-bound work | `spawn_blocking` moves blocking or heavy work to a separate pool, which is the weak spot of pure thread-per-core runtimes. |
+| No dependencies | Syscalls are issued with inline assembly; io_uring structures are declared by hand. Only `std` is used. |
+
+## Architecture
+
+```
+            ┌───────────── core 0 (pinned thread) ─────────────┐
+ spawn ───► │ local run queue (intrusive FIFO)                 │
+            │ remote queue (lock-free MPSC) ◄──── other cores, │
+            │                                     blocking pool│
+            │ task list (intrusive, for shutdown)              │
+            │ timer heap + entry slab                          │
+            │ io_uring ring ── op slab (chunked, stable slots) │
+            │ eventfd (armed read on the ring, for wakeups)    │
+            └──────────────────────────────────────────────────┘
+            core 1 … core N: the same, nothing shared but the remote queues
+```
+
+### Tasks (`src/task.rs`, `src/pool.rs`)
+
+One block per task: a header followed by the future, later replaced by its
+output. The block comes from a per-thread, size-class free list
+(64 B to 8 KiB, cache-line aligned), so spawning after warmup never calls the
+allocator. The header carries an atomic state word (flags + reference count),
+intrusive links for run queues and the core's task list, and the join waker.
+
+* Local spawns start with 3 references (task list, run queue, `JoinHandle`) in
+  one store; completion drops two references in one atomic step.
+* `JoinHandle` is `!Send`. For local tasks the join waker lives in a plain
+  cell, so awaiting a local task does no atomic waker exchange.
+* Tasks point at their core by raw pointer. Instead of a refcount per task,
+  each core counts tasks created and freed; if any outlive the runtime the
+  core's shared state is deliberately kept alive.
+* Panics are caught per task and surfaced as `JoinError::Panic`.
+
+### Scheduling (`src/runtime.rs`)
+
+A tick runs up to 64 tasks, moves cross-thread wakeups from the remote queue
+to the local queue, then either flushes and reaps the ring without blocking
+(more work queued) or parks. Parking sets a `sleeping` flag, rechecks the
+remote queue (Dekker-style, SeqCst on both sides), and calls
+`io_uring_enter(GETEVENTS, min_complete=1, timeout=next timer)`. A wake from
+another thread pushes to the remote queue and writes the eventfd only if the
+core is asleep.
+
+`spawn_on(core, || future)` sends a `Send` closure to another core, which
+builds the (possibly `!Send`) future there.
+
+### I/O driver (`src/driver/`)
+
+`ring.rs` sets up the ring by hand (`io_uring_setup`, three `mmap`s), tries
+`SINGLE_ISSUER | DEFER_TASKRUN | TASKRUN_FLAG`, then `COOP_TASKRUN`, then
+plain, and registers the ring fd. `mod.rs` keeps a chunked slab of op slots;
+slots never move, so a slot can hold kernel-visible scratch data (socket
+addresses for accept/connect) without allocating.
+
+Ownership-based I/O: an `Op<T>` owns the buffers the kernel uses. If the
+future is dropped early, `T` moves into the slot and an `ASYNC_CANCEL` is
+submitted; the slot (and buffers) are released only when the kernel posts the
+completion. An accept that completes after being cancelled has its new fd
+closed. Cancels are submitted immediately rather than batched: on Linux 6.x a
+cancel sharing a batch with a new accept on the same listener can leave the
+new accept stuck (`src/driver/ring.rs` has a regression test).
+
+### Buffers (`src/buf.rs`)
+
+`IoBuf`/`IoBufMut` describe memory with a stable address (`Vec<u8>`,
+`Box<[u8]>`, `&'static [u8]`, `String`). `FixedBuf` is a per-core pool
+registered with `IORING_REGISTER_BUFFERS` and used with `READ_FIXED` /
+`WRITE_FIXED`, so the kernel skips page pinning per operation.
+
+### Timers (`src/time.rs`)
+
+A per-core binary heap of `(deadline, slot, generation)` plus a slab of
+entries. Cancelling bumps the generation; stale heap items are skipped. No
+kernel timer is armed per sleep; only the earliest deadline is passed to the
+park call.
+
+### Blocking pool (`src/blocking.rs`)
+
+Grows on demand to 512 threads, idle threads exit after 10 s. One allocation
+per call holds the closure, result and waker.
+
+## Phased plan
+
+1. **Phase 1 (this PR): core runtime.** Tasks, executor, io_uring driver,
+   timers, TCP, registered buffers, blocking pool, multi-core launcher with
+   `spawn_on`, zero-allocation tests, benchmarks against Tokio and Monoio.
+2. **Phase 2: throughput and portability.**
+   * Opt-in work stealing / task migration between cores for uneven load.
+   * epoll fallback driver for kernels or sandboxes without io_uring
+     (Docker's default seccomp profile blocks it).
+   * Multishot accept and multishot receive with provided buffer rings.
+   * Hierarchical timing wheel for very large timer counts.
+   * UDP, Unix sockets, files, `sendmsg`/`recvmsg`, zero-copy send.
+   * Channels (oneshot, mpsc) built on the same intrusive design.
+3. **Phase 3: ecosystem.**
+   * Tokio-compatible `AsyncRead`/`AsyncWrite` adapters (behind a feature)
+     so hyper, axum and tonic can run on kinetio.
+   * `#[kinetio::main]` / `#[kinetio::test]` (needs a proc-macro crate).
+   * Metrics, tracing hooks, CPU and NUMA topology helpers.
+
+## Known limits
+
+* Linux 5.11+ on x86_64 or aarch64 only (needs `IORING_FEAT_EXT_ARG`).
+* No epoll fallback yet: io_uring must be allowed.
+* A task blocked in synchronous code still stalls its core; use
+  `spawn_blocking` for that.
+* `spawn_blocking` and cross-core `spawn_on` are not allocation-free
+  (one allocation each).
