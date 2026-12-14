@@ -310,10 +310,7 @@ which is what a server does on every request.
 
 kinetio uses 4.2–4.4x less CPU per sleep than Tokio and Monoio, and arms
 and cancels a timeout 4.6x faster than Tokio. Monoio is about 1.3x faster
-than kinetio on the timeout test. Its wakers skip the atomic reference
-count that a kinetio waker pays for on every clone and drop, because
-Monoio's wakers are not safe to send to another thread. kinetio keeps
-cross-thread wakers safe.
+than kinetio on the timeout test; closing that gap is open work.
 
 ## UDP
 
