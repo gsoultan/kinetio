@@ -30,6 +30,7 @@ mod nr {
     pub const GETRUSAGE: usize = 98;
     pub const SCHED_SETAFFINITY: usize = 203;
     pub const SCHED_GETAFFINITY: usize = 204;
+    pub const GETCPU: usize = 309;
     pub const EVENTFD2: usize = 290;
     pub const IO_URING_SETUP: usize = 425;
     pub const IO_URING_ENTER: usize = 426;
@@ -71,6 +72,7 @@ mod nr {
     pub const GETRUSAGE: usize = 165;
     pub const SCHED_SETAFFINITY: usize = 122;
     pub const SCHED_GETAFFINITY: usize = 123;
+    pub const GETCPU: usize = 168;
     pub const EVENTFD2: usize = 19;
     pub const IO_URING_SETUP: usize = 425;
     pub const IO_URING_ENTER: usize = 426;
@@ -270,6 +272,23 @@ pub fn pin_to_cpu(cpu: usize) -> io::Result<()> {
         )
         .map(|_| ())
     }
+}
+
+/// The CPU and NUMA node the calling thread is running on right now.
+pub fn getcpu() -> io::Result<(usize, usize)> {
+    let (mut cpu, mut node) = (0u32, 0u32);
+    unsafe {
+        syscall(
+            nr::GETCPU,
+            &mut cpu as *mut u32 as usize,
+            &mut node as *mut u32 as usize,
+            0,
+            0,
+            0,
+            0,
+        )?;
+    }
+    Ok((cpu as usize, node as usize))
 }
 
 /// The CPUs this process may run on.
@@ -730,6 +749,9 @@ pub mod uring {
 
     pub const IORING_OP_NOP: u8 = 0;
     pub const IORING_OP_FSYNC: u8 = 3;
+    pub const IORING_OP_POLL_ADD: u8 = 6;
+    pub const POLLIN: u32 = 0x001;
+    pub const POLLOUT: u32 = 0x004;
     pub const IORING_OP_SENDMSG: u8 = 9;
     pub const IORING_OP_RECVMSG: u8 = 10;
     pub const IORING_OP_OPENAT: u8 = 18;

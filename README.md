@@ -44,6 +44,29 @@ fn main() {
 }
 ```
 
+With the default `macros` feature:
+
+```rust
+#[kinetio::main]
+async fn main() {
+    kinetio::time::sleep(std::time::Duration::from_millis(5)).await;
+}
+
+#[kinetio::test]
+async fn it_works() {
+    assert_eq!(kinetio::spawn(async { 2 }).await.unwrap(), 2);
+}
+```
+
+### hyper and axum
+
+With the `hyper` feature, wrap a socket in `io::PollStream` and hand it to
+hyper; `compat::HyperExecutor` spawns hyper's background tasks. See
+`examples/hyper_hello.rs` and `examples/axum_hello.rs`
+(`cargo run --release --features hyper --example axum_hello`). The
+`tokio-io` feature adds `tokio::io::AsyncRead`/`AsyncWrite` for other
+Tokio-based libraries.
+
 ## Performance
 
 Single core each, same machine (4 vCPU VM), from [docs/BENCHMARKS.md](docs/BENCHMARKS.md):
@@ -55,6 +78,12 @@ Single core each, same machine (4 vCPU VM), from [docs/BENCHMARKS.md](docs/BENCH
 | 10k concurrent sleeps, CPU per sleep | **196 ns**, 0 allocs | 404 ns, 1 alloc | 344 ns, 1 alloc |
 | TCP echo, 1 conn, requests/s | **31.7k** | 26.7k | 23.6k |
 | TCP echo, 32 conns, server CPU per request | **13.1 µs** | 14.0 µs | 17.5 µs |
+
+HTTP/1.1 keep-alive with hyper, 64 connections, server on 1 core, 0 errors:
+kinetio serves 149k to 163k requests/s with 5.9 to 6.6 µs of CPU per
+request. Tokio serves 91k to 122k with 8.1 to 11.4 µs. About 80% of the
+server's CPU in both is the kernel's TCP code; see
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md#http-with-hyper).
 
 The TCP load generator shares the same 4 vCPUs, so those rows are bounded by
 the clients and loopback TCP; see the notes in the benchmark file. That file
@@ -94,7 +123,12 @@ keeping the work on one core. `sync::mpsc` and `sync::oneshot` pass values
 between tasks and cores without allocating, 2.3–4.3x faster than Tokio's.
 Timers run on a hierarchical timing wheel (about 4.4x less CPU per sleep
 than Tokio), and UDP, Unix sockets and files (`kinetio::fs`) are in.
-Tokio-compatible I/O traits are next.
+
+Phase 3 adds the ecosystem: hyper and axum run on kinetio through
+`io::PollStream` (features `hyper` and `tokio-io`), `#[kinetio::main]` and
+`#[kinetio::test]` come from a dependency-free macro crate, and
+`kinetio::stats()`, thread and park hooks, and `kinetio::topology` (NUMA
+nodes, `Builder::cpus`) help with monitoring and placement.
 
 Requires Linux 5.11+ for io_uring (x86_64 or aarch64). Where io_uring is
 missing or blocked (older kernels, Docker's default seccomp profile) the

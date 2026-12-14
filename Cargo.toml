@@ -12,10 +12,48 @@ categories = ["asynchronous", "network-programming"]
 
 # kinetio has no dependencies: syscalls, io_uring bindings, the task system,
 # the timer and the blocking pool are all written here on top of `std`.
+# The optional ones below only add trait implementations for the wider
+# ecosystem, and are off by default.
 [dependencies]
+tokio = { version = "1", default-features = false, optional = true }
+hyper = { version = "1", default-features = false, optional = true }
+# Our own attribute macros; that crate has no dependencies either.
+kinetio-macros = { version = "0.1.0", path = "macros", optional = true }
+
+[features]
+default = ["macros"]
+# `#[kinetio::main]` and `#[kinetio::test]`.
+macros = ["dep:kinetio-macros"]
+# `tokio::io::AsyncRead`/`AsyncWrite` for `io::PollStream`.
+tokio-io = ["dep:tokio"]
+# `hyper::rt::Read`/`Write` for `io::PollStream`, and `compat::HyperExecutor`.
+hyper = ["dep:hyper"]
+
+# Only for the examples and tests of the optional features.
+[dev-dependencies]
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["service"] }
+http-body-util = "0.1"
+axum = { version = "0.8", default-features = false }
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+
+[[example]]
+name = "hyper_hello"
+required-features = ["hyper"]
+
+[[example]]
+name = "axum_hello"
+required-features = ["hyper"]
+
+[[test]]
+name = "hyper"
+required-features = ["hyper", "tokio-io"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [workspace]
-members = []
+members = ["macros"]
 exclude = ["bench"]
 
 [profile.release]

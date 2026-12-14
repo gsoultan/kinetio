@@ -37,6 +37,9 @@ fn parse_rt(name: &str) -> Mrt {
 
 /// Child process: serve until stdin closes. Prints the address once ready.
 pub fn serve(rt: &str, workers: usize) {
+    if let Some(kind) = rt.strip_prefix("hyper-") {
+        return super::http::serve(kind, workers);
+    }
     let rt = parse_rt(rt);
     let first = reuseport_listener("127.0.0.1:0".parse().unwrap());
     let addr = first.local_addr().unwrap();
@@ -85,15 +88,16 @@ impl Proc {
             .unwrap_or(0)
     }
 
-    /// User + system CPU of the whole server process.
-    fn cpu(&self) -> Duration {
+    /// User and kernel (system) CPU of the whole server process.
+    fn cpu_split(&self) -> (Duration, Duration) {
         let s = std::fs::read_to_string(format!("/proc/{}/stat", self.child.id())).unwrap();
         // Fields after the parenthesised command name; utime and stime are
         // fields 14 and 15 overall.
         let rest = &s[s.rfind(')').unwrap() + 2..];
         let f: Vec<&str> = rest.split_whitespace().collect();
-        let ticks: u64 = f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap();
-        Duration::from_millis(ticks * 10) // USER_HZ is 100 on Linux.
+        // USER_HZ is 100 on Linux.
+        let t = |i: usize| Duration::from_millis(f[i].parse::<u64>().unwrap() * 10);
+        (t(11), t(12))
     }
 
     fn stop(mut self) {
@@ -102,10 +106,23 @@ impl Proc {
     }
 }
 
+/// What the load generator sends and how it knows a reply is complete.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Proto {
+    /// `MSG` bytes, echoed back.
+    Echo,
+    /// A keep-alive `GET /`; the reply ends with the body `Hello, World!`.
+    Http,
+}
+
+const HTTP_REQ: &[u8] = b"GET / HTTP/1.1\r\nHost: bench\r\n\r\n";
+pub(crate) const HTTP_BODY: &[u8] = b"Hello, World!";
+const REPLY_MAX: usize = 512;
+
 #[derive(Default)]
 struct ClientStats {
     requests: u64,
-    errors: u64,
+    pub(crate) errors: u64,
     lat: Vec<Duration>,
 }
 
@@ -113,7 +130,7 @@ struct Conn {
     s: TcpStream,
     got: usize,
     sent_at: Instant,
-    buf: [u8; MSG],
+    buf: [u8; REPLY_MAX],
     dead: bool,
 }
 
@@ -125,6 +142,7 @@ fn client(
     connected: Arc<std::sync::Barrier>,
     measuring: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
+    proto: Proto,
 ) -> ClientStats {
     if let Some(c) = cpu {
         let _ = sys::pin_to_cpu(c);
@@ -151,7 +169,7 @@ fn client(
                     s,
                     got: 0,
                     sent_at: Instant::now(),
-                    buf: [0; MSG],
+                    buf: [0; REPLY_MAX],
                     dead: false,
                 });
             }
@@ -159,12 +177,25 @@ fn client(
         }
     }
     connected.wait();
-    let msg: [u8; MSG] = std::array::from_fn(|i| i as u8);
+    let echo: [u8; MSG] = std::array::from_fn(|i| i as u8);
+    let msg: &[u8] = match proto {
+        Proto::Echo => &echo,
+        Proto::Http => HTTP_REQ,
+    };
+    // Whether the reply in `buf` is complete, and whether it is correct.
+    let complete = |buf: &[u8]| -> Option<bool> {
+        match proto {
+            Proto::Echo => (buf.len() == MSG).then(|| buf == echo),
+            Proto::Http => buf
+                .ends_with(HTTP_BODY)
+                .then(|| buf.starts_with(b"HTTP/1.1 200 OK")),
+        }
+    };
     let send = |c: &mut Conn, st: &mut ClientStats| {
         c.got = 0;
         c.sent_at = Instant::now();
         let mut off = 0;
-        while off < MSG {
+        while off < msg.len() {
             match c.s.write(&msg[off..]) {
                 Ok(n) => off += n,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => std::hint::spin_loop(),
@@ -205,8 +236,8 @@ fn client(
                     }
                     Ok(k) => {
                         c.got += k;
-                        if c.got == MSG {
-                            if c.buf != msg {
+                        if let Some(ok) = complete(&c.buf[..c.got]) {
+                            if !ok {
                                 st.errors += 1;
                             }
                             if measuring.load(Ordering::Relaxed) {
@@ -217,6 +248,10 @@ fn client(
                             if c.dead {
                                 break;
                             }
+                        } else if c.got == REPLY_MAX {
+                            st.errors += 1;
+                            c.dead = true;
+                            break;
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -234,17 +269,25 @@ fn client(
     st
 }
 
-struct LoadResult {
-    rps: f64,
-    p50: Duration,
-    p99: Duration,
-    cpu_per_req: Duration,
-    rss_per_conn_kb: f64,
-    peak_rss_mb: f64,
-    errors: u64,
+pub(crate) struct LoadResult {
+    pub(crate) rps: f64,
+    pub(crate) p50: Duration,
+    pub(crate) p99: Duration,
+    pub(crate) cpu_per_req: Duration,
+    /// Share of the server's CPU spent in the kernel, 0..1.
+    pub(crate) kernel_share: f64,
+    pub(crate) rss_per_conn_kb: f64,
+    pub(crate) peak_rss_mb: f64,
+    pub(crate) errors: u64,
 }
 
-fn run_one(rt: &str, workers: usize, conns: usize, dur: Duration) -> LoadResult {
+pub(crate) fn run_one(
+    rt: &str,
+    workers: usize,
+    conns: usize,
+    dur: Duration,
+    proto: Proto,
+) -> LoadResult {
     let server = Proc::start(rt, workers);
     std::thread::sleep(Duration::from_millis(100));
     let rss_idle = server.status_kb("VmRSS:");
@@ -261,20 +304,22 @@ fn run_one(rt: &str, workers: usize, conns: usize, dur: Duration) -> LoadResult 
             let cpu = client_cpus.get(t).copied();
             let (c, m, d) = (connected.clone(), measuring.clone(), done.clone());
             let addr = server.addr;
-            std::thread::spawn(move || client(addr, share, cpu, c, m, d))
+            std::thread::spawn(move || client(addr, share, cpu, c, m, d, proto))
         })
         .collect();
     connected.wait();
     // Let every connection exchange a few messages before measuring.
     std::thread::sleep(Duration::from_millis(500));
     let rss_loaded = server.status_kb("VmRSS:");
-    let cpu0 = server.cpu();
+    let (u0, k0) = server.cpu_split();
     measuring.store(true, Ordering::SeqCst);
     let t0 = Instant::now();
     std::thread::sleep(dur);
     measuring.store(false, Ordering::SeqCst);
     let elapsed = t0.elapsed();
-    let cpu = server.cpu() - cpu0;
+    let (u1, k1) = server.cpu_split();
+    let (user, kern) = (u1 - u0, k1 - k0);
+    let cpu = user + kern;
     let peak = server.status_kb("VmHWM:");
     done.store(true, Ordering::SeqCst);
     let (mut requests, mut errors, mut lat) = (0u64, 0u64, Vec::new());
@@ -296,6 +341,7 @@ fn run_one(rt: &str, workers: usize, conns: usize, dur: Duration) -> LoadResult 
         p50: pct(0.5),
         p99: pct(0.99),
         cpu_per_req: cpu / requests.max(1) as u32,
+        kernel_share: kern.as_secs_f64() / cpu.as_secs_f64().max(1e-9),
         rss_per_conn_kb: rss_loaded.saturating_sub(rss_idle) as f64 / conns as f64,
         peak_rss_mb: peak as f64 / 1024.0,
         errors,
@@ -332,7 +378,7 @@ pub fn bench_load(quick: bool) {
             if only.as_deref().is_some_and(|o| o != rt) {
                 continue;
             }
-            let r = run_one(rt, workers, conns, dur);
+            let r = run_one(rt, workers, conns, dur, Proto::Echo);
             println!(
                 "| {} | {:.0} | {:.0} µs | {:.0} µs | {:.2} µs | {:.1} KiB | {:.1} MiB | {} |",
                 parse_rt(rt).name(),

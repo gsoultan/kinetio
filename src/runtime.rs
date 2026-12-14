@@ -95,6 +95,7 @@ pub(crate) struct Core {
     /// the runtime at drop whether any task memory still refers to it.
     spawned: Cell<u64>,
     freed: Cell<u64>,
+    hooks: Hooks,
 }
 
 thread_local! {
@@ -230,6 +231,7 @@ impl Core {
             shutting_down: Cell::new(false),
             spawned: Cell::new(0),
             freed: Cell::new(0),
+            hooks: builder.hooks.clone(),
         }))
     }
 
@@ -338,8 +340,14 @@ impl Core {
             self.shared.sleeping.store(false, Relaxed);
             self.driver.borrow_mut().poll()
         } else {
+            if let Some(h) = &self.hooks.park {
+                h();
+            }
             let r = self.driver.borrow_mut().park(timeout);
             self.shared.sleeping.store(false, Relaxed);
+            if let Some(h) = &self.hooks.unpark {
+                h();
+            }
             r
         };
         r.unwrap_or_else(|e| panic!("io_uring error: {e}"));
@@ -439,6 +447,27 @@ unsafe fn main_waker_drop(p: *const ()) {
 // Public API
 // ---------------------------------------------------------------------------
 
+/// Callbacks run at points of a core's life. All are optional; a core that
+/// has none pays one predictable branch at each point.
+#[derive(Clone, Default)]
+pub(crate) struct Hooks {
+    thread_start: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    thread_stop: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    park: Option<Arc<dyn Fn() + Send + Sync>>,
+    unpark: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for Hooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hooks")
+            .field("thread_start", &self.thread_start.is_some())
+            .field("thread_stop", &self.thread_stop.is_some())
+            .field("park", &self.park.is_some())
+            .field("unpark", &self.unpark.is_some())
+            .finish()
+    }
+}
+
 /// Configures and creates runtimes.
 #[derive(Clone, Debug)]
 pub struct Builder {
@@ -450,6 +479,8 @@ pub struct Builder {
     timer_capacity: usize,
     driver: DriverKind,
     buffer_ring: Option<(usize, usize)>,
+    cpus: Option<Vec<usize>>,
+    hooks: Hooks,
 }
 
 impl Default for Builder {
@@ -469,7 +500,50 @@ impl Builder {
             timer_capacity: 1024,
             driver: DriverKind::Auto,
             buffer_ring: None,
+            cpus: None,
+            hooks: Hooks::default(),
         }
+    }
+
+    /// Run the cores of [`Builder::run`] on these CPUs, one core per CPU in
+    /// order (wrapping if there are more workers than CPUs). Defaults to
+    /// every CPU this process may use. Combine with
+    /// [`topology::numa_nodes`](crate::topology::numa_nodes) to keep a
+    /// runtime on one NUMA node. Also sets the worker count to `cpus.len()`.
+    pub fn cpus(mut self, cpus: Vec<usize>) -> Self {
+        if !cpus.is_empty() {
+            self.workers = cpus.len();
+            self.cpus = Some(cpus);
+        }
+        self
+    }
+
+    /// Run `f(core_index)` on each worker thread of [`Builder::run`] once
+    /// it is pinned and before its runtime starts, for example to set up
+    /// thread-local state, logging or tracing context.
+    pub fn on_thread_start(mut self, f: impl Fn(usize) + Send + Sync + 'static) -> Self {
+        self.hooks.thread_start = Some(Arc::new(f));
+        self
+    }
+
+    /// Run `f(core_index)` on each worker thread of [`Builder::run`] after
+    /// its runtime has shut down.
+    pub fn on_thread_stop(mut self, f: impl Fn(usize) + Send + Sync + 'static) -> Self {
+        self.hooks.thread_stop = Some(Arc::new(f));
+        self
+    }
+
+    /// Run `f` each time a core is about to sleep in the kernel for lack of
+    /// work. Keep it short: it runs on the core.
+    pub fn on_park(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+        self.hooks.park = Some(Arc::new(f));
+        self
+    }
+
+    /// Run `f` each time a core wakes up from sleeping in the kernel.
+    pub fn on_unpark(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+        self.hooks.unpark = Some(Arc::new(f));
+        self
     }
 
     /// Size of each core's submission queue (rounded up to a power of two).
@@ -557,7 +631,7 @@ impl Builder {
         let shareds: Vec<Arc<Shared>> = (0..n).map(Shared::new).collect::<io::Result<_>>()?;
         let siblings: Arc<[Arc<Shared>]> = Arc::from(shareds);
         let injector = Arc::new(Injector::new(n));
-        let cpus = sys::allowed_cpus();
+        let cpus = self.cpus.clone().unwrap_or_else(sys::allowed_cpus);
         let f = &f;
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..n)
@@ -573,12 +647,20 @@ impl Builder {
                                     let _ = sys::pin_to_cpu(cpu);
                                 }
                             }
+                            if let Some(h) = &self.hooks.thread_start {
+                                h(i);
+                            }
                             let shared = siblings[i].clone();
                             let rt = Runtime {
                                 core: Core::new(self, shared, siblings, injector)?,
                                 _not_send: PhantomData,
                             };
-                            Ok(rt.block_on(f(i)))
+                            let out = rt.block_on(f(i));
+                            drop(rt);
+                            if let Some(h) = &self.hooks.thread_stop {
+                                h(i);
+                            }
+                            Ok(out)
                         })
                         .expect("failed to spawn kinetio worker thread")
                 })
@@ -653,10 +735,19 @@ impl Runtime {
 
     /// Counters for this core.
     pub fn stats(&self) -> Stats {
-        let d = self.core.driver.borrow();
+        self.core.stats()
+    }
+}
+
+impl Core {
+    fn stats(&self) -> Stats {
+        let d = self.driver.borrow();
         Stats {
-            tasks: self.core.owned.len(),
-            queued: self.core.queue.len(),
+            core: self.shared.index,
+            tasks: self.owned.len(),
+            queued: self.queue.len(),
+            spawned: self.spawned.get() + self.shared.remote_spawned.load(Relaxed),
+            timers: self.timers.borrow().len(),
             io_in_flight: d.in_flight(),
             completions: d.completions,
             parks: d.parks,
@@ -665,7 +756,7 @@ impl Runtime {
             driver: d.kind_name(),
             buffer_ring: d.pool().is_some_and(|p| p.kernel_mode()),
             incremental_buffers: d.pool().is_some_and(|p| p.incremental()),
-            fixed_buffers: self.core.fixed.is_some(),
+            fixed_buffers: self.fixed.is_some(),
         }
     }
 }
@@ -691,8 +782,14 @@ impl Drop for Runtime {
 /// Per-core counters, mostly for tests and tuning.
 #[derive(Debug, Clone, Copy)]
 pub struct Stats {
+    /// Index of the core within its runtime.
+    pub core: usize,
     /// Live tasks owned by the core.
     pub tasks: usize,
+    /// Tasks ever created on this core.
+    pub spawned: u64,
+    /// Timers (sleeps and timeouts) currently armed.
+    pub timers: usize,
     /// Tasks waiting to run.
     pub queued: usize,
     pub io_in_flight: usize,
@@ -711,6 +808,17 @@ pub struct Stats {
     /// Whether small receives share pool buffers (Linux 6.12+).
     pub incremental_buffers: bool,
     pub fixed_buffers: bool,
+}
+
+/// Counters for the current core, from inside any kinetio runtime
+/// (including each core of [`Builder::run`]). Reading them costs a few loads;
+/// the counters themselves are plain per-core integers, so keeping them
+/// costs nothing on the hot path.
+///
+/// # Panics
+/// Outside a kinetio runtime.
+pub fn stats() -> Stats {
+    expect_current().stats()
 }
 
 /// Spawn a task on the current core.

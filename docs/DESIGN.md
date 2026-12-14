@@ -163,10 +163,31 @@ per call holds the closure, result and waker.
      waiting, and senders wait for room in a queue touched only when the
      ring is full. Both work across cores.
 3. **Phase 3: ecosystem.**
-   * Tokio-compatible `AsyncRead`/`AsyncWrite` adapters (behind a feature)
-     so hyper, axum and tonic can run on kinetio.
-   * `#[kinetio::main]` / `#[kinetio::test]` (needs a proc-macro crate).
-   * Metrics, tracing hooks, CPU and NUMA topology helpers.
+   * Ecosystem I/O. Done: `io::PollStream` gives any kinetio stream socket
+     `poll_read`/`poll_write` on borrowed slices. It calls `recv`/`send`
+     directly and, only when the socket is not ready, waits on an io_uring
+     poll request (or the epoll driver's equivalent). It keeps no buffers,
+     so a connection costs only what the library above it holds. After a
+     short read it waits for readiness instead of making a `recv` that
+     would fail; this is limited to io_uring, whose poll reports the
+     socket's live state. The `tokio-io` feature implements
+     `tokio::io::AsyncRead`/`AsyncWrite` and the `hyper` feature
+     `hyper::rt::Read`/`Write` plus `compat::HyperExecutor`, so hyper and
+     axum run unchanged (`examples/hyper_hello.rs`, `examples/axum_hello.rs`).
+     Both features are off by default.
+   * Done: `#[kinetio::main]` and `#[kinetio::test]`, with an optional
+     `workers = N`. The `kinetio-macros` crate rewrites the token stream
+     with `proc_macro` alone, without `syn` or `quote`. It is on by default
+     through the `macros` feature.
+   * Done: observability. `kinetio::stats()` reads the current core's
+     counters (tasks, spawns, armed timers, I/O in flight, completions,
+     parks). `Builder::on_thread_start`/`on_thread_stop` and
+     `on_park`/`on_unpark` hook into each core's life for logging, tracing
+     spans or metrics export. A core without hooks pays one branch.
+   * Done: topology. `topology::numa_nodes()`, `node_of_cpu`, `current_cpu`
+     and `current_node` read `/sys` and `getcpu`, and `Builder::cpus(list)`
+     places cores on chosen CPUs, for example one runtime per NUMA node.
+   * Still to do: tonic example, HTTP/2 benchmark.
 
 ## Known limits
 

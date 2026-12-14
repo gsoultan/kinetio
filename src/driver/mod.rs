@@ -435,6 +435,14 @@ impl Driver {
         }
     }
 
+    /// Whether `IORING_OP_POLL_ADD` reports the socket's current state.
+    /// io_uring's does; the epoll emulation reports edges seen since the
+    /// last `EAGAIN`, so callers there must not skip that `EAGAIN`.
+    #[inline]
+    pub(crate) fn level_poll(&self) -> bool {
+        matches!(self.backend, Backend::Uring(_))
+    }
+
     pub(crate) fn kind_name(&self) -> &'static str {
         match &self.backend {
             Backend::Uring(_) => "io_uring",

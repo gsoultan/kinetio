@@ -10,10 +10,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
-      - run: cargo test --release
-      - run: cargo test --release
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+      - run: cargo build --no-default-features
+      - run: cargo test --workspace
+      - run: cargo test --release --workspace --all-features
+      - run: cargo test --release --workspace --all-features
         env:
           KINETIO_DRIVER: epoll

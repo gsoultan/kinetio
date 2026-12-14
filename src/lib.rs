@@ -41,8 +41,10 @@ mod atomic_waker;
 mod blocking;
 pub mod buf;
 pub mod buf_ring;
+pub mod compat;
 mod driver;
 pub mod fs;
+pub mod io;
 pub mod net;
 mod pool;
 mod runtime;
@@ -51,14 +53,18 @@ pub mod sync;
 pub mod sys;
 mod task;
 pub mod time;
+pub mod topology;
 
 pub use blocking::{spawn_blocking, BlockingHandle};
 pub use driver::DriverKind;
 pub use runtime::{
-    block_on, current_core, num_cores, spawn, spawn_balanced, spawn_on, yield_now, Builder,
+    block_on, current_core, num_cores, spawn, spawn_balanced, spawn_on, stats, yield_now, Builder,
     Runtime, Stats, YieldNow,
 };
 pub use task::{JoinError, JoinHandle};
+
+#[cfg(feature = "macros")]
+pub use kinetio_macros::{main, test};
 
 /// Result type for operations that hand a buffer back to the caller.
 pub type BufResult<T, B> = (std::io::Result<T>, B);
