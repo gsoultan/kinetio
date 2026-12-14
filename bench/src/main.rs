@@ -366,6 +366,8 @@ fn bench_timer(quick: bool) {
 // ---------------------------------------------------------------------------
 
 pub(crate) const MSG: usize = 64;
+/// Buffers in each core's shared pool for the `KinetioPool` servers.
+pub(crate) const POOL_BUFS: usize = 1024;
 
 struct EchoResult {
     requests: u64,
@@ -614,6 +616,9 @@ fn bench_echo(quick: bool) {
 pub(crate) enum Mrt {
     /// kinetio `Builder::run`: one pinned core each, SO_REUSEPORT listener per core.
     Kinetio(kinetio::DriverKind),
+    /// The same, receiving into a shared buffer pool (`recv_stream`) and
+    /// echoing the received buffer back without a copy.
+    KinetioPool(kinetio::DriverKind),
     /// Tokio's work-stealing multi-thread runtime, one shared listener.
     TokioMt,
     /// One Monoio runtime per pinned thread, SO_REUSEPORT listener per thread.
@@ -625,6 +630,8 @@ impl Mrt {
         match self {
             Mrt::Kinetio(kinetio::DriverKind::Epoll) => "kinetio (epoll, per core)",
             Mrt::Kinetio(_) => "kinetio (io_uring, per core)",
+            Mrt::KinetioPool(kinetio::DriverKind::Epoll) => "kinetio (epoll, shared buffers)",
+            Mrt::KinetioPool(_) => "kinetio (io_uring, buffer ring)",
             Mrt::TokioMt => "tokio (multi_thread)",
             Mrt::MonoioPerCore => "monoio (io_uring, per core)",
         }
@@ -683,6 +690,53 @@ pub(crate) fn multi_server(
                                             break;
                                         }
                                         buf = b;
+                                    }
+                                });
+                            }
+                        });
+                        kinetio::spawn_blocking(move || {
+                            ready.wait();
+                        })
+                        .await;
+                        while !stop.load(Ordering::Relaxed) {
+                            kinetio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        accept.abort();
+                        cpu_time(RUSAGE_THREAD) - c0
+                    }
+                })
+                .unwrap();
+            cpus.into_iter().sum()
+        }
+        Mrt::KinetioPool(kind) => {
+            let first = std::sync::Mutex::new(Some(first));
+            let cpus = kinetio::Builder::new()
+                .driver(kind)
+                .workers(workers)
+                .buffer_ring(POOL_BUFS, 4096)
+                .run(|_core| {
+                    let std_l = first
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or_else(|| reuseport_listener(addr));
+                    let stop = stop.clone();
+                    let ready = ready.clone();
+                    async move {
+                        let c0 = cpu_time(RUSAGE_THREAD);
+                        let l = kinetio::net::TcpListener::from(std_l);
+                        let accept = kinetio::spawn(async move {
+                            let mut incoming = l.incoming();
+                            loop {
+                                let Ok(s) = incoming.next().await else { break };
+                                s.set_nodelay(true).unwrap();
+                                kinetio::spawn(async move {
+                                    let Ok(mut rx) = s.recv_stream() else { return };
+                                    while let Some(Ok(buf)) = rx.next().await {
+                                        let (r, _) = s.write_all(buf).await;
+                                        if r.is_err() {
+                                            break;
+                                        }
                                     }
                                 });
                             }

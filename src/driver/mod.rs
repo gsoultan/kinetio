@@ -18,13 +18,16 @@ pub(crate) mod ring;
 
 use std::any::Any;
 use std::cell::UnsafeCell;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use crate::buf_ring::{BufPool, BGID};
 use crate::sys::{self, uring::*, SockAddrBuf};
 use epoll::Epoll;
 use ring::Ring;
@@ -70,6 +73,16 @@ enum SlotState {
     Orphan {
         _keep: Option<Box<dyn Any>>,
     },
+    /// A multishot request: every CQE is queued until the owner reads it.
+    Multi {
+        waker: Option<Waker>,
+        queue: VecDeque<(i32, u32)>,
+        done: bool,
+    },
+    /// A multishot request whose owner went away. Results that carry
+    /// resources (fds, buffers) are released as they arrive; the slot is
+    /// freed by the final CQE.
+    MultiOrphan,
 }
 
 pub(crate) struct Slot {
@@ -90,6 +103,8 @@ pub(crate) struct Slot {
 
 pub(crate) struct Driver {
     backend: Backend,
+    /// Provided buffers. Declared after `backend` so the ring closes first.
+    pool: Option<Rc<BufPool>>,
     chunks: Vec<Box<[Slot]>>,
     free: u32,
     in_flight: usize,
@@ -119,6 +134,7 @@ impl Driver {
         };
         let mut d = Driver {
             backend,
+            pool: None,
             chunks: Vec::with_capacity(64),
             free: NONE,
             in_flight: 0,
@@ -301,6 +317,7 @@ impl Driver {
         let chunks = &mut self.chunks;
         let free = &mut self.free;
         let in_flight = &mut self.in_flight;
+        let pool = self.pool.as_deref();
         let mut eventfd_fired = false;
         let mut total = 0;
         loop {
@@ -318,6 +335,28 @@ impl Driver {
                         .get_unchecked_mut(i / CHUNK)
                         .get_unchecked_mut(i % CHUNK)
                 };
+                match &mut slot.state {
+                    SlotState::Multi { waker, queue, done } => {
+                        queue.push_back((cqe.res, cqe.flags));
+                        if cqe.flags & IORING_CQE_F_MORE == 0 {
+                            *done = true;
+                        }
+                        if let Some(w) = waker.take() {
+                            w.wake();
+                        }
+                        return;
+                    }
+                    SlotState::MultiOrphan => {
+                        release_item(pool, slot.result_is_fd, cqe.res, cqe.flags);
+                        if cqe.flags & IORING_CQE_F_MORE == 0 {
+                            slot.state = SlotState::Free { next: *free };
+                            *free = ud as u32;
+                            *in_flight -= 1;
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
                 match std::mem::replace(
                     &mut slot.state,
                     SlotState::Done {
@@ -394,7 +433,10 @@ impl Driver {
             for idx in 0..(self.chunks.len() * CHUNK) as u32 {
                 if matches!(
                     self.slot(idx).state,
-                    SlotState::Pending { .. } | SlotState::Orphan { .. }
+                    SlotState::Pending { .. }
+                        | SlotState::Orphan { .. }
+                        | SlotState::Multi { done: false, .. }
+                        | SlotState::MultiOrphan
                 ) {
                     self.epoll_cancel(idx);
                 }
@@ -406,7 +448,10 @@ impl Driver {
             for (i, slot) in chunk.iter().enumerate() {
                 if matches!(
                     slot.state,
-                    SlotState::Pending { .. } | SlotState::Orphan { .. }
+                    SlotState::Pending { .. }
+                        | SlotState::Orphan { .. }
+                        | SlotState::Multi { done: false, .. }
+                        | SlotState::MultiOrphan
                 ) {
                     cancels.push((c * CHUNK + i) as u64);
                 }
@@ -426,7 +471,10 @@ impl Driver {
             let pending = self.chunks.iter().flat_map(|c| c.iter()).any(|s| {
                 matches!(
                     s.state,
-                    SlotState::Pending { .. } | SlotState::Orphan { .. }
+                    SlotState::Pending { .. }
+                        | SlotState::Orphan { .. }
+                        | SlotState::Multi { done: false, .. }
+                        | SlotState::MultiOrphan
                 )
             });
             if (!pending && !self.eventfd_armed) || std::time::Instant::now() >= deadline {
@@ -453,6 +501,140 @@ impl Driver {
                 }
             }
         }
+    }
+}
+
+impl Driver {
+    /// Set up the core's provided-buffer pool.
+    pub(crate) fn setup_pool(&mut self, count: usize, size: usize) -> io::Result<()> {
+        let backend = &self.backend;
+        let pool = BufPool::new(count, size, |addr, entries| match backend {
+            Backend::Uring(r) => unsafe { r.register_buf_ring(addr, entries, BGID) },
+            Backend::Epoll(_) => Err(io::ErrorKind::Unsupported.into()),
+        })?;
+        self.pool = Some(pool);
+        Ok(())
+    }
+
+    pub(crate) fn pool(&self) -> Option<&Rc<BufPool>> {
+        self.pool.as_ref()
+    }
+
+    pub(crate) fn is_uring(&self) -> bool {
+        matches!(self.backend, Backend::Uring(_))
+    }
+}
+
+/// Release whatever a result that nobody will read holds: an accepted fd,
+/// or a provided buffer.
+fn release_item(pool: Option<&BufPool>, result_is_fd: bool, res: i32, flags: u32) {
+    if res >= 0 && result_is_fd {
+        sys::close(res);
+    }
+    if flags & IORING_CQE_F_BUFFER != 0 {
+        if let Some(p) = pool {
+            let bid = (flags >> IORING_CQE_BUFFER_SHIFT) as u16;
+            p.recycle(bid);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MultiOp: a multishot request
+// ---------------------------------------------------------------------------
+
+/// A multishot request (accept or receive). Yields each CQE's `(res,
+/// flags)` in order; ends after the CQE without `IORING_CQE_F_MORE`.
+pub(crate) struct MultiOp {
+    idx: u32,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl MultiOp {
+    pub(crate) fn submit(
+        result_is_fd: bool,
+        build: impl FnOnce(&mut Slot) -> io_uring_sqe,
+    ) -> MultiOp {
+        crate::runtime::with_driver(|d| {
+            let idx = d.alloc_slot();
+            let slot = d.slot(idx);
+            slot.result_is_fd = result_is_fd;
+            // One allocation per request, not per message.
+            let queue = VecDeque::with_capacity(16);
+            slot.state = SlotState::Multi {
+                waker: None,
+                queue,
+                done: false,
+            };
+            let mut sqe = build(slot);
+            sqe.user_data = idx as u64;
+            d.push(&sqe);
+            MultiOp {
+                idx,
+                _not_send: PhantomData,
+            }
+        })
+    }
+
+    /// The next result, `None` once the request has ended.
+    pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<(i32, u32)>> {
+        if self.idx == NONE {
+            return Poll::Ready(None);
+        }
+        let idx = self.idx;
+        let r = crate::runtime::with_driver(|d| match &mut d.slot(idx).state {
+            SlotState::Multi { waker, queue, done } => {
+                if let Some(item) = queue.pop_front() {
+                    Poll::Ready(Some(item))
+                } else if *done {
+                    d.free_slot(idx);
+                    Poll::Ready(None)
+                } else {
+                    match waker {
+                        Some(w) if w.will_wake(cx.waker()) => {}
+                        _ => *waker = Some(cx.waker().clone()),
+                    }
+                    Poll::Pending
+                }
+            }
+            _ => unreachable!("multishot slot in invalid state"),
+        });
+        if let Poll::Ready(None) = r {
+            self.idx = NONE;
+        }
+        r
+    }
+}
+
+impl Drop for MultiOp {
+    fn drop(&mut self) {
+        if self.idx == NONE {
+            return;
+        }
+        let idx = self.idx;
+        crate::runtime::try_with_driver(|d| {
+            let pool = d.pool.clone();
+            let slot = d.slot(idx);
+            let fd = slot.result_is_fd;
+            let SlotState::Multi { queue, done, .. } =
+                std::mem::replace(&mut slot.state, SlotState::MultiOrphan)
+            else {
+                unreachable!("multishot slot in invalid state")
+            };
+            for (res, flags) in queue {
+                release_item(pool.as_deref(), fd, res, flags);
+            }
+            if done {
+                d.free_slot(idx);
+            } else {
+                let mut sqe = io_uring_sqe::new(IORING_OP_ASYNC_CANCEL, -1);
+                sqe.addr = idx as u64;
+                sqe.user_data = UD_IGNORE;
+                sqe.flags = IOSQE_CQE_SKIP_SUCCESS;
+                d.push(&sqe);
+                d.submit_now();
+            }
+        });
     }
 }
 

@@ -122,6 +122,13 @@ per call holds the closure, result and waker.
    * Multi-core echo benchmark against Tokio multi-thread and Monoio
      per core. Done.
    * Multishot accept and multishot receive with provided buffer rings.
+     Done: `TcpListener::incoming`, `TcpStream::recv_stream` and
+     `Builder::buffer_ring` (`src/buf_ring.rs`). A multishot request keeps
+     its CQEs in its slot until the owner reads them; dropping it cancels
+     the request and releases any fds or buffers that arrive afterwards.
+     On epoll the driver emulates buffer selection, taking a pool buffer
+     only for the `recv` itself. An empty pool is backpressure: receivers
+     wait for a buffer instead of failing.
    * Hierarchical timing wheel for very large timer counts.
    * UDP, Unix sockets, files, `sendmsg`/`recvmsg`, zero-copy send.
    * Channels (oneshot, mpsc) built on the same intrusive design.

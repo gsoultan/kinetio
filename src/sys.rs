@@ -181,6 +181,7 @@ pub const EEXIST: i32 = 17;
 pub const ENOENT: i32 = 2;
 pub const EINPROGRESS: i32 = 115;
 pub const EALREADY: i32 = 114;
+pub const ENOBUFS: i32 = 105;
 
 // ---------------------------------------------------------------------------
 // Generic file and memory syscalls
@@ -540,12 +541,26 @@ pub mod uring {
 
     pub const IORING_REGISTER_BUFFERS: u32 = 0;
     pub const IORING_REGISTER_RING_FDS: u32 = 20;
+    pub const IORING_REGISTER_PBUF_RING: u32 = 22;
+    pub const IORING_UNREGISTER_PBUF_RING: u32 = 23;
 
     pub const IOSQE_ASYNC: u8 = 1 << 4;
+    pub const IOSQE_BUFFER_SELECT: u8 = 1 << 5;
     pub const IOSQE_CQE_SKIP_SUCCESS: u8 = 1 << 6;
 
     /// `sqe.ioprio` for send/recv: arm the poll before trying (5.19+).
     pub const IORING_RECVSEND_POLL_FIRST: u16 = 1 << 0;
+
+    /// `sqe.ioprio` for `IORING_OP_ACCEPT`: keep accepting (5.19+).
+    pub const IORING_ACCEPT_MULTISHOT: u16 = 1 << 0;
+    /// `sqe.ioprio` for `IORING_OP_RECV`: keep receiving (6.0+).
+    pub const IORING_RECV_MULTISHOT: u16 = 1 << 1;
+
+    /// The CQE carries a provided-buffer id in its upper 16 flag bits.
+    pub const IORING_CQE_F_BUFFER: u32 = 1 << 0;
+    /// More CQEs will follow for this request.
+    pub const IORING_CQE_F_MORE: u32 = 1 << 1;
+    pub const IORING_CQE_BUFFER_SHIFT: u32 = 16;
 
     pub const IORING_OP_NOP: u8 = 0;
     pub const IORING_OP_READ_FIXED: u8 = 4;
@@ -681,6 +696,28 @@ pub mod uring {
         pub iov_len: usize,
     }
 
+    /// One entry of a provided-buffer ring. The ring's tail lives in the
+    /// `resv` field of entry 0.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct io_uring_buf {
+        pub addr: u64,
+        pub len: u32,
+        pub bid: u16,
+        pub resv: u16,
+    }
+
+    #[repr(C)]
+    pub struct io_uring_buf_reg {
+        pub ring_addr: u64,
+        pub ring_entries: u32,
+        pub bgid: u16,
+        pub flags: u16,
+        pub resv: [u64; 3],
+    }
+
+    const _: () = assert!(std::mem::size_of::<io_uring_buf>() == 16);
+    const _: () = assert!(std::mem::size_of::<io_uring_buf_reg>() == 40);
     const _: () = assert!(std::mem::size_of::<io_uring_sqe>() == 64);
     const _: () = assert!(std::mem::size_of::<io_uring_cqe>() == 16);
     const _: () = assert!(std::mem::size_of::<io_uring_params>() == 120);

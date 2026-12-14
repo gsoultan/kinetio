@@ -27,6 +27,8 @@ fn parse_rt(name: &str) -> Mrt {
     match name {
         "kinetio" => Mrt::Kinetio(kinetio::DriverKind::IoUring),
         "kinetio-epoll" => Mrt::Kinetio(kinetio::DriverKind::Epoll),
+        "kinetio-ring" => Mrt::KinetioPool(kinetio::DriverKind::IoUring),
+        "kinetio-epoll-pool" => Mrt::KinetioPool(kinetio::DriverKind::Epoll),
         "tokio" => Mrt::TokioMt,
         "monoio" => Mrt::MonoioPerCore,
         other => panic!("unknown runtime {other}"),
@@ -319,7 +321,14 @@ pub fn bench_load(quick: bool) {
         );
         println!("| runtime | requests/s | p50 | p99 | server CPU/request | server RSS/connection | server peak RSS | errors |");
         println!("|---|---:|---:|---:|---:|---:|---:|---:|");
-        for rt in ["kinetio", "kinetio-epoll", "tokio", "monoio"] {
+        for rt in [
+            "kinetio",
+            "kinetio-ring",
+            "kinetio-epoll",
+            "kinetio-epoll-pool",
+            "tokio",
+            "monoio",
+        ] {
             if only.as_deref().is_some_and(|o| o != rt) {
                 continue;
             }

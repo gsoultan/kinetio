@@ -2,7 +2,7 @@
 
 mod tcp;
 
-pub use tcp::{TcpListener, TcpStream};
+pub use tcp::{Incoming, RecvStream, TcpListener, TcpStream};
 
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};

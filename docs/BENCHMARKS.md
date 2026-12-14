@@ -146,3 +146,35 @@ What this shows, and what it does not:
   Measuring that properly needs the load generator on another machine.
 * Memory per connection is about 4.5–5 KiB for every runtime because
   every server here keeps a 4 KiB read buffer per connection.
+
+### Shared receive buffers
+
+The same load test with two more kinetio servers that receive through
+`TcpStream::recv_stream` into a per-core pool of 1024 × 4 KiB buffers
+(`Builder::buffer_ring`) and accept through `TcpListener::incoming`. On
+io_uring the pool is a registered buffer ring with multishot receive and
+multishot accept; on epoll the driver picks a pool buffer only for the
+moment of the `recv`. Received buffers are echoed back without a copy.
+One 3-second run:
+
+| connections | runtime | requests/s | p50 | p99 | server CPU/request | server RSS/connection | server peak RSS | errors |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1000 | kinetio (io_uring, 4 KiB per connection) | 87359 | 9.2 ms | 18.2 ms | 11.03 µs | 3.0 KiB | 8.1 MiB | 0 |
+| 1000 | kinetio (io_uring, buffer ring) | 80025 | 7.7 ms | 49.3 ms | 12.00 µs | 4.8 KiB | 8.3 MiB | 0 |
+| 1000 | kinetio (epoll, shared buffers) | 92659 | 10.8 ms | 16.2 ms | 10.68 µs | 4.7 KiB | 8.1 MiB | 0 |
+| 1000 | tokio (multi_thread) | 66104 | 3.2 ms | 165.5 ms | 15.08 µs | 4.8 KiB | 7.9 MiB | 0 |
+| 1000 | monoio (io_uring) | 74689 | 10.5 ms | 14.4 ms | 11.96 µs | 1.8 KiB | 7.8 MiB | 0 |
+| 5000 | kinetio (io_uring, 4 KiB per connection) | 48637 | 102.0 ms | 107.7 ms | 19.46 µs | 4.7 KiB | 26.7 MiB | 0 |
+| 5000 | kinetio (io_uring, buffer ring) | 65284 | 69.0 ms | 205.8 ms | 14.81 µs | **1.7 KiB** | **12.1 MiB** | 0 |
+| 5000 | kinetio (epoll, shared buffers) | 63752 | 45.8 ms | 350.5 ms | 15.42 µs | **1.7 KiB** | **11.9 MiB** | 0 |
+| 5000 | tokio (multi_thread) | 112100 | 1.8 ms | 906.1 ms | 8.89 µs | 4.8 KiB | 26.6 MiB | 0 |
+| 5000 | monoio (io_uring) | 43006 | 109.7 ms | 117.2 ms | 20.77 µs | 4.2 KiB | 24.3 MiB | 0 |
+
+At 5000 connections the shared pool cuts the server's peak memory from
+about 26.7 MiB (every other server here) to 12 MiB, and raises kinetio's
+throughput by about a third over its own per-connection-buffer server.
+The 1000-connection rows show no memory difference because 1000 × 4 KiB
+is about the pool's size. When every pool buffer is in use, receives wait
+for one to come back instead of failing (the data waits in the socket),
+which is where the higher p99 of the pooled servers comes from; a pool
+with more, smaller buffers would shorten that wait for small messages.
