@@ -366,8 +366,17 @@ fn bench_timer(quick: bool) {
 // ---------------------------------------------------------------------------
 
 pub(crate) const MSG: usize = 64;
-/// Buffers in each core's shared pool for the `KinetioPool` servers.
-pub(crate) const POOL_BUFS: usize = 1024;
+/// Shape of each core's shared pool for the `KinetioPool` servers:
+/// `POOL=count:size`, 8192 buffers of 512 bytes (4 MiB) by default.
+pub(crate) fn pool_shape() -> (usize, usize) {
+    std::env::var("POOL")
+        .ok()
+        .and_then(|p| {
+            let (c, s) = p.split_once(':')?;
+            Some((c.parse().ok()?, s.parse().ok()?))
+        })
+        .unwrap_or((8192, 512))
+}
 
 struct EchoResult {
     requests: u64,
@@ -713,7 +722,7 @@ pub(crate) fn multi_server(
             let cpus = kinetio::Builder::new()
                 .driver(kind)
                 .workers(workers)
-                .buffer_ring(POOL_BUFS, 4096)
+                .buffer_ring(pool_shape().0, pool_shape().1)
                 .run(|_core| {
                     let std_l = first
                         .lock()

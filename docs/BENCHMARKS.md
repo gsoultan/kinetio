@@ -178,3 +178,30 @@ is about the pool's size. When every pool buffer is in use, receives wait
 for one to come back instead of failing (the data waits in the socket),
 which is where the higher p99 of the pooled servers comes from; a pool
 with more, smaller buffers would shorten that wait for small messages.
+
+#### Pool shape
+
+The pool's total size matters less than its buffer count: with small
+messages each receive takes a whole buffer, so more, smaller buffers keep
+receivers from waiting. 5000 connections, kinetio on io_uring with the
+buffer ring, same 4 MiB pool cut four ways (`POOL=count:size`):
+
+| pool | requests/s | p50 | p99 | peak RSS | errors |
+|---|---:|---:|---:|---:|---:|
+| 1024 × 4 KiB | 77539 | 61.3 ms | 180.3 ms | 11.7 MiB | 0 |
+| 4096 × 1 KiB | 65431 | 38.5 ms | 278.2 ms | 12.7 MiB | 0 |
+| 8192 × 512 B | 79525 | 61.8 ms | 97.5 ms | 13.3 MiB | 0 |
+| 16384 × 256 B | 79534 | 62.8 ms | 95.0 ms | 13.5 MiB | 0 |
+
+With 8192 × 512 B (now the benchmark's default), one more run against the
+others:
+
+| 5000 connections | requests/s | p50 | p99 | server CPU/request | peak RSS | errors |
+|---|---:|---:|---:|---:|---:|---:|
+| kinetio (io_uring, buffer ring) | 79936 | 62.3 ms | 92.2 ms | 11.93 µs | 13.2 MiB | 0 |
+| kinetio (epoll, shared buffers) | 62749 | 79.7 ms | 94.4 ms | 15.56 µs | 10.4 MiB | 0 |
+| tokio (multi_thread) | 85639 | 2.3 ms | 943.6 ms | 11.56 µs | 26.6 MiB | 0 |
+| monoio (io_uring) | 60533 | 34.7 ms | 47.5 ms | 14.21 µs | 13.1 MiB | 0 |
+
+Monoio's peak RSS moved between 13 and 25 MiB across runs; kinetio's and
+Tokio's were stable.
