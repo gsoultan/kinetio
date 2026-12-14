@@ -32,9 +32,9 @@ struct Cache {
 
 impl Drop for Cache {
     fn drop(&mut self) {
-        for class in 0..NUM_CLASSES {
+        for (class, head) in self.heads.iter().enumerate() {
             let layout = class_layout(class);
-            let mut p = self.heads[class].replace(ptr::null_mut());
+            let mut p = head.replace(ptr::null_mut());
             while !p.is_null() {
                 unsafe {
                     let next = (*p).next;
