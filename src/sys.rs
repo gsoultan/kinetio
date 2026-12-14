@@ -38,6 +38,15 @@ mod nr {
     pub const SENDTO: usize = 44;
     pub const RECVFROM: usize = 45;
     pub const ACCEPT4: usize = 288;
+    pub const SENDMSG: usize = 46;
+    pub const RECVMSG: usize = 47;
+    pub const PREAD64: usize = 17;
+    pub const PWRITE64: usize = 18;
+    pub const OPENAT: usize = 257;
+    pub const FSYNC: usize = 74;
+    pub const FDATASYNC: usize = 75;
+    pub const SOCKETPAIR: usize = 53;
+    pub const SHUTDOWN: usize = 48;
     pub const EPOLL_CREATE1: usize = 291;
     pub const EPOLL_CTL: usize = 233;
     pub const EPOLL_PWAIT: usize = 281;
@@ -70,6 +79,15 @@ mod nr {
     pub const SENDTO: usize = 206;
     pub const RECVFROM: usize = 207;
     pub const ACCEPT4: usize = 242;
+    pub const SENDMSG: usize = 211;
+    pub const RECVMSG: usize = 212;
+    pub const PREAD64: usize = 67;
+    pub const PWRITE64: usize = 68;
+    pub const OPENAT: usize = 56;
+    pub const FSYNC: usize = 82;
+    pub const FDATASYNC: usize = 83;
+    pub const SOCKETPAIR: usize = 199;
+    pub const SHUTDOWN: usize = 210;
     pub const EPOLL_CREATE1: usize = 20;
     pub const EPOLL_CTL: usize = 21;
     pub const EPOLL_PWAIT: usize = 22;
@@ -182,6 +200,7 @@ pub const ENOENT: i32 = 2;
 pub const EINPROGRESS: i32 = 115;
 pub const EALREADY: i32 = 114;
 pub const ENOBUFS: i32 = 105;
+pub const ESPIPE: i32 = 29;
 
 // ---------------------------------------------------------------------------
 // Generic file and memory syscalls
@@ -324,7 +343,9 @@ pub fn cpu_time(who: i32) -> std::time::Duration {
 // Sockets
 // ---------------------------------------------------------------------------
 
+pub const AF_UNIX: u16 = 1;
 pub const AF_INET: u16 = 2;
+pub const SOCK_DGRAM: usize = 2;
 pub const AF_INET6: u16 = 10;
 pub const SOCK_STREAM: usize = 1;
 pub const SOCK_CLOEXEC: usize = 0o2000000;
@@ -425,6 +446,147 @@ impl SockAddrBuf {
         }
     }
 }
+
+impl SockAddrBuf {
+    /// Encode a Unix socket path. Returns the buffer and the address length.
+    pub fn from_path(path: &std::path::Path) -> io::Result<(Self, u32)> {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        // sun_path is 108 bytes and needs a terminating NUL.
+        if bytes.len() >= 108 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Unix socket path longer than 107 bytes",
+            ));
+        }
+        let mut buf = Self::zeroed();
+        buf.bytes[..2].copy_from_slice(&AF_UNIX.to_ne_bytes());
+        buf.bytes[2..2 + bytes.len()].copy_from_slice(bytes);
+        Ok((buf, (2 + bytes.len() + 1) as u32))
+    }
+
+    /// The path of a Unix socket address of length `len`, if it has one.
+    pub fn unix_path(&self, len: u32) -> Option<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let len = (len as usize).min(self.bytes.len());
+        if len <= 2 || u16::from_ne_bytes([self.bytes[0], self.bytes[1]]) != AF_UNIX {
+            return None;
+        }
+        let raw = &self.bytes[2..len];
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        if end == 0 {
+            return None;
+        }
+        Some(std::ffi::OsStr::from_bytes(&raw[..end]).into())
+    }
+}
+
+/// `struct iovec`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct iovec {
+    pub iov_base: *mut u8,
+    pub iov_len: usize,
+}
+
+/// `struct msghdr`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct msghdr {
+    pub msg_name: *mut u8,
+    pub msg_namelen: u32,
+    pub msg_iov: *mut iovec,
+    pub msg_iovlen: usize,
+    pub msg_control: *mut u8,
+    pub msg_controllen: usize,
+    pub msg_flags: i32,
+}
+
+impl msghdr {
+    pub const fn zeroed() -> Self {
+        msghdr {
+            msg_name: std::ptr::null_mut(),
+            msg_namelen: 0,
+            msg_iov: std::ptr::null_mut(),
+            msg_iovlen: 0,
+            msg_control: std::ptr::null_mut(),
+            msg_controllen: 0,
+            msg_flags: 0,
+        }
+    }
+}
+
+pub fn bind_raw(fd: i32, addr: &SockAddrBuf, len: u32) -> io::Result<()> {
+    unsafe {
+        syscall(
+            nr::BIND,
+            fd as usize,
+            addr.bytes.as_ptr() as usize,
+            len as usize,
+            0,
+            0,
+            0,
+        )
+        .map(|_| ())
+    }
+}
+
+/// The raw local or peer address of a socket and its length.
+pub fn sockname_raw(peer: bool, fd: i32) -> io::Result<(SockAddrBuf, u32)> {
+    let mut buf = SockAddrBuf::zeroed();
+    let mut len: u32 = buf.bytes.len() as u32;
+    let n = if peer {
+        nr::GETPEERNAME
+    } else {
+        nr::GETSOCKNAME
+    };
+    unsafe {
+        syscall(
+            n,
+            fd as usize,
+            buf.bytes.as_mut_ptr() as usize,
+            &mut len as *mut u32 as usize,
+            0,
+            0,
+            0,
+        )?;
+    }
+    Ok((buf, len))
+}
+
+pub fn socketpair(family: u16, ty: usize) -> io::Result<(i32, i32)> {
+    let mut fds = [0i32; 2];
+    unsafe {
+        syscall(
+            nr::SOCKETPAIR,
+            family as usize,
+            ty | SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr() as usize,
+            0,
+            0,
+        )?;
+    }
+    Ok((fds[0], fds[1]))
+}
+
+pub const SHUT_RD: usize = 0;
+pub const SHUT_WR: usize = 1;
+pub const SHUT_RDWR: usize = 2;
+
+pub fn shutdown(fd: i32, how: usize) -> io::Result<()> {
+    unsafe { syscall(nr::SHUTDOWN, fd as usize, how, 0, 0, 0, 0).map(|_| ()) }
+}
+
+pub const AT_FDCWD: i32 = -100;
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_CREAT: u32 = 0o100;
+pub const O_EXCL: u32 = 0o200;
+pub const O_TRUNC: u32 = 0o1000;
+pub const O_APPEND: u32 = 0o2000;
+pub const O_CLOEXEC: u32 = 0o2000000;
 
 pub fn socket(family: u16, ty: usize) -> io::Result<i32> {
     unsafe {
@@ -567,6 +729,12 @@ pub mod uring {
     pub const IOU_PBUF_RING_INC: u16 = 2;
 
     pub const IORING_OP_NOP: u8 = 0;
+    pub const IORING_OP_FSYNC: u8 = 3;
+    pub const IORING_OP_SENDMSG: u8 = 9;
+    pub const IORING_OP_RECVMSG: u8 = 10;
+    pub const IORING_OP_OPENAT: u8 = 18;
+    /// `fsync` flag: data only (`fdatasync`).
+    pub const IORING_FSYNC_DATASYNC: u32 = 1;
     pub const IORING_OP_READ_FIXED: u8 = 4;
     pub const IORING_OP_WRITE_FIXED: u8 = 5;
     pub const IORING_OP_TIMEOUT: u8 = 11;
@@ -834,6 +1002,77 @@ pub unsafe fn raw_read(fd: i32, buf: *mut u8, len: usize) -> isize {
 #[inline(always)]
 pub unsafe fn raw_write(fd: i32, buf: *const u8, len: usize) -> isize {
     raw6(nr::WRITE, fd as usize, buf as usize, len, 0, 0, 0)
+}
+
+#[inline(always)]
+pub unsafe fn raw_sendmsg(fd: i32, msg: *const msghdr, flags: u32) -> isize {
+    raw6(
+        nr::SENDMSG,
+        fd as usize,
+        msg as usize,
+        flags as usize,
+        0,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_recvmsg(fd: i32, msg: *mut msghdr, flags: u32) -> isize {
+    raw6(
+        nr::RECVMSG,
+        fd as usize,
+        msg as usize,
+        flags as usize,
+        0,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_pread(fd: i32, buf: *mut u8, len: usize, off: u64) -> isize {
+    raw6(
+        nr::PREAD64,
+        fd as usize,
+        buf as usize,
+        len,
+        off as usize,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_pwrite(fd: i32, buf: *const u8, len: usize, off: u64) -> isize {
+    raw6(
+        nr::PWRITE64,
+        fd as usize,
+        buf as usize,
+        len,
+        off as usize,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_openat(dirfd: i32, path: *const u8, flags: u32, mode: u32) -> isize {
+    raw6(
+        nr::OPENAT,
+        dirfd as isize as usize,
+        path as usize,
+        flags as usize,
+        mode as usize,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_fsync(fd: i32, datasync: bool) -> isize {
+    let n = if datasync { nr::FDATASYNC } else { nr::FSYNC };
+    raw6(n, fd as usize, 0, 0, 0, 0, 0)
 }
 
 #[inline(always)]

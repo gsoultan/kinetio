@@ -1,8 +1,13 @@
-//! Networking: TCP over io_uring.
+//! Networking: TCP, UDP and Unix sockets over io_uring (or epoll).
 
+mod stream;
 mod tcp;
+mod udp;
+mod unix;
 
 pub use tcp::{Incoming, RecvStream, TcpListener, TcpStream};
+pub use udp::UdpSocket;
+pub use unix::{UnixListener, UnixStream};
 
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};

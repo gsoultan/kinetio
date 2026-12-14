@@ -4,7 +4,7 @@
 //! from scratch with no dependencies.
 //!
 //! * **Thread-per-core.** Each core is one thread with its own run queue,
-//!   io_uring ring, timer heap and task memory. Tasks never migrate, so they
+//!   io_uring ring, timing wheel and task memory. Tasks never migrate, so they
 //!   need not be `Send` and the hot path takes no locks.
 //! * **io_uring native.** Every socket operation is an io_uring submission.
 //!   A core flushes all its submissions in one `io_uring_enter` per scheduler
@@ -42,6 +42,7 @@ mod blocking;
 pub mod buf;
 pub mod buf_ring;
 mod driver;
+pub mod fs;
 pub mod net;
 mod pool;
 mod runtime;

@@ -180,95 +180,23 @@ impl TcpStream {
     /// Read into the uninitialised tail of `buf` (for a `Vec`, from `len()` up
     /// to `capacity()`). Returns the bytes read; 0 means end of stream.
     pub async fn read<B: IoBufMut>(&self, buf: B) -> BufResult<usize, B> {
-        let fd = self.fd.0;
-        let poll_first = if self.drained.get() {
-            IORING_RECVSEND_POLL_FIRST
-        } else {
-            0
-        };
-        let mut want = 0usize;
-        let op = Op::submit(buf, |buf, _| {
-            let init = buf.bytes_init();
-            let ptr = unsafe { buf.stable_mut_ptr().add(init) };
-            let len = (buf.bytes_total() - init).min(u32::MAX as usize) as u32;
-            want = len as usize;
-            match buf.fixed_index() {
-                Some(index) => {
-                    let mut sqe = io_uring_sqe::new(IORING_OP_READ_FIXED, fd);
-                    sqe.addr = ptr as u64;
-                    sqe.len = len;
-                    sqe.buf_index = index;
-                    sqe
-                }
-                None => {
-                    let mut sqe = io_uring_sqe::new(IORING_OP_RECV, fd);
-                    sqe.addr = ptr as u64;
-                    sqe.len = len;
-                    sqe.ioprio = poll_first;
-                    sqe
-                }
-            }
-        });
-        let (c, mut buf) = op.await;
-        match c.result() {
-            Ok(n) => {
-                // A short read means the socket is (very likely) empty now.
-                self.drained.set((n as usize) < want);
-                let init = buf.bytes_init();
-                unsafe { buf.set_init(init + n as usize) };
-                (Ok(n as usize), buf)
-            }
-            Err(e) => (Err(e), buf),
-        }
+        super::stream::read(self.fd.0, &self.drained, buf).await
     }
 
     /// Write the initialised part of `buf` once. Returns the bytes written,
     /// which may be fewer than offered.
     pub async fn write<B: IoBuf>(&self, buf: B) -> BufResult<usize, B> {
-        self.write_at(buf, 0).await
-    }
-
-    async fn write_at<B: IoBuf>(&self, buf: B, offset: usize) -> BufResult<usize, B> {
-        let fd = self.fd.0;
-        let op = Op::submit(buf, |buf, _| {
-            let ptr = unsafe { buf.stable_ptr().add(offset) };
-            let len = (buf.bytes_init() - offset).min(u32::MAX as usize) as u32;
-            match buf.fixed_index() {
-                Some(index) => {
-                    let mut sqe = io_uring_sqe::new(IORING_OP_WRITE_FIXED, fd);
-                    sqe.addr = ptr as u64;
-                    sqe.len = len;
-                    sqe.buf_index = index;
-                    sqe
-                }
-                None => {
-                    let mut sqe = io_uring_sqe::new(IORING_OP_SEND, fd);
-                    sqe.addr = ptr as u64;
-                    sqe.len = len;
-                    sqe.op_flags = sys::MSG_NOSIGNAL;
-                    sqe
-                }
-            }
-        });
-        let (c, buf) = op.await;
-        (c.result().map(|n| n as usize), buf)
+        super::stream::write_at(self.fd.0, buf, 0).await
     }
 
     /// Write all of the initialised part of `buf`.
-    pub async fn write_all<B: IoBuf>(&self, mut buf: B) -> BufResult<(), B> {
-        let total = buf.bytes_init();
-        let mut done = 0;
-        while done < total {
-            let (r, b) = self.write_at(buf, done).await;
-            buf = b;
-            match r {
-                Ok(0) => return (Err(io::ErrorKind::WriteZero.into()), buf),
-                Ok(n) => done += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return (Err(e), buf),
-            }
-        }
-        (Ok(()), buf)
+    pub async fn write_all<B: IoBuf>(&self, buf: B) -> BufResult<(), B> {
+        super::stream::write_all(self.fd.0, buf).await
+    }
+
+    /// Shut down the read half, the write half, or both.
+    pub fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        super::stream::shutdown(self.fd.0, how)
     }
 
     /// Disable Nagle's algorithm.

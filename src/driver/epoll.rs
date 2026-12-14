@@ -169,7 +169,11 @@ impl Drop for Epoll {
 fn wants_write(opcode: u8) -> bool {
     matches!(
         opcode,
-        IORING_OP_SEND | IORING_OP_WRITE | IORING_OP_WRITE_FIXED | IORING_OP_CONNECT
+        IORING_OP_SEND
+            | IORING_OP_SENDMSG
+            | IORING_OP_WRITE
+            | IORING_OP_WRITE_FIXED
+            | IORING_OP_CONNECT
     )
 }
 
@@ -275,12 +279,46 @@ impl Driver {
                         s.len as usize,
                         s.op_flags | sys::MSG_DONTWAIT | sys::MSG_NOSIGNAL,
                     ),
+                    IORING_OP_SENDMSG => sys::raw_sendmsg(
+                        fd,
+                        s.addr as *const sys::msghdr,
+                        s.op_flags | sys::MSG_DONTWAIT | sys::MSG_NOSIGNAL,
+                    ),
+                    IORING_OP_RECVMSG => sys::raw_recvmsg(
+                        fd,
+                        s.addr as *mut sys::msghdr,
+                        s.op_flags | sys::MSG_DONTWAIT,
+                    ),
+                    // An offset of -1 means "current position", as in io_uring;
+                    // anything else is a positioned read unless the fd cannot
+                    // seek (a socket or pipe).
                     IORING_OP_READ | IORING_OP_READ_FIXED => {
-                        sys::raw_read(fd, s.addr as *mut u8, s.len as usize)
+                        let p = s.addr as *mut u8;
+                        match s.off {
+                            u64::MAX => sys::raw_read(fd, p, s.len as usize),
+                            off => match sys::raw_pread(fd, p, s.len as usize, off) {
+                                r if r == -(sys::ESPIPE as isize) => {
+                                    sys::raw_read(fd, p, s.len as usize)
+                                }
+                                r => r,
+                            },
+                        }
                     }
                     IORING_OP_WRITE | IORING_OP_WRITE_FIXED => {
-                        sys::raw_write(fd, s.addr as *const u8, s.len as usize)
+                        let p = s.addr as *const u8;
+                        match s.off {
+                            u64::MAX => sys::raw_write(fd, p, s.len as usize),
+                            off => match sys::raw_pwrite(fd, p, s.len as usize, off) {
+                                r if r == -(sys::ESPIPE as isize) => {
+                                    sys::raw_write(fd, p, s.len as usize)
+                                }
+                                r => r,
+                            },
+                        }
                     }
+                    // Files are not pollable: these run right away.
+                    IORING_OP_OPENAT => sys::raw_openat(fd, s.addr as *const u8, s.op_flags, s.len),
+                    IORING_OP_FSYNC => sys::raw_fsync(fd, s.op_flags & IORING_FSYNC_DATASYNC != 0),
                     IORING_OP_ACCEPT => sys::raw_accept4(
                         fd,
                         s.addr as *mut u8,

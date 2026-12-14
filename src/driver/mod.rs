@@ -110,6 +110,9 @@ pub(crate) struct Slot {
 pub(crate) struct Scratch {
     pub(crate) addr: UnsafeCell<SockAddrBuf>,
     pub(crate) addrlen: UnsafeCell<u32>,
+    /// For `sendmsg`/`recvmsg`: the header and its one iovec.
+    pub(crate) msg: UnsafeCell<crate::sys::msghdr>,
+    pub(crate) iov: UnsafeCell<crate::sys::iovec>,
 }
 
 impl Slot {
@@ -119,6 +122,11 @@ impl Slot {
             Box::new(Scratch {
                 addr: UnsafeCell::new(SockAddrBuf::zeroed()),
                 addrlen: UnsafeCell::new(0),
+                msg: UnsafeCell::new(crate::sys::msghdr::zeroed()),
+                iov: UnsafeCell::new(crate::sys::iovec {
+                    iov_base: std::ptr::null_mut(),
+                    iov_len: 0,
+                }),
             })
         })
     }
@@ -723,6 +731,13 @@ impl<T: 'static> Op<T> {
     }
 
     /// Address of this op's slot scratch space. Slots never move.
+    /// The slot's scratch memory. It stays valid until a later submission
+    /// reuses the slot, so it can be read right after the op completes.
+    pub(crate) fn scratch_ptr(&self) -> *const Scratch {
+        let idx = self.idx;
+        crate::runtime::with_driver(|d| d.slot(idx).scratch() as *const Scratch)
+    }
+
     pub(crate) fn scratch_addr(&self) -> *const SockAddrBuf {
         let idx = self.idx;
         crate::runtime::with_driver(|d| d.slot(idx).scratch().addr.get() as *const SockAddrBuf)

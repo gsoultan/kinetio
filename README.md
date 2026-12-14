@@ -92,7 +92,9 @@ load: unstarted tasks go to whichever core is free first, which matches
 Tokio's work stealing on a skewed load and runs about 3.8x faster than
 keeping the work on one core. `sync::mpsc` and `sync::oneshot` pass values
 between tasks and cores without allocating, 2.3–4.3x faster than Tokio's.
-UDP and Tokio-compatible I/O traits are next.
+Timers run on a hierarchical timing wheel (about 4.4x less CPU per sleep
+than Tokio), and UDP, Unix sockets and files (`kinetio::fs`) are in.
+Tokio-compatible I/O traits are next.
 
 Requires Linux 5.11+ for io_uring (x86_64 or aarch64). Where io_uring is
 missing or blocked (older kernels, Docker's default seccomp profile) the
