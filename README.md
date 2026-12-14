@@ -87,7 +87,10 @@ receives into a shared per-core buffer pool (`TcpStream::recv_stream` with
 `Builder::buffer_ring`), so idle connections hold no read buffer and
 small messages share one buffer. With 10,000 idle connections a kinetio
 server uses 0.6–0.7 KiB per connection, against 4.5–4.8 KiB for Tokio and
-Monoio ([benchmarks](docs/BENCHMARKS.md)). Work stealing, channels, UDP and
+Monoio ([benchmarks](docs/BENCHMARKS.md)). `spawn_balanced` spreads uneven
+load: unstarted tasks go to whichever core is free first, which matches
+Tokio's work stealing on a skewed load and runs about 3.8x faster than
+keeping the work on one core. Channels, UDP and
 Tokio-compatible I/O traits are next.
 
 Requires Linux 5.11+ for io_uring (x86_64 or aarch64). Where io_uring is

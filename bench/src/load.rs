@@ -360,7 +360,13 @@ pub fn bench_idle() {
         println!("\n## Idle connections: {conns}, after one 64-byte echo each, server on 1 core\n");
         println!("| runtime | server RSS/connection | server RSS total | errors |");
         println!("|---|---:|---:|---:|");
-        for rt in ["kinetio", "kinetio-ring", "kinetio-epoll-pool", "tokio", "monoio"] {
+        for rt in [
+            "kinetio",
+            "kinetio-ring",
+            "kinetio-epoll-pool",
+            "tokio",
+            "monoio",
+        ] {
             if only.as_deref().is_some_and(|o| o != rt) {
                 continue;
             }

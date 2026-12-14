@@ -116,7 +116,14 @@ per call holds the closure, result and waker.
    timers, TCP, registered buffers, blocking pool, multi-core launcher with
    `spawn_on`, zero-allocation tests, benchmarks against Tokio and Monoio.
 2. **Phase 2: throughput and portability.**
-   * Opt-in work stealing / task migration between cores for uneven load.
+   * Opt-in spreading of uneven load across cores. Done: `spawn_balanced`
+     puts an unstarted task on a runtime-wide intrusive queue; a core takes
+     a fair share (at most 32, in one lock) whenever its own queue runs
+     dry, and every 32 scheduler passes while busy. Pushing wakes one
+     sleeping core. A task becomes the taking core's own on first poll and
+     never moves again, so its future may hold `!Send` state and nothing
+     on the hot path pays for cross-core synchronisation. The last core to
+     shut down cancels whatever was never taken.
    * epoll fallback driver for kernels or sandboxes without io_uring
      (Docker's default seccomp profile blocks it). Done.
    * Multi-core echo benchmark against Tokio multi-thread and Monoio
