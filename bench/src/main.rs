@@ -17,7 +17,11 @@
 //!   and one Monoio runtime per pinned thread. Half the CPUs serve, the
 //!   other half run the clients (`WORKERS=n` overrides).
 //!
-//! Usage: `cargo run --release -- [spawn|yield|timer|echo|multi|all] [--quick]`
+//! * `load`: many connections (100, 1000, 5000) against the server in its
+//!   own process, with a runtime-neutral epoll load generator. Adds server
+//!   memory per connection and an error count (see `load.rs`).
+//!
+//! Usage: `cargo run --release -- [spawn|yield|timer|echo|multi|load|all] [--quick]`
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -28,6 +32,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kinetio::sys::{cpu_time, pin_to_cpu, RUSAGE_THREAD};
+
+mod load;
 
 // ---------------------------------------------------------------------------
 // Allocation counting (per thread)
@@ -359,7 +365,7 @@ fn bench_timer(quick: bool) {
 // TCP echo
 // ---------------------------------------------------------------------------
 
-const MSG: usize = 64;
+pub(crate) const MSG: usize = 64;
 
 struct EchoResult {
     requests: u64,
@@ -605,7 +611,7 @@ fn bench_echo(quick: bool) {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-enum Mrt {
+pub(crate) enum Mrt {
     /// kinetio `Builder::run`: one pinned core each, SO_REUSEPORT listener per core.
     Kinetio(kinetio::DriverKind),
     /// Tokio's work-stealing multi-thread runtime, one shared listener.
@@ -615,7 +621,7 @@ enum Mrt {
 }
 
 impl Mrt {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Mrt::Kinetio(kinetio::DriverKind::Epoll) => "kinetio (epoll, per core)",
             Mrt::Kinetio(_) => "kinetio (io_uring, per core)",
@@ -626,7 +632,7 @@ impl Mrt {
 }
 
 /// A listening socket with SO_REUSEPORT, as a std listener.
-fn reuseport_listener(addr: SocketAddr) -> std::net::TcpListener {
+pub(crate) fn reuseport_listener(addr: SocketAddr) -> std::net::TcpListener {
     use std::os::fd::{FromRawFd, IntoRawFd};
     let l = kinetio::net::TcpListener::bind_reuseport(addr).unwrap();
     unsafe { std::net::TcpListener::from_raw_fd(l.into_raw_fd()) }
@@ -634,7 +640,7 @@ fn reuseport_listener(addr: SocketAddr) -> std::net::TcpListener {
 
 /// Run the echo server on `workers` cores until `stop`; returns the total
 /// CPU time of the server threads.
-fn multi_server(
+pub(crate) fn multi_server(
     rt: Mrt,
     workers: usize,
     addr: SocketAddr,
@@ -938,6 +944,10 @@ fn bench_multi(quick: bool) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("serve") {
+        load::serve(&args[1], args[2].parse().unwrap());
+        return;
+    }
     let quick = args.iter().any(|a| a == "--quick");
     let which = args
         .iter()
@@ -962,5 +972,8 @@ fn main() {
     }
     if matches!(which, "multi" | "all") {
         bench_multi(quick);
+    }
+    if matches!(which, "load" | "all") {
+        load::bench_load(quick);
     }
 }

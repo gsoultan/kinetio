@@ -100,3 +100,49 @@ at about 260–275k requests/s. Individual runs varied by up to 2x (Tokio
 ranged from 109k to 274k), so these rows show that all four scale to
 2 cores, not which one scales best. Separating them needs a machine with
 more cores, or the load generator on a second machine.
+
+## Load: 100 to 5000 connections, server in its own process
+
+`cargo run --release -- load` (`CONNS=100,1000,5000`, `WORKERS=1`). The
+server runs as a separate process (`kinetio-bench serve <runtime>`) so its
+CPU and memory come from `/proc/<pid>` alone. The load generator is
+runtime-neutral: plain non-blocking sockets on raw epoll, one thread on
+each of the 3 other CPUs, closed loop per connection (send 64 bytes, wait
+for the echo, verify it, repeat). Every connect failure, reset, EOF and
+corrupted echo counts as an error. Tokio runs its multi-thread runtime
+with one worker. Two 3-second runs; the second is shown.
+
+| connections | runtime | requests/s | p50 | p99 | server CPU/request | server RSS/connection | errors |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 100 | kinetio (io_uring) | 126039 | 716 µs | 2125 µs | 7.64 µs | 5.2 KiB | 0 |
+| 100 | kinetio (epoll) | 122785 | 805 µs | 1380 µs | 8.06 µs | 4.6 KiB | 0 |
+| 100 | tokio (multi_thread) | 109245 | 791 µs | 2184 µs | 9.03 µs | 4.8 KiB | 0 |
+| 100 | monoio (io_uring) | 120456 | 791 µs | 2030 µs | 8.22 µs | 4.8 KiB | 0 |
+| 1000 | kinetio (io_uring) | 71748 | 12449 µs | 17280 µs | 13.75 µs | 3.0 KiB | 0 |
+| 1000 | kinetio (epoll) | 100042 | 9980 µs | 14429 µs | 9.89 µs | 4.6 KiB | 0 |
+| 1000 | tokio (multi_thread) | 91673 | 2202 µs | 162131 µs | 10.69 µs | 4.8 KiB | 0 |
+| 1000 | monoio (io_uring) | 119639 | 7237 µs | 11951 µs | 7.58 µs | 2.5 KiB | 0 |
+| 5000 | kinetio (io_uring) | 61363 | 80200 µs | 99837 µs | 15.21 µs | 4.7 KiB | 0 |
+| 5000 | kinetio (epoll) | 59677 | 86820 µs | 115299 µs | 16.48 µs | 4.8 KiB | 0 |
+| 5000 | tokio (multi_thread) | 78596 | 2677 µs | 939037 µs | 12.55 µs | 4.8 KiB | 0 |
+| 5000 | monoio (io_uring) | 51416 | 100182 µs | 110086 µs | 16.98 µs | 4.3 KiB | 0 |
+
+What this shows, and what it does not:
+
+* No runtime produced an error at any load.
+* At 100 connections kinetio leads on throughput and CPU per request.
+* At 1000 and 5000 connections Tokio's total throughput is higher, but it
+  gets there by starving connections: its p99 is 13 to 350 times its p50
+  (939 ms at 5000 connections). kinetio and Monoio serve every connection
+  in turn, so p50 and p99 stay close, which is what Little's law predicts
+  for a fair server (5000 connections / 61k requests/s ≈ 82 ms).
+* Server CPU per request is noisy between runs (Monoio at 1000 connections
+  moved from 13.0 µs to 7.6 µs between the two runs). Profiling shows over
+  90% of the server's CPU in the kernel TCP stack for every runtime, and
+  the largest single item (25–40%) is the loopback send waking a sleeping
+  client thread, which is charged to the server. How often that happens
+  depends on how a runtime orders its responses, not on how much work the
+  runtime itself does, so these rows cannot rank the runtimes on CPU.
+  Measuring that properly needs the load generator on another machine.
+* Memory per connection is about 4.5–5 KiB for every runtime because
+  every server here keeps a 4 KiB read buffer per connection.
