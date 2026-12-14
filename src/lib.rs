@@ -50,6 +50,7 @@ mod task;
 pub mod time;
 
 pub use blocking::{spawn_blocking, BlockingHandle};
+pub use driver::DriverKind;
 pub use runtime::{
     block_on, current_core, num_cores, spawn, spawn_on, yield_now, Builder, Runtime, Stats,
     YieldNow,

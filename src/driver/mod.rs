@@ -7,7 +7,13 @@
 //!
 //! Submissions are only queued here; the executor flushes them in one
 //! `io_uring_enter` per scheduler tick, or when it goes to sleep.
+//!
+//! Where io_uring is unavailable (old kernels, or sandboxes such as Docker's
+//! default seccomp profile that block it) the same operations run on an
+//! epoll backend instead: see [`epoll`]. Operations are still described as
+//! SQEs, so the rest of the runtime does not know which backend it is on.
 
+pub(crate) mod epoll;
 pub(crate) mod ring;
 
 use std::any::Any;
@@ -20,7 +26,26 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use crate::sys::{self, uring::*, SockAddrBuf};
+use epoll::Epoll;
 use ring::Ring;
+
+/// Which kernel interface a core uses for I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DriverKind {
+    /// io_uring when the kernel allows it, epoll otherwise. The environment
+    /// variable `KINETIO_DRIVER` (`io_uring` or `epoll`) overrides this.
+    #[default]
+    Auto,
+    /// io_uring only; building a runtime fails without it.
+    IoUring,
+    /// epoll, even where io_uring is available.
+    Epoll,
+}
+
+enum Backend {
+    Uring(Ring),
+    Epoll(Epoll),
+}
 
 const CHUNK: usize = 1024;
 /// CQEs with this user_data carry nothing we wait for.
@@ -55,10 +80,16 @@ pub(crate) struct Slot {
     /// The op returns a new fd (accept). If it completes after its future
     /// was dropped, close that fd instead of leaking it.
     pub(crate) result_is_fd: bool,
+    /// epoll backend: the operation to (re)attempt when the fd is ready.
+    sqe: io_uring_sqe,
+    /// epoll backend: a non-blocking connect is in progress.
+    connecting: bool,
+    /// epoll backend: next slot waiting on the same fd and direction.
+    next_waiter: u32,
 }
 
 pub(crate) struct Driver {
-    ring: Ring,
+    backend: Backend,
     chunks: Vec<Box<[Slot]>>,
     free: u32,
     in_flight: usize,
@@ -72,10 +103,22 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
-    pub(crate) fn new(entries: u32, eventfd: i32) -> io::Result<Driver> {
-        let ring = Ring::new(entries)?;
+    pub(crate) fn new(entries: u32, eventfd: i32, kind: DriverKind) -> io::Result<Driver> {
+        let kind = match (kind, std::env::var("KINETIO_DRIVER").as_deref()) {
+            (DriverKind::Auto, Ok("epoll")) => DriverKind::Epoll,
+            (DriverKind::Auto, Ok("io_uring" | "iouring" | "uring")) => DriverKind::IoUring,
+            (k, _) => k,
+        };
+        let backend = match kind {
+            DriverKind::IoUring => Backend::Uring(Ring::new(entries)?),
+            DriverKind::Epoll => Backend::Epoll(Epoll::new(eventfd)?),
+            DriverKind::Auto => match Ring::new(entries) {
+                Ok(r) => Backend::Uring(r),
+                Err(_) => Backend::Epoll(Epoll::new(eventfd)?),
+            },
+        };
         let mut d = Driver {
-            ring,
+            backend,
             chunks: Vec::with_capacity(64),
             free: NONE,
             in_flight: 0,
@@ -108,6 +151,9 @@ impl Driver {
                 addr: UnsafeCell::new(SockAddrBuf::zeroed()),
                 addrlen: UnsafeCell::new(0),
                 result_is_fd: false,
+                sqe: io_uring_sqe::new(0, -1),
+                connecting: false,
+                next_waiter: NONE,
             })
             .collect();
         self.chunks.push(chunk);
@@ -137,6 +183,7 @@ impl Driver {
         };
         slot.state = SlotState::Pending { waker: None };
         slot.result_is_fd = false;
+        slot.connecting = false;
         self.free = next;
         self.in_flight += 1;
         idx
@@ -150,40 +197,86 @@ impl Driver {
         self.in_flight -= 1;
     }
 
-    /// Queue an SQE, flushing the ring first if it is full.
+    /// Queue an SQE, flushing the ring first if it is full. On the epoll
+    /// backend the operation is attempted right away instead.
     #[inline]
     pub(crate) fn push(&mut self, sqe: &io_uring_sqe) {
-        while !self.ring.push(sqe) {
-            self.flush_full();
+        match &mut self.backend {
+            Backend::Uring(ring) => {
+                if !ring.push(sqe) {
+                    self.flush_full(sqe);
+                }
+            }
+            Backend::Epoll(_) => self.epoll_submit(sqe),
         }
     }
 
     #[cold]
-    fn flush_full(&mut self) {
-        if let Err(e) = self.ring.submit() {
-            panic!("io_uring submit failed: {e}");
+    fn flush_full(&mut self, sqe: &io_uring_sqe) {
+        loop {
+            let Backend::Uring(ring) = &mut self.backend else {
+                unreachable!()
+            };
+            if let Err(e) = ring.submit() {
+                panic!("io_uring submit failed: {e}");
+            }
+            self.reap();
+            let Backend::Uring(ring) = &mut self.backend else {
+                unreachable!()
+            };
+            if ring.push(sqe) {
+                return;
+            }
         }
-        self.reap();
+    }
+
+    /// Submit what is queued right now (used for cancellations).
+    fn submit_now(&mut self) {
+        if let Backend::Uring(ring) = &mut self.backend {
+            let _ = ring.submit();
+        }
     }
 
     /// Flush submissions and collect completions without blocking.
     #[inline]
     pub(crate) fn poll(&mut self) -> io::Result<()> {
-        self.ring.submit()?;
-        self.reap();
+        match &mut self.backend {
+            Backend::Uring(ring) => {
+                ring.submit()?;
+                self.reap();
+            }
+            Backend::Epoll(ep) => {
+                if ep.should_poll() {
+                    self.epoll_wait(Some(Duration::ZERO))?;
+                }
+            }
+        }
         Ok(())
     }
 
     /// Flush submissions and sleep until an event or the timeout.
     pub(crate) fn park(&mut self, timeout: Option<Duration>) -> io::Result<()> {
-        self.arm_eventfd();
-        if timeout == Some(Duration::ZERO) || self.ring.has_completions() {
-            self.ring.submit()?;
-        } else {
-            self.parks += 1;
-            self.ring.submit_and_wait(timeout)?;
+        match &mut self.backend {
+            Backend::Uring(_) => {
+                self.arm_eventfd();
+                let Backend::Uring(ring) = &mut self.backend else {
+                    unreachable!()
+                };
+                if timeout == Some(Duration::ZERO) || ring.has_completions() {
+                    ring.submit()?;
+                } else {
+                    self.parks += 1;
+                    ring.submit_and_wait(timeout)?;
+                }
+                self.reap();
+            }
+            Backend::Epoll(_) => {
+                if timeout != Some(Duration::ZERO) {
+                    self.parks += 1;
+                }
+                self.epoll_wait(timeout)?;
+            }
         }
-        self.reap();
         Ok(())
     }
 
@@ -201,6 +294,9 @@ impl Driver {
 
     /// Drain the completion ring, waking the tasks that wait on each op.
     pub(crate) fn reap(&mut self) -> usize {
+        let Backend::Uring(ring) = &mut self.backend else {
+            return 0;
+        };
         // Split borrows: the closure needs the slab, the loop needs the ring.
         let chunks = &mut self.chunks;
         let free = &mut self.free;
@@ -208,7 +304,7 @@ impl Driver {
         let mut eventfd_fired = false;
         let mut total = 0;
         loop {
-            let n = self.ring.reap(|cqe| {
+            let n = ring.reap(|cqe| {
                 let ud = cqe.user_data;
                 if ud >= UD_EVENTFD {
                     if ud == UD_EVENTFD {
@@ -264,19 +360,47 @@ impl Driver {
     }
 
     pub(crate) fn ring_fd(&self) -> i32 {
-        self.ring.fd()
+        match &self.backend {
+            Backend::Uring(r) => r.fd(),
+            Backend::Epoll(_) => -1,
+        }
+    }
+
+    pub(crate) fn kind_name(&self) -> &'static str {
+        match &self.backend {
+            Backend::Uring(_) => "io_uring",
+            Backend::Epoll(_) => "epoll",
+        }
     }
 
     pub(crate) fn uses_defer_taskrun(&self) -> bool {
-        self.ring.uses_defer_taskrun()
+        match &self.backend {
+            Backend::Uring(r) => r.uses_defer_taskrun(),
+            Backend::Epoll(_) => false,
+        }
     }
 
     pub(crate) unsafe fn register_buffers(&self, iovecs: &[iovec]) -> io::Result<()> {
-        self.ring.register_buffers(iovecs)
+        match &self.backend {
+            Backend::Uring(r) => r.register_buffers(iovecs),
+            Backend::Epoll(_) => Err(io::ErrorKind::Unsupported.into()),
+        }
     }
 
     /// Cancel everything in flight and wait for the kernel to let go of it.
     pub(crate) fn shutdown(&mut self) {
+        if let Backend::Epoll(_) = self.backend {
+            // Nothing is in the kernel's hands: just fail the waiters.
+            for idx in 0..(self.chunks.len() * CHUNK) as u32 {
+                if matches!(
+                    self.slot(idx).state,
+                    SlotState::Pending { .. } | SlotState::Orphan { .. }
+                ) {
+                    self.epoll_cancel(idx);
+                }
+            }
+            return;
+        }
         let mut cancels = Vec::new();
         for (c, chunk) in self.chunks.iter().enumerate() {
             for (i, slot) in chunk.iter().enumerate() {
@@ -308,7 +432,9 @@ impl Driver {
             if (!pending && !self.eventfd_armed) || std::time::Instant::now() >= deadline {
                 break;
             }
-            let _ = self.ring.submit_and_wait(Some(Duration::from_millis(10)));
+            if let Backend::Uring(ring) = &mut self.backend {
+                let _ = ring.submit_and_wait(Some(Duration::from_millis(10)));
+            }
             self.reap();
         }
         if self
@@ -455,7 +581,7 @@ impl<T: 'static> Drop for Op<T> {
                     // with a new request on the same socket, the kernel can
                     // leave the new request waiting forever (accept on 6.x).
                     // Cancellation is the cold path, so one syscall is fine.
-                    let _ = d.ring.submit();
+                    d.submit_now();
                 }
             }
         });

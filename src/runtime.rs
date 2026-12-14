@@ -13,7 +13,7 @@ use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::{Duration, Instant};
 
 use crate::buf::FixedPool;
-use crate::driver::Driver;
+use crate::driver::{Driver, DriverKind};
 use crate::sys;
 use crate::task::{self, JoinHandle, LocalQueue, OwnedList, RemoteQueue, TaskRef};
 use crate::time::Timers;
@@ -194,7 +194,7 @@ impl Core {
         shared: Arc<Shared>,
         siblings: Arc<[Arc<Shared>]>,
     ) -> io::Result<Box<Core>> {
-        let driver = Driver::new(builder.entries, shared.eventfd)?;
+        let driver = Driver::new(builder.entries, shared.eventfd, builder.driver)?;
         let fixed = match builder.fixed_buffers {
             Some((count, size)) => {
                 let pool =
@@ -383,6 +383,7 @@ pub struct Builder {
     fixed_buffers: Option<(usize, usize)>,
     fixed_buffers_required: bool,
     timer_capacity: usize,
+    driver: DriverKind,
 }
 
 impl Default for Builder {
@@ -400,6 +401,7 @@ impl Builder {
             fixed_buffers: None,
             fixed_buffers_required: false,
             timer_capacity: 1024,
+            driver: DriverKind::Auto,
         }
     }
 
@@ -433,6 +435,15 @@ impl Builder {
 
     pub fn require_fixed_buffers(mut self, required: bool) -> Self {
         self.fixed_buffers_required = required;
+        self
+    }
+
+    /// Which kernel I/O interface to use. [`DriverKind::Auto`] (the default)
+    /// prefers io_uring and falls back to epoll where io_uring is missing or
+    /// blocked; the `KINETIO_DRIVER` environment variable (`epoll` or
+    /// `io_uring`) overrides `Auto`.
+    pub fn driver(mut self, kind: DriverKind) -> Self {
+        self.driver = kind;
         self
     }
 
@@ -571,6 +582,7 @@ impl Runtime {
             parks: d.parks,
             defer_taskrun: d.uses_defer_taskrun(),
             ring_fd: d.ring_fd(),
+            driver: d.kind_name(),
             fixed_buffers: self.core.fixed.is_some(),
         }
     }
@@ -608,7 +620,10 @@ pub struct Stats {
     pub parks: u64,
     /// Whether the ring uses `IORING_SETUP_DEFER_TASKRUN`.
     pub defer_taskrun: bool,
+    /// The ring fd, or -1 on the epoll backend.
     pub ring_fd: i32,
+    /// `"io_uring"` or `"epoll"`.
+    pub driver: &'static str,
     pub fixed_buffers: bool,
 }
 

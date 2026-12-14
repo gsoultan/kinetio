@@ -34,6 +34,14 @@ mod nr {
     pub const IO_URING_SETUP: usize = 425;
     pub const IO_URING_ENTER: usize = 426;
     pub const IO_URING_REGISTER: usize = 427;
+    pub const FCNTL: usize = 72;
+    pub const SENDTO: usize = 44;
+    pub const RECVFROM: usize = 45;
+    pub const ACCEPT4: usize = 288;
+    pub const EPOLL_CREATE1: usize = 291;
+    pub const EPOLL_CTL: usize = 233;
+    pub const EPOLL_PWAIT: usize = 281;
+    pub const EPOLL_PWAIT2: usize = 441;
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -58,6 +66,14 @@ mod nr {
     pub const IO_URING_SETUP: usize = 425;
     pub const IO_URING_ENTER: usize = 426;
     pub const IO_URING_REGISTER: usize = 427;
+    pub const FCNTL: usize = 25;
+    pub const SENDTO: usize = 206;
+    pub const RECVFROM: usize = 207;
+    pub const ACCEPT4: usize = 242;
+    pub const EPOLL_CREATE1: usize = 20;
+    pub const EPOLL_CTL: usize = 21;
+    pub const EPOLL_PWAIT: usize = 22;
+    pub const EPOLL_PWAIT2: usize = 441;
 }
 
 #[cfg(not(all(
@@ -160,6 +176,11 @@ pub const ETIME: i32 = 62;
 pub const ECANCELED: i32 = 125;
 pub const ENOSYS: i32 = 38;
 pub const EPERM: i32 = 1;
+pub const EBADF: i32 = 9;
+pub const EEXIST: i32 = 17;
+pub const ENOENT: i32 = 2;
+pub const EINPROGRESS: i32 = 115;
+pub const EALREADY: i32 = 114;
 
 // ---------------------------------------------------------------------------
 // Generic file and memory syscalls
@@ -712,4 +733,175 @@ pub mod uring {
             0,
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// Readiness-based I/O (the epoll fallback driver)
+// ---------------------------------------------------------------------------
+
+pub const O_NONBLOCK: usize = 0o4000;
+const F_GETFL: usize = 3;
+const F_SETFL: usize = 4;
+pub const SOCK_NONBLOCK: usize = 0o4000;
+pub const MSG_DONTWAIT: u32 = 0x40;
+
+pub fn set_nonblocking(fd: i32) -> io::Result<()> {
+    unsafe {
+        let flags = syscall(nr::FCNTL, fd as usize, F_GETFL, 0, 0, 0, 0)?;
+        if flags & O_NONBLOCK == 0 {
+            syscall(nr::FCNTL, fd as usize, F_SETFL, flags | O_NONBLOCK, 0, 0, 0)?;
+        }
+    }
+    Ok(())
+}
+
+/// Raw result of a syscall: the value, or `-errno`.
+#[inline(always)]
+pub unsafe fn raw_recv(fd: i32, buf: *mut u8, len: usize, flags: u32) -> isize {
+    raw6(
+        nr::RECVFROM,
+        fd as usize,
+        buf as usize,
+        len,
+        flags as usize,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_send(fd: i32, buf: *const u8, len: usize, flags: u32) -> isize {
+    raw6(
+        nr::SENDTO,
+        fd as usize,
+        buf as usize,
+        len,
+        flags as usize,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_read(fd: i32, buf: *mut u8, len: usize) -> isize {
+    raw6(nr::READ, fd as usize, buf as usize, len, 0, 0, 0)
+}
+
+#[inline(always)]
+pub unsafe fn raw_write(fd: i32, buf: *const u8, len: usize) -> isize {
+    raw6(nr::WRITE, fd as usize, buf as usize, len, 0, 0, 0)
+}
+
+#[inline(always)]
+pub unsafe fn raw_accept4(fd: i32, addr: *mut u8, addrlen: *mut u32, flags: u32) -> isize {
+    raw6(
+        nr::ACCEPT4,
+        fd as usize,
+        addr as usize,
+        addrlen as usize,
+        flags as usize,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_connect(fd: i32, addr: *const u8, len: u32) -> isize {
+    raw6(
+        nr::CONNECT,
+        fd as usize,
+        addr as usize,
+        len as usize,
+        0,
+        0,
+        0,
+    )
+}
+
+pub const EPOLLIN: u32 = 0x001;
+pub const EPOLLOUT: u32 = 0x004;
+pub const EPOLLERR: u32 = 0x008;
+pub const EPOLLHUP: u32 = 0x010;
+pub const EPOLLRDHUP: u32 = 0x2000;
+pub const EPOLLET: u32 = 1 << 31;
+pub const EPOLL_CTL_ADD: usize = 1;
+pub const EPOLL_CTL_DEL: usize = 2;
+pub const EPOLL_CTL_MOD: usize = 3;
+pub const EPOLL_CLOEXEC: usize = 0o2000000;
+
+/// `struct epoll_event`: packed on x86_64, naturally aligned elsewhere.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub struct epoll_event {
+    pub events: u32,
+    pub data: u64,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct epoll_event {
+    pub events: u32,
+    pub data: u64,
+}
+
+pub fn epoll_create() -> io::Result<i32> {
+    unsafe { syscall(nr::EPOLL_CREATE1, EPOLL_CLOEXEC, 0, 0, 0, 0, 0).map(|fd| fd as i32) }
+}
+
+pub fn epoll_ctl(epfd: i32, op: usize, fd: i32, events: u32) -> io::Result<()> {
+    let ev = epoll_event {
+        events,
+        data: fd as u64,
+    };
+    unsafe {
+        syscall(
+            nr::EPOLL_CTL,
+            epfd as usize,
+            op,
+            fd as usize,
+            &ev as *const _ as usize,
+            0,
+            0,
+        )
+        .map(|_| ())
+    }
+}
+
+/// Wait for events. `timeout` of `None` blocks; nanosecond precision when
+/// the kernel has `epoll_pwait2` (5.11+), milliseconds (rounded up) otherwise.
+pub fn epoll_wait(
+    epfd: i32,
+    events: &mut [epoll_event],
+    timeout: Option<std::time::Duration>,
+    have_pwait2: &mut bool,
+) -> io::Result<usize> {
+    let ptr = events.as_mut_ptr() as usize;
+    let max = events.len();
+    if *have_pwait2 {
+        let ts;
+        let tsp = match timeout {
+            Some(d) => {
+                ts = uring::kernel_timespec {
+                    tv_sec: d.as_secs() as i64,
+                    tv_nsec: d.subsec_nanos() as i64,
+                };
+                &ts as *const _ as usize
+            }
+            None => 0,
+        };
+        match unsafe { syscall(nr::EPOLL_PWAIT2, epfd as usize, ptr, max, tsp, 0, 8) } {
+            Err(e) if e.raw_os_error() == Some(ENOSYS) => *have_pwait2 = false,
+            r => return r,
+        }
+    }
+    let ms: isize = match timeout {
+        None => -1,
+        Some(d) => {
+            let ms = d.as_nanos().div_ceil(1_000_000);
+            ms.min(i32::MAX as u128) as isize
+        }
+    };
+    unsafe { syscall(nr::EPOLL_PWAIT, epfd as usize, ptr, max, ms as usize, 0, 8) }
 }

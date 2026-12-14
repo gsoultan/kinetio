@@ -57,15 +57,38 @@ Single core each, same machine (4 vCPU VM), from [docs/BENCHMARKS.md](docs/BENCH
 | TCP echo, 32 conns, server CPU per request | **13.1 µs** | 14.0 µs | 17.5 µs |
 
 The TCP load generator shares the same 4 vCPUs, so those rows are bounded by
-the clients and loopback TCP; see the notes in the benchmark file.
+the clients and loopback TCP; see the notes in the benchmark file. That file
+also has the epoll backend's numbers and a multi-core echo comparison
+(kinetio one core per worker vs Tokio multi-thread vs Monoio per core).
+
+## Multi-core
+
+`Builder::run` starts one pinned thread per CPU, each with its own executor,
+its own io_uring (or epoll) instance and, typically, its own `SO_REUSEPORT`
+listener. Tasks never migrate on their own; `spawn_on(core, || fut)` moves
+work to a chosen core.
+
+```rust
+kinetio::Builder::new().run(|core| async move {
+    let listener = kinetio::net::TcpListener::bind_reuseport("0.0.0.0:8080").unwrap();
+    loop {
+        let (stream, _) = listener.accept().await.unwrap();
+        kinetio::spawn(async move { /* handle stream on this core */ });
+    }
+})?;
+```
 
 ## Status
 
 Phase 1 of the [design](docs/DESIGN.md): executor, io_uring driver, timers,
-TCP, registered buffers, blocking pool and multi-core launcher. Work stealing,
-an epoll fallback and Tokio-compatible I/O traits are planned next.
+TCP, registered buffers, blocking pool and multi-core launcher. Phase 2 so
+far adds an epoll backend. Work stealing, multishot I/O, channels, UDP and
+Tokio-compatible I/O traits are next.
 
-Requires Linux 5.11+ (x86_64 or aarch64) with io_uring enabled.
+Requires Linux 5.11+ for io_uring (x86_64 or aarch64). Where io_uring is
+missing or blocked (older kernels, Docker's default seccomp profile) the
+runtime falls back to epoll automatically. Pick one explicitly with
+`Builder::driver(DriverKind::Epoll)` or `KINETIO_DRIVER=epoll`.
 
 ## License
 
