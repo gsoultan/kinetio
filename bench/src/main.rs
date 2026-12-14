@@ -489,10 +489,13 @@ fn bench_echo_one(rt: Rt, conns: usize, dur: Duration) -> EchoResult {
     let addr: SocketAddr = listener.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
-    let server = std::thread::spawn(move || {
-        let _ = pin_to_cpu(0);
-        echo_server(rt, listener, s2)
-    });
+    let server = std::thread::Builder::new()
+        .name("server".into())
+        .spawn(move || {
+            let _ = pin_to_cpu(0);
+            echo_server(rt, listener, s2)
+        })
+        .unwrap();
     std::thread::sleep(Duration::from_millis(100));
 
     let measuring = Arc::new(AtomicBool::new(false));
@@ -562,7 +565,11 @@ fn bench_echo_one(rt: Rt, conns: usize, dur: Duration) -> EchoResult {
 
 fn bench_echo(quick: bool) {
     let dur = Duration::from_secs(if quick { 2 } else { 5 });
-    for conns in [1usize, 32] {
+    let conns_list: Vec<usize> = match std::env::var("CONNS") {
+        Ok(c) => vec![c.parse().unwrap()],
+        Err(_) => vec![1, 32],
+    };
+    for conns in conns_list {
         println!(
             "\n## TCP echo, {MSG}-byte messages, {conns} connection(s), server on 1 pinned core\n"
         );
@@ -570,7 +577,11 @@ fn bench_echo(quick: bool) {
             "| runtime | requests/s | p50 | p99 | server CPU/request | server allocs/request |"
         );
         println!("|---|---:|---:|---:|---:|---:|");
+        let only = std::env::var("ONLY").ok();
         for rt in ALL {
+            if only.as_deref().is_some_and(|o| !rt.name().starts_with(o)) {
+                continue;
+            }
             let r = bench_echo_one(rt, conns, dur);
             let rps = r.requests as f64 / r.elapsed.as_secs_f64();
             // The server thread's CPU (user + kernel, which includes the

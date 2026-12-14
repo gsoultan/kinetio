@@ -39,6 +39,11 @@ struct FdEntry {
     read_tail: u32,
     write_head: u32,
     write_tail: u32,
+    /// Readiness as last known: set by epoll events, cleared by EAGAIN.
+    /// An operation on a direction known not to be ready waits for the
+    /// next event instead of making a syscall that would fail.
+    readable: bool,
+    writable: bool,
 }
 
 const EMPTY: FdEntry = FdEntry {
@@ -47,6 +52,8 @@ const EMPTY: FdEntry = FdEntry {
     read_tail: NONE,
     write_head: NONE,
     write_tail: NONE,
+    readable: true,
+    writable: true,
 };
 
 pub(crate) struct Epoll {
@@ -116,6 +123,8 @@ impl Epoll {
                     }
                     r => r,
                 };
+                e.readable = true;
+                e.writable = true;
                 e.state = if r.is_ok() {
                     FdState::Registered
                 } else {
@@ -123,6 +132,28 @@ impl Epoll {
                 };
                 r.is_ok()
             }
+        }
+    }
+}
+
+impl Epoll {
+    #[inline]
+    fn is_ready(&self, fd: i32, write: bool) -> bool {
+        let e = &self.fds[fd as usize];
+        if write {
+            e.writable
+        } else {
+            e.readable
+        }
+    }
+
+    #[inline]
+    fn set_ready(&mut self, fd: i32, write: bool, ready: bool) {
+        let e = &mut self.fds[fd as usize];
+        if write {
+            e.writable = ready;
+        } else {
+            e.readable = ready;
         }
     }
 }
@@ -182,8 +213,14 @@ impl Driver {
                 let fd = sqe.fd;
                 self.slot(idx).sqe = *sqe;
                 let pollable = self.ep().ensure(fd);
+                let write = wants_write(sqe.opcode);
+                if pollable && sqe.opcode != IORING_OP_CONNECT && !self.ep().is_ready(fd, write) {
+                    self.epoll_enqueue(idx);
+                    return;
+                }
                 let res = self.epoll_attempt(idx);
                 if res == -sys::EAGAIN && pollable {
+                    self.ep().set_ready(fd, write, false);
                     self.epoll_enqueue(idx);
                 } else {
                     self.epoll_complete(idx, res);
@@ -370,6 +407,7 @@ impl Driver {
             }
             let res = self.epoll_attempt(head);
             if res == -sys::EAGAIN {
+                self.ep().set_ready(fd, write, false);
                 return;
             }
             let next = self.slot(head).next_waiter;
@@ -414,9 +452,11 @@ impl Driver {
                     continue;
                 }
                 if events & (sys::EPOLLIN | sys::EPOLLHUP | sys::EPOLLERR | sys::EPOLLRDHUP) != 0 {
+                    self.ep().set_ready(fd, false, true);
                     self.epoll_retry(fd, false);
                 }
                 if events & (sys::EPOLLOUT | sys::EPOLLHUP | sys::EPOLLERR) != 0 {
+                    self.ep().set_ready(fd, true, true);
                     self.epoll_retry(fd, true);
                 }
             }
