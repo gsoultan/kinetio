@@ -45,6 +45,7 @@ mod driver;
 pub mod net;
 mod pool;
 mod runtime;
+pub mod sync;
 #[doc(hidden)]
 pub mod sys;
 mod task;

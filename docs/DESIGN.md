@@ -142,7 +142,12 @@ per call holds the closure, result and waker.
      receivers wait for a buffer instead of failing.
    * Hierarchical timing wheel for very large timer counts.
    * UDP, Unix sockets, files, `sendmsg`/`recvmsg`, zero-copy send.
-   * Channels (oneshot, mpsc) built on the same intrusive design.
+   * Channels. Done: `sync::oneshot` (one recycled block, no allocation
+     after warmup) and `sync::mpsc`, a bounded ring of sequence-numbered
+     slots. Senders claim a slot with one compare-and-swap; the single
+     receiver needs none. A send wakes the receiver only when it is
+     waiting, and senders wait for room in a queue touched only when the
+     ring is full. Both work across cores.
 3. **Phase 3: ecosystem.**
    * Tokio-compatible `AsyncRead`/`AsyncWrite` adapters (behind a feature)
      so hyper, axum and tonic can run on kinetio.

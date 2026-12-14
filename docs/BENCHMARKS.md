@@ -263,3 +263,26 @@ costs more than doing it, for kinetio and Tokio alike:
 So plain `spawn` stays the default, and `spawn_balanced` is for work that
 is large or unevenly spread.
 
+## Channels
+
+`kinetio-bench chan`: `kinetio::sync::mpsc` and `kinetio::sync::oneshot`
+against Tokio's. kinetio's mpsc is a fixed ring of slots: a send is one
+compare-and-swap and one swap, a receive needs no compare-and-swap, and
+the receiver is woken only when it is waiting. A oneshot channel is one
+block from the task-memory recycler. Neither allocates per message. Third
+of three runs (cross-core rows varied by about 1.5x between runs; the
+others by under 10%):
+
+| test | runtime | time/message | CPU/message | messages/s | allocs/message |
+|---|---|---:|---:|---:|---:|
+| mpsc, same core, capacity 1024 | kinetio | 21.2 ns | 21.0 ns | 47.2 M/s | 0.00 |
+| mpsc, same core, capacity 1024 | tokio (current_thread) | 66.9 ns | 65.6 ns | 14.9 M/s | 0.01 |
+| mpsc, producer and consumer on 2 cores | kinetio | 43.0 ns | 76.8 ns | 23.2 M/s | – |
+| mpsc, producer and consumer on 2 cores | tokio (multi_thread, 2 workers) | 184.6 ns | 252.8 ns | 5.4 M/s | – |
+| oneshot: create, send from a new task, await | kinetio | 98.5 ns | 96.1 ns | 10.1 M/s | 0.00 |
+| oneshot: create, send from a new task, await | tokio (current_thread) | 241.8 ns | 235.4 ns | 4.1 M/s | 2.00 |
+
+Across the three runs kinetio was 3.2–3.4x faster on one core, 3.8–4.3x
+across cores, and 2.3–2.7x on oneshot (which includes spawning a task).
+Monoio has no channels of its own, so it is not in this table.
+
