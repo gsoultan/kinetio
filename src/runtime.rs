@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::buf::FixedPool;
 use crate::driver::{Driver, DriverKind};
 use crate::sys;
-use crate::task::{self, JoinHandle, LocalQueue, OwnedList, RemoteQueue, TaskRef};
+use crate::task::{self, Injector, JoinHandle, LocalQueue, OwnedList, RemoteQueue, TaskRef};
 use crate::time::Timers;
 
 /// Tasks run per scheduler tick before the core checks I/O, timers and
@@ -84,6 +84,10 @@ pub(crate) struct Core {
     driver: RefCell<Driver>,
     timers: RefCell<Timers>,
     siblings: Arc<[Arc<Shared>]>,
+    /// Unstarted tasks any core may take (`spawn_balanced`).
+    injector: Arc<Injector>,
+    /// Scheduler passes, to look at the injector now and then while busy.
+    ticks: Cell<u32>,
     fixed: Option<Rc<FixedPool>>,
     shutting_down: Cell<bool>,
     /// Tasks spawned and freed on this thread. Tasks only point at
@@ -159,7 +163,7 @@ pub(crate) fn eventfd_drained() {}
 /// Put a notified task on its owner's run queue. Takes the queue reference
 /// the caller already added.
 pub(crate) unsafe fn schedule(h: TaskRef) {
-    let owner = (*h).owner;
+    let owner = (*h).owner.load(Relaxed) as *const Shared;
     let c = current();
     if !c.is_null() && (*c).shared_ptr == owner && !(*c).shutting_down.get() {
         (*c).queue.push(h);
@@ -193,6 +197,7 @@ impl Core {
         builder: &Builder,
         shared: Arc<Shared>,
         siblings: Arc<[Arc<Shared>]>,
+        injector: Arc<Injector>,
     ) -> io::Result<Box<Core>> {
         let mut driver = Driver::new(builder.entries, shared.eventfd, builder.driver)?;
         if let Some((count, size)) = builder.buffer_ring {
@@ -219,6 +224,8 @@ impl Core {
             driver: RefCell::new(driver),
             timers: RefCell::new(Timers::new(builder.timer_capacity)),
             siblings,
+            injector,
+            ticks: Cell::new(0),
             fixed,
             shutting_down: Cell::new(false),
             spawned: Cell::new(0),
@@ -250,6 +257,11 @@ impl Core {
             }
         }
         unsafe { self.shared.remote.drain_into(&self.queue) };
+        let ticks = self.ticks.get().wrapping_add(1);
+        self.ticks.set(ticks);
+        if self.queue.is_empty() || ticks % 32 == 0 {
+            self.take_injected();
+        }
 
         let idle = self.queue.is_empty() && !self.shared.main_woken.load(Acquire);
         if idle {
@@ -258,6 +270,47 @@ impl Core {
             let r = self.driver.borrow_mut().poll();
             r.unwrap_or_else(|e| panic!("io_uring error: {e}"));
             self.fire_timers();
+        }
+    }
+
+    /// Take a fair share of the unstarted tasks in the runtime-wide queue
+    /// (at most 32, in one lock) and make them ours.
+    #[inline]
+    fn take_injected(&self) {
+        let len = self.injector.len();
+        if len == 0 {
+            return;
+        }
+        let share = (len / self.siblings.len()).clamp(1, 32);
+        let mut h = self.injector.pop_batch(share);
+        while !h.is_null() {
+            unsafe {
+                let next = *(*h).queue_next.get();
+                self.adopt(h);
+                h = next;
+            }
+        }
+    }
+
+    /// Become the owner of an unstarted, unbound task and queue it.
+    unsafe fn adopt(&self, h: TaskRef) {
+        (*h).owner.store(self.shared_ptr as *mut Shared, Relaxed);
+        self.spawned.set(self.spawned.get() + 1);
+        self.queue.push(h);
+    }
+
+    /// Queue an unstarted task for whichever core is free first, and wake
+    /// one sleeping core to take it.
+    unsafe fn inject(&self, h: TaskRef) {
+        if !self.injector.push(h) {
+            self.adopt(h);
+            return;
+        }
+        for s in self.siblings.iter() {
+            if !ptr::eq(Arc::as_ptr(s), self.shared_ptr) && s.sleeping.load(SeqCst) {
+                s.unpark();
+                return;
+            }
         }
     }
 
@@ -278,7 +331,9 @@ impl Core {
             .next_deadline()
             .map(|d| d.saturating_duration_since(Instant::now()));
         self.shared.sleeping.store(true, SeqCst);
-        let must_stay_awake = !self.shared.remote.is_empty() || self.shared.main_woken.load(SeqCst);
+        let must_stay_awake = !self.shared.remote.is_empty()
+            || self.shared.main_woken.load(SeqCst)
+            || self.injector.len() > 0;
         let r = if must_stay_awake {
             self.shared.sleeping.store(false, Relaxed);
             self.driver.borrow_mut().poll()
@@ -313,6 +368,13 @@ impl Core {
         unsafe {
             // Nothing new can arrive from other threads after this.
             self.shared.remote.close_into(&self.queue);
+            // The last core to stop takes every task nobody started.
+            let mut h = self.injector.leave();
+            while !h.is_null() {
+                let next = *(*h).queue_next.get();
+                self.adopt(h);
+                h = next;
+            }
             loop {
                 while let Some(h) = self.queue.pop() {
                     if (*h).state.load(Acquire) & task::BOUND == 0 {
@@ -474,7 +536,7 @@ impl Builder {
         let shared = Shared::new(0)?;
         let siblings: Arc<[Arc<Shared>]> = Arc::from(vec![shared.clone()]);
         Ok(Runtime {
-            core: Core::new(self, shared, siblings)?,
+            core: Core::new(self, shared, siblings, Arc::new(Injector::new(1)))?,
             _not_send: PhantomData,
         })
     }
@@ -494,12 +556,14 @@ impl Builder {
         let n = self.workers;
         let shareds: Vec<Arc<Shared>> = (0..n).map(Shared::new).collect::<io::Result<_>>()?;
         let siblings: Arc<[Arc<Shared>]> = Arc::from(shareds);
+        let injector = Arc::new(Injector::new(n));
         let cpus = sys::allowed_cpus();
         let f = &f;
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..n)
                 .map(|i| {
                     let siblings = siblings.clone();
+                    let injector = injector.clone();
                     let cpu = cpus.get(i % cpus.len().max(1)).copied();
                     std::thread::Builder::new()
                         .name(format!("kinetio-core-{i}"))
@@ -511,7 +575,7 @@ impl Builder {
                             }
                             let shared = siblings[i].clone();
                             let rt = Runtime {
-                                core: Core::new(self, shared, siblings)?,
+                                core: Core::new(self, shared, siblings, injector)?,
                                 _not_send: PhantomData,
                             };
                             Ok(rt.block_on(f(i)))
@@ -692,6 +756,34 @@ where
     target.remote_spawned.fetch_add(1, Relaxed);
     let (h, join) = task::new_task(future, Arc::as_ptr(target), false);
     unsafe { schedule(h) };
+    join
+}
+
+/// Spawn a task on whichever core of the current runtime is free first.
+///
+/// The task waits in a runtime-wide queue until a core takes it: an idle
+/// core takes it at once (a sleeping one is woken for it), and busy cores
+/// look at the queue every few scheduler passes. Once started, the task stays
+/// on that core, so like [`spawn_on`] only `make` must be `Send` and the
+/// future it builds can hold `!Send` state. Use it to spread uneven work,
+/// such as CPU-heavy requests, across cores; plain [`spawn`] keeps work on
+/// the current core, which is cheaper when the load is already even.
+///
+/// # Panics
+/// Outside a kinetio runtime.
+pub fn spawn_balanced<F, Fut>(make: F) -> JoinHandle<Fut::Output>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future + 'static,
+    Fut::Output: Send + 'static,
+{
+    let core = expect_current();
+    let future = SpawnOn::<F, Fut>::Init(Some(make));
+    if core.siblings.len() == 1 {
+        return core.spawn(future);
+    }
+    let (h, join) = task::new_task(future, core.shared_ptr, false);
+    unsafe { core.inject(h) };
     join
 }
 

@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use kinetio::sys::{cpu_time, pin_to_cpu, RUSAGE_THREAD};
 
 mod load;
+mod uneven;
 
 // ---------------------------------------------------------------------------
 // Allocation counting (per thread)
@@ -1041,5 +1042,8 @@ fn main() {
     }
     if matches!(which, "idle" | "all") {
         load::bench_idle();
+    }
+    if matches!(which, "uneven" | "all") {
+        uneven::bench_uneven(quick);
     }
 }

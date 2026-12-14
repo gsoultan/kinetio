@@ -25,7 +25,7 @@ use std::mem::ManuallyDrop;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use crate::atomic_waker::AtomicWaker;
@@ -50,8 +50,9 @@ pub(crate) type TaskRef = *const Header;
 pub(crate) struct Header {
     pub(crate) state: AtomicUsize,
     vtable: &'static Vtable,
-    /// Owning core. The task holds one strong count on it.
-    pub(crate) owner: *const Shared,
+    /// Owning core. Fixed before the task is first polled: a task spawned
+    /// with `spawn_balanced` gets its owner when a core takes it.
+    pub(crate) owner: AtomicPtr<Shared>,
     /// Next task in whichever run queue (local or remote) holds this task.
     pub(crate) queue_next: UnsafeCell<TaskRef>,
     /// Links in the owner's list of live tasks. Owner thread only.
@@ -169,7 +170,7 @@ impl<F: Future + 'static> TaskCell<F> {
                     header: Header {
                         state: AtomicUsize::new(state),
                         vtable,
-                        owner,
+                        owner: AtomicPtr::new(owner as *mut Shared),
                         queue_next: UnsafeCell::new(ptr::null()),
                         owned_prev: Cell::new(ptr::null()),
                         owned_next: Cell::new(ptr::null()),
@@ -216,7 +217,7 @@ unsafe fn ref_dec_n(h: TaskRef, n: usize) {
 unsafe fn dealloc(h: TaskRef) {
     let vtable = (*h).vtable;
     (vtable.drop_stage)(h);
-    let owner = (*h).owner;
+    let owner = (*h).owner.load(Relaxed) as *const Shared;
     ptr::drop_in_place(h as *mut Header);
     crate::pool::deallocate(h as *mut u8, vtable.layout);
     // Last: tell the owner this task is gone (it may then free itself).
@@ -691,6 +692,112 @@ impl RemoteQueue {
             cur = next;
         }
         n
+    }
+}
+
+/// Runtime-wide FIFO of tasks that have not started yet and may run on any
+/// core (`spawn_balanced`). Intrusive through `queue_next`, so pushing and
+/// taking never allocate. The lock is held for a few pointer writes only;
+/// `len` lets a core check for work without taking it.
+pub(crate) struct Injector {
+    inner: std::sync::Mutex<InjectorInner>,
+    len: AtomicUsize,
+}
+
+struct InjectorInner {
+    head: TaskRef,
+    tail: TaskRef,
+    /// Cores that have not shut down yet.
+    active: usize,
+}
+
+unsafe impl Send for InjectorInner {}
+
+impl Injector {
+    pub(crate) fn new(cores: usize) -> Self {
+        Injector {
+            inner: std::sync::Mutex::new(InjectorInner {
+                head: ptr::null(),
+                tail: ptr::null(),
+                active: cores,
+            }),
+            len: AtomicUsize::new(0),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, InjectorInner> {
+        // Nothing inside can panic while the lock is held.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue a task. Returns false once every core has shut down; the caller
+    /// then keeps the task itself.
+    pub(crate) unsafe fn push(&self, h: TaskRef) -> bool {
+        *(*h).queue_next.get() = ptr::null();
+        let mut q = self.lock();
+        if q.active == 0 {
+            return false;
+        }
+        if q.tail.is_null() {
+            q.head = h;
+        } else {
+            *(*q.tail).queue_next.get() = h;
+        }
+        q.tail = h;
+        self.len.fetch_add(1, Release);
+        true
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len.load(Acquire)
+    }
+
+    /// Take up to `max` tasks in one lock, as a chain linked through
+    /// `queue_next` (null if there were none).
+    pub(crate) fn pop_batch(&self, max: usize) -> TaskRef {
+        if self.len() == 0 {
+            return ptr::null();
+        }
+        let mut q = self.lock();
+        let first = q.head;
+        if first.is_null() {
+            return first;
+        }
+        let mut last = first;
+        let mut n = 1;
+        unsafe {
+            while n < max {
+                let next = *(*last).queue_next.get();
+                if next.is_null() {
+                    break;
+                }
+                last = next;
+                n += 1;
+            }
+            q.head = *(*last).queue_next.get();
+            *(*last).queue_next.get() = ptr::null();
+        }
+        if q.head.is_null() {
+            q.tail = ptr::null();
+        }
+        self.len.fetch_sub(n, Release);
+        first
+    }
+
+    /// A core is shutting down. The last one takes everything left, as a
+    /// chain linked through `queue_next`.
+    pub(crate) fn leave(&self) -> TaskRef {
+        let mut q = self.lock();
+        q.active -= 1;
+        if q.active > 0 {
+            return ptr::null();
+        }
+        let h = q.head;
+        q.head = ptr::null();
+        q.tail = ptr::null();
+        self.len.store(0, Release);
+        h
     }
 }
 

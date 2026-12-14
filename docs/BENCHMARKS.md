@@ -234,3 +234,32 @@ result:
 With the shared pool an idle kinetio connection costs 6.4–7.4x less memory
 than one on Tokio or Monoio, because it holds no read buffer at all: the
 remainder is the task, its socket state and the kernel's own socket.
+
+## Uneven load across cores
+
+`kinetio-bench uneven`: 20,000 CPU-bound jobs (about 10 µs of work, a
+yield, then another 10 µs) all spawned from one core of a 4-core runtime.
+Thread-per-core runtimes keep each task where it was spawned, so the other
+three cores sit idle; `spawn_balanced` lets idle cores take unstarted
+tasks instead. Monoio has no equivalent and runs on one core here.
+
+| runtime | wall time | jobs/s | speed-up over one core | total CPU |
+|---|---:|---:|---:|---:|
+| kinetio, spawn (stays on core 0) | 260.9 ms | 76663 | 1.00x | 266.0 ms |
+| kinetio, spawn_balanced | 68.5 ms | 291838 | **3.81x** | 263.6 ms |
+| tokio multi_thread, spawn (work stealing) | 73.4 ms | 272623 | 3.56x | 277.3 ms |
+| monoio, spawn (stays on core 0) | 272.9 ms | 73299 | 0.96x | 272.8 ms |
+
+With tiny jobs (`ROUNDS=50`, well under a microsecond each) moving work
+costs more than doing it, for kinetio and Tokio alike:
+
+| runtime | wall time | jobs/s | total CPU |
+|---|---:|---:|---:|
+| kinetio, spawn (stays on core 0) | 7.8 ms | 2555751 | 10.8 ms |
+| kinetio, spawn_balanced | 16.7 ms | 1195014 | 44.5 ms |
+| tokio multi_thread, spawn (work stealing) | 16.4 ms | 1217752 | 45.3 ms |
+| monoio, spawn (stays on core 0) | 21.5 ms | 932327 | 21.5 ms |
+
+So plain `spawn` stays the default, and `spawn_balanced` is for work that
+is large or unevenly spread.
+
