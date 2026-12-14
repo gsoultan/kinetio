@@ -1,0 +1,157 @@
+//! Size-class memory recycler for task allocations.
+//!
+//! Spawning a task needs memory for the future, and futures have different
+//! sizes, so a fixed slab cannot hold them. Instead each thread keeps a free
+//! list per power-of-two size class. A finished task returns its block to the
+//! free list of whichever thread frees it, and the next spawn of a similar size
+//! pops it again. After warmup, spawning a task does not call the global
+//! allocator at all.
+//!
+//! The free lists are intrusive: a free block stores the pointer to the next
+//! free block in its own first word, so the cache itself never allocates.
+
+use std::alloc::{self, Layout};
+use std::cell::Cell;
+use std::ptr;
+
+/// Blocks are cache-line aligned so two tasks never share a line.
+const ALIGN: usize = 64;
+const MIN_SHIFT: u32 = 6; // 64 bytes
+const NUM_CLASSES: usize = 8; // 64 B ..= 8 KiB
+/// Upper bound on cached bytes per class, so one burst cannot pin memory forever.
+const MAX_CACHED_BYTES_PER_CLASS: usize = 4 << 20;
+
+struct FreeNode {
+    next: *mut FreeNode,
+}
+
+struct Cache {
+    heads: [Cell<*mut FreeNode>; NUM_CLASSES],
+    counts: [Cell<u32>; NUM_CLASSES],
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        for class in 0..NUM_CLASSES {
+            let layout = class_layout(class);
+            let mut p = self.heads[class].replace(ptr::null_mut());
+            while !p.is_null() {
+                unsafe {
+                    let next = (*p).next;
+                    alloc::dealloc(p as *mut u8, layout);
+                    p = next;
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CACHE: Cache = const {
+        Cache {
+            heads: [const { Cell::new(ptr::null_mut()) }; NUM_CLASSES],
+            counts: [const { Cell::new(0) }; NUM_CLASSES],
+        }
+    };
+}
+
+#[inline(always)]
+fn class_of(layout: Layout) -> Option<usize> {
+    if layout.align() > ALIGN {
+        return None;
+    }
+    let size = layout.size().max(1 << MIN_SHIFT);
+    let class = (usize::BITS - (size - 1).leading_zeros()).saturating_sub(MIN_SHIFT) as usize;
+    if class < NUM_CLASSES {
+        Some(class)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn class_layout(class: usize) -> Layout {
+    unsafe { Layout::from_size_align_unchecked(1 << (class as u32 + MIN_SHIFT), ALIGN) }
+}
+
+/// Allocate memory for `layout`, reusing a cached block when one is free.
+#[inline]
+pub(crate) fn allocate(layout: Layout) -> *mut u8 {
+    let p = match class_of(layout) {
+        Some(class) => {
+            let cached = CACHE
+                .try_with(|c| {
+                    let head = c.heads[class].get();
+                    if head.is_null() {
+                        ptr::null_mut()
+                    } else {
+                        unsafe { c.heads[class].set((*head).next) };
+                        c.counts[class].set(c.counts[class].get() - 1);
+                        head as *mut u8
+                    }
+                })
+                .unwrap_or(ptr::null_mut());
+            if !cached.is_null() {
+                return cached;
+            }
+            unsafe { alloc::alloc(class_layout(class)) }
+        }
+        None => unsafe { alloc::alloc(layout) },
+    };
+    if p.is_null() {
+        alloc::handle_alloc_error(layout);
+    }
+    p
+}
+
+/// Return memory obtained from [`allocate`] with the same `layout`.
+#[inline]
+pub(crate) unsafe fn deallocate(p: *mut u8, layout: Layout) {
+    match class_of(layout) {
+        Some(class) => {
+            let cached = CACHE
+                .try_with(|c| {
+                    let limit = (MAX_CACHED_BYTES_PER_CLASS >> (class as u32 + MIN_SHIFT)) as u32;
+                    if c.counts[class].get() >= limit {
+                        return false;
+                    }
+                    let node = p as *mut FreeNode;
+                    (*node).next = c.heads[class].get();
+                    c.heads[class].set(node);
+                    c.counts[class].set(c.counts[class].get() + 1);
+                    true
+                })
+                .unwrap_or(false);
+            if !cached {
+                alloc::dealloc(p, class_layout(class));
+            }
+        }
+        None => alloc::dealloc(p, layout),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classes() {
+        let l = |s| Layout::from_size_align(s, 8).unwrap();
+        assert_eq!(class_of(l(1)), Some(0));
+        assert_eq!(class_of(l(64)), Some(0));
+        assert_eq!(class_of(l(65)), Some(1));
+        assert_eq!(class_of(l(8192)), Some(7));
+        assert_eq!(class_of(l(8193)), None);
+        assert_eq!(class_of(Layout::from_size_align(64, 128).unwrap()), None);
+    }
+
+    #[test]
+    fn reuse() {
+        let l = Layout::from_size_align(100, 8).unwrap();
+        let a = allocate(l);
+        unsafe { deallocate(a, l) };
+        let b = allocate(l);
+        assert_eq!(a, b);
+        unsafe { deallocate(b, l) };
+    }
+}

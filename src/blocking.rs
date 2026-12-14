@@ -1,0 +1,177 @@
+//! A thread pool for blocking and CPU-heavy work.
+//!
+//! Thread-per-core runtimes stall a whole core when one task blocks. This pool
+//! is the escape hatch: [`spawn_blocking`] runs a closure on a pool thread and
+//! returns a future for its result, so the core keeps serving I/O.
+//!
+//! The pool grows on demand up to a limit and idle threads exit after a while.
+//! Each call makes exactly one allocation, which holds the closure, the result
+//! and the waker together.
+
+use std::cell::UnsafeCell;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering::*};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use crate::atomic_waker::AtomicWaker;
+
+const MAX_THREADS: usize = 512;
+const KEEP_ALIVE: Duration = Duration::from_secs(10);
+
+trait Job: Send + Sync {
+    fn run(&self);
+}
+
+trait Output<T>: Send + Sync {
+    fn poll_output(&self, cx: &mut Context<'_>) -> Poll<std::thread::Result<T>>;
+}
+
+const PENDING: u8 = 0;
+const DONE: u8 = 1;
+const TAKEN: u8 = 2;
+
+struct Cell<F, T> {
+    state: AtomicU8,
+    func: UnsafeCell<Option<F>>,
+    result: UnsafeCell<Option<std::thread::Result<T>>>,
+    waker: AtomicWaker,
+}
+
+unsafe impl<F: Send, T: Send> Send for Cell<F, T> {}
+unsafe impl<F: Send, T: Send> Sync for Cell<F, T> {}
+
+impl<F, T> Job for Cell<F, T>
+where
+    F: FnOnce() -> T + Send,
+    T: Send,
+{
+    fn run(&self) {
+        // Only the one pool thread that dequeued the job touches `func`.
+        let f = unsafe { (*self.func.get()).take() }.expect("blocking job ran twice");
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        unsafe { *self.result.get() = Some(r) };
+        self.state.store(DONE, Release);
+        self.waker.wake();
+    }
+}
+
+impl<F, T> Output<T> for Cell<F, T>
+where
+    F: FnOnce() -> T + Send,
+    T: Send,
+{
+    fn poll_output(&self, cx: &mut Context<'_>) -> Poll<std::thread::Result<T>> {
+        if self.state.load(Acquire) != DONE {
+            self.waker.register(cx.waker());
+            if self.state.load(Acquire) != DONE {
+                return Poll::Pending;
+            }
+        }
+        self.state.store(TAKEN, Relaxed);
+        Poll::Ready(unsafe { (*self.result.get()).take() }.expect("blocking result taken twice"))
+    }
+}
+
+struct State {
+    queue: VecDeque<Arc<dyn Job>>,
+    threads: usize,
+    idle: usize,
+}
+
+struct Pool {
+    state: Mutex<State>,
+    cond: Condvar,
+}
+
+fn pool() -> &'static Pool {
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    POOL.get_or_init(|| Pool {
+        state: Mutex::new(State {
+            queue: VecDeque::with_capacity(64),
+            threads: 0,
+            idle: 0,
+        }),
+        cond: Condvar::new(),
+    })
+}
+
+fn worker() {
+    let pool = pool();
+    let mut st = pool.state.lock().unwrap();
+    loop {
+        if let Some(job) = st.queue.pop_front() {
+            drop(st);
+            job.run();
+            drop(job);
+            st = pool.state.lock().unwrap();
+            continue;
+        }
+        st.idle += 1;
+        let (guard, timeout) = pool.cond.wait_timeout(st, KEEP_ALIVE).unwrap();
+        st = guard;
+        st.idle -= 1;
+        if timeout.timed_out() && st.queue.is_empty() {
+            st.threads -= 1;
+            return;
+        }
+    }
+}
+
+/// Run `f` on the blocking pool and await its result.
+///
+/// Use this for anything that would stall a core: blocking system calls,
+/// synchronous libraries, or long CPU-bound computation. If `f` panics, the
+/// panic is resumed when the handle is awaited.
+///
+/// Works from inside or outside a runtime.
+pub fn spawn_blocking<F, T>(f: F) -> BlockingHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let cell = Arc::new(Cell {
+        state: AtomicU8::new(PENDING),
+        func: UnsafeCell::new(Some(f)),
+        result: UnsafeCell::new(None),
+        waker: AtomicWaker::new(),
+    });
+    let job: Arc<dyn Job> = cell.clone();
+    let pool = pool();
+    let mut st = pool.state.lock().unwrap();
+    st.queue.push_back(job);
+    if st.idle > st.queue.len() - 1 {
+        drop(st);
+        pool.cond.notify_one();
+    } else if st.threads < MAX_THREADS {
+        st.threads += 1;
+        drop(st);
+        let spawned = std::thread::Builder::new()
+            .name("kinetio-blocking".into())
+            .spawn(worker);
+        if spawned.is_err() {
+            pool.state.lock().unwrap().threads -= 1;
+        }
+    }
+    BlockingHandle { inner: cell }
+}
+
+/// Future for the result of [`spawn_blocking`].
+pub struct BlockingHandle<T> {
+    inner: Arc<dyn Output<T>>,
+}
+
+impl<T> Future for BlockingHandle<T> {
+    type Output = T;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        match self.inner.poll_output(cx) {
+            Poll::Ready(Ok(v)) => Poll::Ready(v),
+            Poll::Ready(Err(p)) => std::panic::resume_unwind(p),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
