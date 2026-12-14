@@ -328,3 +328,33 @@ Each round trip is four syscall-level operations through the kernel's UDP
 stack, which takes most of the time. kinetio on io_uring is 1.4x faster
 than Tokio and 1.1x faster than Monoio, and allocates nothing.
 
+
+## HTTP with hyper
+
+`kinetio-bench http --quick`: hyper 1.x HTTP/1.1 server answering
+`GET /` with `Hello, World!`, in its own process on 1 pinned core. The load
+generator runs keep-alive connections from the other 3 vCPUs, one request
+in flight per connection. kinetio uses `io::PollStream`; Tokio uses
+`current_thread` with `hyper_util::rt::TokioIo`. Two runs each, 3 s per
+row, all with 0 errors. "in kernel" is the share of the server's CPU
+spent in system time.
+
+| connections | server | requests/s | p50 | p99 | CPU/request | in kernel | RSS/connection |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 64 | hyper on kinetio | 149,031 / 151,567 | 374–390 µs | 1.0 ms | 6.46–6.64 µs | 81–83% | 10.9–11.8 KiB |
+| 64 | hyper on tokio | 106,414 / 90,513 | 560–699 µs | 1.1–1.5 ms | 9.21–11.05 µs | 82–85% | 10.4–11.2 KiB |
+| 1000 | hyper on kinetio | 75,540 / 61,410 | 12.9–15.8 ms | 21–27 ms | 13.1–16.0 µs | 78–79% | 7.5–8.5 KiB |
+| 1000 | hyper on tokio | 56,875 / 63,836 | 15.2–17.9 ms | 22–24 ms | 15.7–17.4 µs | 77–79% | 10.1 KiB |
+
+At 64 connections kinetio serves 1.4–1.7x the requests of Tokio with
+28–42% less CPU per request. At 1000 connections the two are within the
+run-to-run noise of this shared VM on throughput, and kinetio holds
+15–25% less memory per connection.
+
+Why not 10x: about 80% of the server's CPU, for both runtimes, is the
+kernel's TCP stack (on loopback the server's `send` also runs the client
+side's receive processing). The part a runtime controls is the remaining
+~20%, about 1.2 µs per request on kinetio, which includes hyper's own
+parsing. One syscall costs about 76 ns on this VM, so removing one per
+request would save about 1%. Large further gains on network I/O need a
+kernel-bypass network stack, not a faster runtime.

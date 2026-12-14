@@ -166,15 +166,18 @@ impl Drop for Epoll {
 
 /// Whether an operation waits for the fd to become writable.
 #[inline]
-fn wants_write(opcode: u8) -> bool {
-    matches!(
-        opcode,
-        IORING_OP_SEND
-            | IORING_OP_SENDMSG
-            | IORING_OP_WRITE
-            | IORING_OP_WRITE_FIXED
-            | IORING_OP_CONNECT
-    )
+fn wants_write(sqe: &io_uring_sqe) -> bool {
+    match sqe.opcode {
+        IORING_OP_POLL_ADD => sqe.op_flags & POLLOUT != 0,
+        op => matches!(
+            op,
+            IORING_OP_SEND
+                | IORING_OP_SENDMSG
+                | IORING_OP_WRITE
+                | IORING_OP_WRITE_FIXED
+                | IORING_OP_CONNECT
+        ),
+    }
 }
 
 impl Driver {
@@ -217,7 +220,7 @@ impl Driver {
                 let fd = sqe.fd;
                 self.slot(idx).sqe = *sqe;
                 let pollable = self.ep().ensure(fd);
-                let write = wants_write(sqe.opcode);
+                let write = wants_write(sqe);
                 if pollable && sqe.opcode != IORING_OP_CONNECT && !self.ep().is_ready(fd, write) {
                     self.epoll_enqueue(idx);
                     return;
@@ -316,6 +319,14 @@ impl Driver {
                             },
                         }
                     }
+                    // Readiness: the fd is ready now. The caller does the
+                    // I/O itself, so its readiness is used up here; the next
+                    // epoll edge sets it again.
+                    IORING_OP_POLL_ADD => {
+                        let write = s.op_flags & POLLOUT != 0;
+                        self.ep().set_ready(fd, write, false);
+                        (if write { POLLOUT } else { POLLIN }) as isize
+                    }
                     // Files are not pollable: these run right away.
                     IORING_OP_OPENAT => sys::raw_openat(fd, s.addr as *const u8, s.op_flags, s.len),
                     IORING_OP_FSYNC => sys::raw_fsync(fd, s.op_flags & IORING_FSYNC_DATASYNC != 0),
@@ -361,7 +372,7 @@ impl Driver {
         let (fd, write) = {
             let slot = self.slot(idx);
             slot.next_waiter = NONE;
-            (slot.sqe.fd, wants_write(slot.sqe.opcode))
+            (slot.sqe.fd, wants_write(&slot.sqe))
         };
         let e = self.ep().entry(fd);
         let (head, tail) = if write {
@@ -446,7 +457,7 @@ impl Driver {
         }
         let (fd, write) = {
             let s = &self.slot(idx).sqe;
-            (s.fd, wants_write(s.opcode))
+            (s.fd, wants_write(s))
         };
         if fd >= 0 && (fd as usize) < self.ep().fds.len() {
             // Walk the fd's list to find the predecessor.

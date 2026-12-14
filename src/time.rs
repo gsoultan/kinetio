@@ -228,6 +228,10 @@ impl Timers {
         self.armed == 0
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.armed
+    }
+
     /// Fire every timer due at `now`. Returns how many fired.
     pub(crate) fn fire(&mut self, now: Instant) -> usize {
         self.last_now = now;

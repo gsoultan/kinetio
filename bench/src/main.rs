@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use kinetio::sys::{cpu_time, pin_to_cpu, RUSAGE_THREAD};
 
 mod chan;
+mod http;
 mod load;
 mod uneven;
 
@@ -1280,6 +1281,9 @@ fn main() {
     }
     if matches!(which, "idle" | "all") {
         load::bench_idle();
+    }
+    if matches!(which, "http" | "all") {
+        http::bench_http(quick);
     }
     if matches!(which, "udp" | "all") {
         bench_udp(quick);
