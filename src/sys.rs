@@ -544,6 +544,9 @@ pub mod uring {
     pub const IOSQE_ASYNC: u8 = 1 << 4;
     pub const IOSQE_CQE_SKIP_SUCCESS: u8 = 1 << 6;
 
+    /// `sqe.ioprio` for send/recv: arm the poll before trying (5.19+).
+    pub const IORING_RECVSEND_POLL_FIRST: u16 = 1 << 0;
+
     pub const IORING_OP_NOP: u8 = 0;
     pub const IORING_OP_READ_FIXED: u8 = 4;
     pub const IORING_OP_WRITE_FIXED: u8 = 5;
