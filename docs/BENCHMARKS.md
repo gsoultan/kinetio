@@ -193,15 +193,44 @@ buffer ring, same 4 MiB pool cut four ways (`POOL=count:size`):
 | 8192 × 512 B | 79525 | 61.8 ms | 97.5 ms | 13.3 MiB | 0 |
 | 16384 × 256 B | 79534 | 62.8 ms | 95.0 ms | 13.5 MiB | 0 |
 
-With 8192 × 512 B (now the benchmark's default), one more run against the
-others:
+#### Packing small messages into one buffer
 
-| 5000 connections | requests/s | p50 | p99 | server CPU/request | peak RSS | errors |
-|---|---:|---:|---:|---:|---:|---:|
-| kinetio (io_uring, buffer ring) | 79936 | 62.3 ms | 92.2 ms | 11.93 µs | 13.2 MiB | 0 |
-| kinetio (epoll, shared buffers) | 62749 | 79.7 ms | 94.4 ms | 15.56 µs | 10.4 MiB | 0 |
-| tokio (multi_thread) | 85639 | 2.3 ms | 943.6 ms | 11.56 µs | 26.6 MiB | 0 |
-| monoio (io_uring) | 60533 | 34.7 ms | 47.5 ms | 14.21 µs | 13.1 MiB | 0 |
+A whole buffer per receive wastes most of it on small messages. The pool
+now packs receives: on io_uring 6.12+ the buffer ring is registered with
+`IOU_PBUF_RING_INC`, so the kernel keeps writing into the same buffer
+until it is full, and the epoll driver does the same in user space. A
+buffer goes back to the pool once every message in it has been dropped.
+With packing, fewer and larger buffers work best, and the benchmark's
+default is now 256 × 16 KiB (the same 4 MiB). One run, 5000 connections,
+server on 1 core:
 
-Monoio's peak RSS moved between 13 and 25 MiB across runs; kinetio's and
-Tokio's were stable.
+| 5000 connections | requests/s | p50 | p99 | server CPU/request | server RSS/connection | peak RSS | errors |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| kinetio (io_uring, buffer ring) | 73746 | 66.6 ms | 96.6 ms | 12.93 µs | 1.2 KiB | 11.2 MiB | 0 |
+| kinetio (epoll, shared buffers) | 61143 | 82.5 ms | 94.4 ms | 16.19 µs | **0.7 KiB** | **7.0 MiB** | 0 |
+| tokio (multi_thread) | 99780 | 2.1 ms | 924.8 ms | 9.99 µs | 3.8 KiB | 26.7 MiB | 0 |
+| monoio (io_uring) | 62592 | 34.0 ms | 42.5 ms | 13.79 µs | 1.9 KiB | 13.3 MiB | 0 |
+
+Tokio keeps the highest request rate on this loopback test, at about 10x
+kinetio's p99 and 2.4–3.8x its memory. As noted above, the CPU column here
+is mostly the kernel's and does not rank the runtimes.
+
+### Idle connections
+
+`kinetio-bench idle` opens 10,000 connections, sends one 64-byte echo on
+each, then measures the server's resident memory while they sit idle.
+This is the cost of holding connections open (websockets, keep-alive,
+long polling), and it is where the runtime, not the kernel, decides the
+result:
+
+| runtime | server RSS/connection | server RSS total | errors |
+|---|---:|---:|---:|
+| kinetio (io_uring, 4 KiB per connection) | 4.55 KiB | 47.9 MiB | 0 |
+| kinetio (io_uring, buffer ring) | **0.74 KiB** | **10.6 MiB** | 0 |
+| kinetio (epoll, shared buffers) | **0.64 KiB** | **9.6 MiB** | 0 |
+| tokio (multi_thread) | 4.75 KiB | 49.6 MiB | 0 |
+| monoio (io_uring) | 4.51 KiB | 47.4 MiB | 0 |
+
+With the shared pool an idle kinetio connection costs 6.4–7.4x less memory
+than one on Tokio or Monoio, because it holds no read buffer at all: the
+remainder is the task, its socket state and the kernel's own socket.

@@ -561,6 +561,10 @@ pub mod uring {
     /// More CQEs will follow for this request.
     pub const IORING_CQE_F_MORE: u32 = 1 << 1;
     pub const IORING_CQE_BUFFER_SHIFT: u32 = 16;
+    /// The provided buffer is only partly used; more data will follow in it.
+    pub const IORING_CQE_F_BUF_MORE: u32 = 1 << 4;
+    /// Buffer ring flag: consume buffers incrementally (6.12+).
+    pub const IOU_PBUF_RING_INC: u16 = 2;
 
     pub const IORING_OP_NOP: u8 = 0;
     pub const IORING_OP_READ_FIXED: u8 = 4;

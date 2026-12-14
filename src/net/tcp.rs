@@ -68,11 +68,13 @@ impl TcpListener {
     pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let fd = self.fd.0;
         let op = Op::submit((), |_, slot| {
-            unsafe { *slot.addrlen.get() = std::mem::size_of::<SockAddrBuf>() as u32 };
+            let scratch = slot.scratch();
+            unsafe { *scratch.addrlen.get() = std::mem::size_of::<SockAddrBuf>() as u32 };
+            let (addr, addrlen) = (scratch.addr.get(), scratch.addrlen.get());
             slot.result_is_fd = true;
             let mut sqe = io_uring_sqe::new(IORING_OP_ACCEPT, fd);
-            sqe.addr = slot.addr.get() as u64;
-            sqe.off = slot.addrlen.get() as u64;
+            sqe.addr = addr as u64;
+            sqe.off = addrlen as u64;
             sqe.op_flags = sys::SOCK_CLOEXEC as u32;
             sqe
         });
@@ -163,9 +165,10 @@ impl TcpStream {
         let fd = stream.fd.0;
         let op = Op::submit((), |_, slot| {
             let (buf, len) = SockAddrBuf::from_std(&addr);
-            unsafe { *slot.addr.get() = buf };
+            let addr = slot.scratch().addr.get();
+            unsafe { *addr = buf };
             let mut sqe = io_uring_sqe::new(IORING_OP_CONNECT, fd);
-            sqe.addr = slot.addr.get() as u64;
+            sqe.addr = addr as u64;
             sqe.off = len as u64;
             sqe
         });
@@ -364,11 +367,11 @@ impl Incoming<'_> {
                 // The request ended (after an error, or a kernel limit):
                 // arm a new one.
                 None => self.op = None,
-                Some((res, _)) if res >= 0 => {
+                Some((res, _, _)) if res >= 0 => {
                     self.delivered += 1;
                     return Ok(TcpStream::from_fd(Fd(res)));
                 }
-                Some((res, _)) => {
+                Some((res, _, _)) => {
                     if res == -sys::EINVAL && self.delivered == 0 {
                         // Kernel without multishot accept.
                         self.multishot = false;
@@ -466,20 +469,29 @@ impl RecvStream<'_> {
             };
             match item {
                 None => self.op = None,
-                Some((res, flags)) if res > 0 && flags & IORING_CQE_F_BUFFER != 0 => {
+                Some((res, flags, placed)) if res > 0 && flags & IORING_CQE_F_BUFFER != 0 => {
                     let bid = (flags >> IORING_CQE_BUFFER_SHIFT) as u16;
+                    let more = flags & IORING_CQE_F_BUF_MORE != 0;
+                    let off = self.pool.consume(bid, res as u32, more, placed);
                     self.delivered += 1;
                     return Poll::Ready(Some(Ok(RingBuf::new(
                         self.pool.clone(),
                         bid,
-                        res as usize,
+                        off,
+                        res as u32,
                     ))));
                 }
-                Some((res, _)) if res >= 0 => {
+                Some((res, flags, placed)) if res >= 0 => {
+                    if flags & IORING_CQE_F_BUFFER != 0 {
+                        let bid = (flags >> IORING_CQE_BUFFER_SHIFT) as u16;
+                        let more = flags & IORING_CQE_F_BUF_MORE != 0;
+                        self.pool.consume(bid, 0, more, placed);
+                        self.pool.release(bid);
+                    }
                     self.eof = true;
                     return Poll::Ready(None);
                 }
-                Some((res, _)) => {
+                Some((res, _, _)) => {
                     let err = -res;
                     if err == sys::EINVAL && self.multishot && self.delivered == 0 {
                         // Kernel without multishot receive: one at a time.
@@ -531,7 +543,8 @@ impl RecvStream<'_> {
             }
             Ok(n) => {
                 let bid = std::mem::replace(&mut lent.bid, u16::MAX);
-                Poll::Ready(Some(Ok(RingBuf::new(self.pool.clone(), bid, n as usize))))
+                let off = self.pool.consume(bid, n, false, 0);
+                Poll::Ready(Some(Ok(RingBuf::new(self.pool.clone(), bid, off, n))))
             }
             Err(e) => Poll::Ready(Some(Err(e))),
         }

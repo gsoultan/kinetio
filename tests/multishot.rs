@@ -30,6 +30,7 @@ fn buffer_ring_registers_on_io_uring() {
     for (name, rt) in runtimes() {
         let s = rt.stats();
         assert_eq!(s.buffer_ring, name == "io_uring", "{name}");
+        eprintln!("{name}: incremental buffers {}", s.incremental_buffers);
     }
 }
 
@@ -166,4 +167,49 @@ fn dropping_streams_releases_everything() {
         });
         assert_eq!(rt.stats().io_in_flight, 0, "{name}");
     }
+}
+
+#[test]
+fn small_messages_share_a_buffer() {
+    // With incremental buffers, many small receives fit in one buffer; a
+    // pool of 2 x 4 KiB then serves 100 held messages. Without them each
+    // message needs a buffer, so only run the check where it applies.
+    let Ok(rt) = Builder::new()
+        .driver(DriverKind::IoUring)
+        .buffer_ring(2, 4096)
+        .build()
+    else {
+        return;
+    };
+    if !rt.stats().incremental_buffers {
+        return;
+    }
+    rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c = spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (s, _) = listener.accept().await.unwrap();
+        let c = c.await.unwrap();
+        c.set_nodelay(true).unwrap();
+        let mut rx = s.recv_stream().unwrap();
+        let mut held = Vec::new();
+        let mut bytes = Vec::new();
+        for i in 0..100u8 {
+            let (r, _) = c.write_all(vec![i; 10]).await;
+            r.unwrap();
+            let b = rx.next().await.unwrap().unwrap();
+            bytes.extend_from_slice(&b);
+            held.push(b);
+            while bytes.len() < (i as usize + 1) * 10 {
+                let b = rx.next().await.unwrap().unwrap();
+                bytes.extend_from_slice(&b);
+                held.push(b);
+            }
+        }
+        let want: Vec<u8> = (0..100u8).flat_map(|i| [i; 10]).collect();
+        assert_eq!(bytes, want);
+        // Every held slice still reads its own bytes.
+        let again: Vec<u8> = held.iter().flat_map(|b| b.iter().copied()).collect();
+        assert_eq!(again, want);
+    });
 }

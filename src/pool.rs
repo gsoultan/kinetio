@@ -4,7 +4,8 @@
 //! sizes, so a fixed slab cannot hold them. Instead each thread keeps a free
 //! list per power-of-two size class. A finished task returns its block to the
 //! free list of whichever thread frees it, and the next spawn of a similar size
-//! pops it again. After warmup, spawning a task does not call the global
+//! pops it again. Classes step by 64 bytes up to 1 KiB, where most futures
+//! fall, so a task wastes at most one cache line; above that they double. After warmup, spawning a task does not call the global
 //! allocator at all.
 //!
 //! The free lists are intrusive: a free block stores the pointer to the next
@@ -17,7 +18,9 @@ use std::ptr;
 /// Blocks are cache-line aligned so two tasks never share a line.
 const ALIGN: usize = 64;
 const MIN_SHIFT: u32 = 6; // 64 bytes
-const NUM_CLASSES: usize = 8; // 64 B ..= 8 KiB
+/// Classes 0..16 are 64 B, 128 B, ..., 1 KiB; then 2, 4 and 8 KiB.
+const LINEAR_CLASSES: usize = 16;
+const NUM_CLASSES: usize = LINEAR_CLASSES + 3;
 /// Upper bound on cached bytes per class, so one burst cannot pin memory forever.
 const MAX_CACHED_BYTES_PER_CLASS: usize = 4 << 20;
 
@@ -61,7 +64,12 @@ fn class_of(layout: Layout) -> Option<usize> {
         return None;
     }
     let size = layout.size().max(1 << MIN_SHIFT);
-    let class = (usize::BITS - (size - 1).leading_zeros()).saturating_sub(MIN_SHIFT) as usize;
+    if size <= LINEAR_CLASSES << MIN_SHIFT {
+        return Some((size - 1) >> MIN_SHIFT);
+    }
+    // 1025..=2048 -> 16, ..=4096 -> 17, ..=8192 -> 18.
+    let pow = (usize::BITS - (size - 1).leading_zeros()) as usize; // log2 ceil
+    let class = LINEAR_CLASSES + pow - 11;
     if class < NUM_CLASSES {
         Some(class)
     } else {
@@ -70,8 +78,17 @@ fn class_of(layout: Layout) -> Option<usize> {
 }
 
 #[inline(always)]
+fn class_size(class: usize) -> usize {
+    if class < LINEAR_CLASSES {
+        (class + 1) << MIN_SHIFT
+    } else {
+        1 << (class - LINEAR_CLASSES + 11)
+    }
+}
+
+#[inline(always)]
 fn class_layout(class: usize) -> Layout {
-    unsafe { Layout::from_size_align_unchecked(1 << (class as u32 + MIN_SHIFT), ALIGN) }
+    unsafe { Layout::from_size_align_unchecked(class_size(class), ALIGN) }
 }
 
 /// Allocate memory for `layout`, reusing a cached block when one is free.
@@ -111,7 +128,7 @@ pub(crate) unsafe fn deallocate(p: *mut u8, layout: Layout) {
         Some(class) => {
             let cached = CACHE
                 .try_with(|c| {
-                    let limit = (MAX_CACHED_BYTES_PER_CLASS >> (class as u32 + MIN_SHIFT)) as u32;
+                    let limit = (MAX_CACHED_BYTES_PER_CLASS / class_size(class)) as u32;
                     if c.counts[class].get() >= limit {
                         return false;
                     }
@@ -140,7 +157,14 @@ mod tests {
         assert_eq!(class_of(l(1)), Some(0));
         assert_eq!(class_of(l(64)), Some(0));
         assert_eq!(class_of(l(65)), Some(1));
-        assert_eq!(class_of(l(8192)), Some(7));
+        assert_eq!(class_of(l(400)), Some(6));
+        assert_eq!(class_size(6), 448);
+        assert_eq!(class_of(l(1024)), Some(15));
+        assert_eq!(class_of(l(1025)), Some(16));
+        assert_eq!(class_size(16), 2048);
+        assert_eq!(class_of(l(4096)), Some(17));
+        assert_eq!(class_of(l(8192)), Some(18));
+        assert_eq!(class_size(18), 8192);
         assert_eq!(class_of(l(8193)), None);
         assert_eq!(class_of(Layout::from_size_align(64, 128).unwrap()), None);
     }
