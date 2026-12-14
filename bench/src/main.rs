@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use kinetio::sys::{cpu_time, pin_to_cpu, RUSAGE_THREAD};
 
+mod chan;
 mod load;
 mod uneven;
 
@@ -64,7 +65,7 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-fn allocs() -> u64 {
+pub(crate) fn allocs() -> u64 {
     ALLOCS.with(|c| c.get())
 }
 
@@ -1042,6 +1043,9 @@ fn main() {
     }
     if matches!(which, "idle" | "all") {
         load::bench_idle();
+    }
+    if matches!(which, "chan" | "all") {
+        chan::bench_chan(quick);
     }
     if matches!(which, "uneven" | "all") {
         uneven::bench_uneven(quick);

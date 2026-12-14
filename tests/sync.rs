@@ -1,0 +1,156 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use kinetio::sync::{mpsc, oneshot};
+use kinetio::{spawn, Builder};
+
+struct Counted(Arc<AtomicUsize>);
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn oneshot_delivers() {
+    kinetio::block_on(async {
+        let (tx, rx) = oneshot::channel();
+        spawn(async move {
+            kinetio::time::sleep(Duration::from_millis(2)).await;
+            tx.send(String::from("hi")).unwrap();
+        });
+        assert_eq!(rx.await.unwrap(), "hi");
+    });
+}
+
+#[test]
+fn oneshot_sender_dropped() {
+    kinetio::block_on(async {
+        let (tx, rx) = oneshot::channel::<u32>();
+        spawn(async move { drop(tx) });
+        assert_eq!(rx.await, Err(oneshot::RecvError));
+    });
+}
+
+#[test]
+fn oneshot_receiver_dropped_returns_value() {
+    let (tx, rx) = oneshot::channel::<u32>();
+    assert!(!tx.is_closed());
+    drop(rx);
+    assert!(tx.is_closed());
+    assert_eq!(tx.send(5), Err(5));
+}
+
+#[test]
+fn oneshot_unread_value_is_dropped() {
+    let n = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = oneshot::channel();
+    assert!(tx.send(Counted(n.clone())).is_ok());
+    assert_eq!(n.load(Ordering::SeqCst), 0);
+    drop(rx);
+    assert_eq!(n.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn oneshot_across_threads() {
+    for _ in 0..1000 {
+        let (tx, rx) = oneshot::channel();
+        let t = std::thread::spawn(move || tx.send(7u64).unwrap());
+        assert_eq!(kinetio::block_on(rx), Ok(7));
+        t.join().unwrap();
+    }
+}
+
+#[test]
+fn mpsc_in_order_and_ends() {
+    kinetio::block_on(async {
+        let (tx, mut rx) = mpsc::channel(4);
+        spawn(async move {
+            for i in 0..1000u32 {
+                tx.send(i).await.unwrap();
+            }
+        });
+        let mut next = 0;
+        while let Some(v) = rx.recv().await {
+            assert_eq!(v, next);
+            next += 1;
+        }
+        assert_eq!(next, 1000);
+    });
+}
+
+#[test]
+fn mpsc_try_send_full_and_closed() {
+    let (tx, mut rx) = mpsc::channel(2);
+    assert_eq!(tx.capacity(), 2);
+    tx.try_send(1).unwrap();
+    tx.try_send(2).unwrap();
+    assert_eq!(tx.try_send(3), Err(mpsc::TrySendError::Full(3)));
+    assert_eq!(rx.try_recv(), Ok(Some(1)));
+    tx.try_send(3).unwrap();
+    rx.close();
+    assert_eq!(tx.try_send(4), Err(mpsc::TrySendError::Closed(4)));
+    assert_eq!(rx.try_recv(), Ok(Some(2)));
+    assert_eq!(rx.try_recv(), Ok(Some(3)));
+    drop(tx);
+    assert_eq!(rx.try_recv(), Err(()));
+}
+
+#[test]
+fn mpsc_many_producers_across_cores() {
+    const PER: u64 = 50_000;
+    let (tx, rx) = mpsc::channel::<u64>(64);
+    let rx = std::sync::Mutex::new(Some(rx));
+    let senders = std::sync::Mutex::new(vec![tx.clone(), tx.clone(), tx]);
+    let out = Builder::new()
+        .workers(4)
+        .run(|i| {
+            let rx = if i == 0 {
+                rx.lock().unwrap().take()
+            } else {
+                None
+            };
+            let tx = if i == 0 {
+                None
+            } else {
+                senders.lock().unwrap().pop()
+            };
+            async move {
+                if let Some(mut rx) = rx {
+                    let (mut n, mut sum) = (0u64, 0u64);
+                    while let Some(v) = rx.recv().await {
+                        n += 1;
+                        sum += v;
+                    }
+                    return (n, sum);
+                }
+                let tx = tx.unwrap();
+                for v in 0..PER {
+                    tx.send(v).await.unwrap();
+                }
+                (0, 0)
+            }
+        })
+        .unwrap();
+    assert_eq!(out[0].0, 3 * PER);
+    assert_eq!(out[0].1, 3 * (PER * (PER - 1) / 2));
+}
+
+#[test]
+fn mpsc_dropping_receiver_drops_values_and_frees_senders() {
+    let n = Arc::new(AtomicUsize::new(0));
+    kinetio::block_on(async {
+        let (tx, rx) = mpsc::channel(2);
+        assert!(tx.try_send(Counted(n.clone())).is_ok());
+        assert!(tx.try_send(Counted(n.clone())).is_ok());
+        let tx2 = tx.clone();
+        let n2 = n.clone();
+        let blocked = spawn(async move { tx2.send(Counted(n2)).await.is_err() });
+        kinetio::yield_now().await;
+        drop(rx);
+        assert!(blocked.await.unwrap());
+        assert!(tx.is_closed());
+    });
+    assert_eq!(n.load(Ordering::SeqCst), 3);
+}
