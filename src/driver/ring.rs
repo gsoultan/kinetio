@@ -328,12 +328,13 @@ impl Ring {
         addr: *mut u8,
         entries: u32,
         bgid: u16,
+        flags: u16,
     ) -> io::Result<()> {
         let reg = io_uring_buf_reg {
             ring_addr: addr as u64,
             ring_entries: entries,
             bgid,
-            flags: 0,
+            flags,
             resv: [0; 3],
         };
         register(

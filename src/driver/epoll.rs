@@ -237,25 +237,29 @@ impl Driver {
             let r: isize = unsafe {
                 match s.opcode {
                     IORING_OP_RECV if s.flags & IOSQE_BUFFER_SELECT != 0 => {
-                        // Emulated buffer selection: a pool buffer is used
-                        // only for the receive itself, never while waiting.
+                        // Emulated buffer selection with incremental use:
+                        // receives fill the pool's current buffer one after
+                        // another, and a buffer is only ever touched by an
+                        // actual receive, never while a socket waits.
                         let Some(pool) = self.pool.clone() else {
                             return -sys::EINVAL;
                         };
-                        let Some(bid) = pool.take() else {
+                        let Some((bid, off, room)) = pool.fill_target() else {
                             return -sys::ENOBUFS;
                         };
                         let r = sys::raw_recv(
                             fd,
-                            pool.ptr(bid),
-                            pool.buf_size(),
+                            pool.ptr(bid).add(off as usize),
+                            room as usize,
                             s.op_flags | sys::MSG_DONTWAIT,
                         );
                         if r > 0 {
+                            let more = pool.filled(bid, off + r as u32);
                             // Remember the buffer for the completion flags.
-                            self.slot(idx).sqe.addr3 = bid as u64 + 1;
-                        } else {
-                            pool.untake(bid);
+                            let sqe = &mut self.slot(idx).sqe;
+                            sqe.addr3 = (bid as u64 + 1) | ((more as u64) << 32);
+                            // The data offset, unused by RECV otherwise.
+                            sqe.pad2 = off as u64;
                         }
                         r
                     }
@@ -342,16 +346,27 @@ impl Driver {
         let pool = self.pool.clone();
         let slot = self.slot(idx);
         let flags = if slot.sqe.addr3 != 0 && slot.sqe.flags & IOSQE_BUFFER_SELECT != 0 {
-            let bid = (slot.sqe.addr3 - 1) as u32;
+            let bid = ((slot.sqe.addr3 & 0xffff_ffff) - 1) as u32;
+            let more = if slot.sqe.addr3 >> 32 != 0 {
+                IORING_CQE_F_BUF_MORE
+            } else {
+                0
+            };
             slot.sqe.addr3 = 0;
-            IORING_CQE_F_BUFFER | (bid << IORING_CQE_BUFFER_SHIFT)
+            IORING_CQE_F_BUFFER | (bid << IORING_CQE_BUFFER_SHIFT) | more
         } else {
             0
+        };
+        // Where the emulated receive put its data (see `epoll_attempt`).
+        let off = if flags != 0 {
+            slot.sqe.pad2 as u32
+        } else {
+            super::NO_OFF
         };
         match &mut slot.state {
             SlotState::Multi { waker, queue, done } => {
                 // Emulated requests are single-shot: this is the last result.
-                queue.push_back((res, flags));
+                queue.push_back((res, flags, off));
                 *done = true;
                 if let Some(w) = waker.take() {
                     w.wake();

@@ -56,6 +56,8 @@ const UD_IGNORE: u64 = u64::MAX;
 /// The internal eventfd read used for cross-thread wakeups.
 const UD_EVENTFD: u64 = u64::MAX - 1;
 const NONE: u32 = u32::MAX;
+/// A multishot result whose data offset the buffer pool works out itself.
+pub(crate) const NO_OFF: u32 = u32::MAX;
 
 enum SlotState {
     Free {
@@ -76,7 +78,9 @@ enum SlotState {
     /// A multishot request: every CQE is queued until the owner reads it.
     Multi {
         waker: Option<Waker>,
-        queue: VecDeque<(i32, u32)>,
+        /// `(res, flags, data offset)`; the offset is [`NO_OFF`] unless the
+        /// driver placed the data itself (epoll's emulated buffers).
+        queue: VecDeque<(i32, u32, u32)>,
         done: bool,
     },
     /// A multishot request whose owner went away. Results that carry
@@ -87,9 +91,11 @@ enum SlotState {
 
 pub(crate) struct Slot {
     state: SlotState,
-    /// Scratch memory with a stable address for the kernel to read or write.
-    pub(crate) addr: UnsafeCell<SockAddrBuf>,
-    pub(crate) addrlen: UnsafeCell<u32>,
+    /// Memory with a stable address for the kernel to read or write
+    /// (socket addresses for accept and connect). Created the first time a
+    /// slot needs it and kept across reuse, so slots that never accept or
+    /// connect stay small and steady state allocates nothing.
+    scratch: Option<Box<Scratch>>,
     /// The op returns a new fd (accept). If it completes after its future
     /// was dropped, close that fd instead of leaking it.
     pub(crate) result_is_fd: bool,
@@ -99,6 +105,23 @@ pub(crate) struct Slot {
     connecting: bool,
     /// epoll backend: next slot waiting on the same fd and direction.
     next_waiter: u32,
+}
+
+pub(crate) struct Scratch {
+    pub(crate) addr: UnsafeCell<SockAddrBuf>,
+    pub(crate) addrlen: UnsafeCell<u32>,
+}
+
+impl Slot {
+    /// This slot's scratch memory, created on first use.
+    pub(crate) fn scratch(&mut self) -> &Scratch {
+        self.scratch.get_or_insert_with(|| {
+            Box::new(Scratch {
+                addr: UnsafeCell::new(SockAddrBuf::zeroed()),
+                addrlen: UnsafeCell::new(0),
+            })
+        })
+    }
 }
 
 pub(crate) struct Driver {
@@ -164,8 +187,7 @@ impl Driver {
                         self.free
                     },
                 },
-                addr: UnsafeCell::new(SockAddrBuf::zeroed()),
-                addrlen: UnsafeCell::new(0),
+                scratch: None,
                 result_is_fd: false,
                 sqe: io_uring_sqe::new(0, -1),
                 connecting: false,
@@ -337,7 +359,7 @@ impl Driver {
                 };
                 match &mut slot.state {
                     SlotState::Multi { waker, queue, done } => {
-                        queue.push_back((cqe.res, cqe.flags));
+                        queue.push_back((cqe.res, cqe.flags, NO_OFF));
                         if cqe.flags & IORING_CQE_F_MORE == 0 {
                             *done = true;
                         }
@@ -509,7 +531,13 @@ impl Driver {
     pub(crate) fn setup_pool(&mut self, count: usize, size: usize) -> io::Result<()> {
         let backend = &self.backend;
         let pool = BufPool::new(count, size, |addr, entries| match backend {
-            Backend::Uring(r) => unsafe { r.register_buf_ring(addr, entries, BGID) },
+            // Prefer incremental consumption (6.12+): small messages then
+            // share a buffer instead of taking one each.
+            Backend::Uring(r) => unsafe {
+                r.register_buf_ring(addr, entries, BGID, IOU_PBUF_RING_INC)
+                    .map(|_| true)
+                    .or_else(|_| r.register_buf_ring(addr, entries, BGID, 0).map(|_| false))
+            },
             Backend::Epoll(_) => Err(io::ErrorKind::Unsupported.into()),
         })?;
         self.pool = Some(pool);
@@ -534,7 +562,11 @@ fn release_item(pool: Option<&BufPool>, result_is_fd: bool, res: i32, flags: u32
     if flags & IORING_CQE_F_BUFFER != 0 {
         if let Some(p) = pool {
             let bid = (flags >> IORING_CQE_BUFFER_SHIFT) as u16;
-            p.recycle(bid);
+            // Account for it in CQE order, so the kernel's incremental
+            // offsets stay in step with ours; the data itself is dropped.
+            let more = flags & IORING_CQE_F_BUF_MORE != 0;
+            p.consume(bid, res.max(0) as u32, more, NO_OFF);
+            p.release(bid);
         }
     }
 }
@@ -559,8 +591,9 @@ impl MultiOp {
             let idx = d.alloc_slot();
             let slot = d.slot(idx);
             slot.result_is_fd = result_is_fd;
-            // One allocation per request, not per message.
-            let queue = VecDeque::with_capacity(16);
+            // Allocated on the first result (one allocation per request,
+            // not per message), sized for the usual one or two queued.
+            let queue = VecDeque::new();
             slot.state = SlotState::Multi {
                 waker: None,
                 queue,
@@ -577,7 +610,7 @@ impl MultiOp {
     }
 
     /// The next result, `None` once the request has ended.
-    pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<(i32, u32)>> {
+    pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<(i32, u32, u32)>> {
         if self.idx == NONE {
             return Poll::Ready(None);
         }
@@ -621,7 +654,7 @@ impl Drop for MultiOp {
             else {
                 unreachable!("multishot slot in invalid state")
             };
-            for (res, flags) in queue {
+            for (res, flags, _) in queue {
                 release_item(pool.as_deref(), fd, res, flags);
             }
             if done {
@@ -692,7 +725,7 @@ impl<T: 'static> Op<T> {
     /// Address of this op's slot scratch space. Slots never move.
     pub(crate) fn scratch_addr(&self) -> *const SockAddrBuf {
         let idx = self.idx;
-        crate::runtime::with_driver(|d| d.slot(idx).addr.get() as *const SockAddrBuf)
+        crate::runtime::with_driver(|d| d.slot(idx).scratch().addr.get() as *const SockAddrBuf)
     }
 }
 

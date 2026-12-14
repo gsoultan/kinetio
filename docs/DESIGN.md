@@ -126,9 +126,13 @@ per call holds the closure, result and waker.
      `Builder::buffer_ring` (`src/buf_ring.rs`). A multishot request keeps
      its CQEs in its slot until the owner reads them; dropping it cancels
      the request and releases any fds or buffers that arrive afterwards.
-     On epoll the driver emulates buffer selection, taking a pool buffer
-     only for the `recv` itself. An empty pool is backpressure: receivers
-     wait for a buffer instead of failing.
+     Small receives are packed into one buffer: on kernel 6.12+ the ring
+     is registered with `IOU_PBUF_RING_INC` and the kernel advances within
+     a buffer; elsewhere the pool tracks the fill offset itself. On epoll
+     the driver emulates buffer selection, filling the current pool buffer
+     only for the `recv` itself. A buffer returns to the pool when every
+     message in it has been dropped. An empty pool is backpressure:
+     receivers wait for a buffer instead of failing.
    * Hierarchical timing wheel for very large timer counts.
    * UDP, Unix sockets, files, `sendmsg`/`recvmsg`, zero-copy send.
    * Channels (oneshot, mpsc) built on the same intrusive design.

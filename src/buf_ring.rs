@@ -19,6 +19,8 @@ use std::task::Waker;
 
 use crate::sys::uring::io_uring_buf;
 
+const NO_BUF: u16 = u16::MAX;
+
 /// The buffer group id used for the core's pool.
 pub(crate) const BGID: u16 = 0;
 
@@ -34,15 +36,31 @@ pub(crate) struct BufPool {
     free: RefCell<Vec<u16>>,
     /// Receivers waiting for a buffer to come back, woken in order.
     waiters: RefCell<VecDeque<Waker>>,
+    /// Per buffer: how far the kernel has filled it, how many `RingBuf`s
+    /// point into it, and whether the kernel is finished with it.
+    bufs: Box<[BufState]>,
+    /// The kernel consumes buffers incrementally (6.12+): several small
+    /// receives share one buffer.
+    incremental: bool,
+    /// User-space mode: the buffer receives are currently packed into.
+    cur: Cell<u16>,
+}
+
+#[derive(Default)]
+struct BufState {
+    off: Cell<u32>,
+    refs: Cell<u32>,
+    done: Cell<bool>,
 }
 
 impl BufPool {
     /// Allocate `count` buffers of `size` bytes. `register` gets the ring
-    /// address and entry count; if it fails, the pool runs in user space.
+    /// address and entry count and says whether the ring consumes buffers
+    /// incrementally; if it fails, the pool runs in user space.
     pub(crate) fn new(
         count: usize,
         size: usize,
-        register: impl FnOnce(*mut u8, u32) -> std::io::Result<()>,
+        register: impl FnOnce(*mut u8, u32) -> std::io::Result<bool>,
     ) -> std::io::Result<Rc<BufPool>> {
         if count == 0 || count > 32768 || size == 0 || size > u32::MAX as usize {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -60,7 +78,10 @@ impl BufPool {
         if ring_mem.is_null() {
             alloc::handle_alloc_error(ring_layout);
         }
-        let registered = register(ring_mem, entries as u32).is_ok();
+        let reg = register(ring_mem, entries as u32);
+        let registered = reg.is_ok();
+        // User space packs receives itself (see `fill_target`).
+        let incremental = !registered || matches!(reg, Ok(true));
         let pool = BufPool {
             mem,
             mem_layout,
@@ -79,6 +100,9 @@ impl BufPool {
                 (0..count as u16).rev().collect()
             }),
             waiters: RefCell::new(VecDeque::new()),
+            bufs: (0..count).map(|_| BufState::default()).collect(),
+            incremental,
+            cur: Cell::new(NO_BUF),
         };
         if registered {
             for bid in 0..count as u16 {
@@ -132,15 +156,101 @@ impl BufPool {
         self.free.borrow_mut().pop()
     }
 
-    /// Put back a buffer from [`take`](Self::take) that received nothing,
-    /// without waking anyone.
-    pub(crate) fn untake(&self, bid: u16) {
-        self.free.borrow_mut().push(bid);
+    /// User-space mode: where the next receive should go, as (buffer,
+    /// offset, room). Receives are packed into one buffer until less than
+    /// `min_room` is left, then the next free buffer is started.
+    pub(crate) fn fill_target(&self) -> Option<(u16, u32, u32)> {
+        let size = self.size as u32;
+        let cur = self.cur.get();
+        if cur != NO_BUF {
+            let off = self.bufs[cur as usize].off.get();
+            if size - off >= self.min_room() {
+                return Some((cur, off, size - off));
+            }
+            self.finish(cur);
+        }
+        let bid = self.free.borrow_mut().pop()?;
+        self.cur.set(bid);
+        Some((bid, 0, size))
+    }
+
+    /// User-space mode: a receive into `bid` filled it up to `end`.
+    /// Returns whether the buffer stays open for more receives.
+    pub(crate) fn filled(&self, bid: u16, end: u32) -> bool {
+        self.bufs[bid as usize].off.set(end);
+        let more = self.size as u32 - end >= self.min_room();
+        if !more {
+            self.cur.set(NO_BUF);
+        }
+        more
+    }
+
+    #[inline]
+    fn min_room(&self) -> u32 {
+        (self.size as u32).min(512)
+    }
+
+    /// The current buffer takes no more receives: hand it back once its
+    /// slices are dropped.
+    fn finish(&self, bid: u16) {
+        self.cur.set(NO_BUF);
+        let b = &self.bufs[bid as usize];
+        b.done.set(true);
+        if b.refs.get() == 0 {
+            self.recycle(bid);
+        }
+    }
+
+    /// Whether small receives share buffers (incremental consumption).
+    pub(crate) fn incremental(&self) -> bool {
+        self.incremental
+    }
+
+    /// Record a receive of `len` bytes into buffer `bid` and return where
+    /// its data starts: `placed` if the driver chose the spot itself
+    /// (user-space packing), otherwise worked out from the kernel's
+    /// incremental consumption. `more`: the buffer takes further receives.
+    /// The caller now holds a reference, dropped with [`release`].
+    ///
+    /// [`release`]: Self::release
+    #[inline]
+    pub(crate) fn consume(&self, bid: u16, len: u32, more: bool, placed: u32) -> u32 {
+        let b = &self.bufs[bid as usize];
+        let start = if placed != crate::driver::NO_OFF {
+            placed
+        } else if self.incremental && self.ring.is_some() {
+            let start = b.off.get();
+            b.off.set(start + len);
+            start
+        } else {
+            0
+        };
+        b.refs.set(b.refs.get() + 1);
+        if !more {
+            b.done.set(true);
+        }
+        start
+    }
+
+    /// Drop a reference from [`consume`](Self::consume); the buffer goes
+    /// back to the pool once the kernel is done with it and nobody holds it.
+    #[inline]
+    pub(crate) fn release(&self, bid: u16) {
+        let b = &self.bufs[bid as usize];
+        let refs = b.refs.get() - 1;
+        b.refs.set(refs);
+        if refs == 0 && b.done.get() {
+            self.recycle(bid);
+        }
     }
 
     /// Give a buffer back to the pool.
     #[inline]
     pub(crate) fn recycle(&self, bid: u16) {
+        let b = &self.bufs[bid as usize];
+        b.off.set(0);
+        b.refs.set(0);
+        b.done.set(false);
         if self.ring.is_some() {
             self.push_ring(bid);
             self.publish();
@@ -176,29 +286,36 @@ impl Drop for BufPool {
     }
 }
 
-/// A buffer of received bytes from the core's pool. Dropping it returns the
-/// buffer to the pool.
+/// Received bytes in the core's buffer pool. Dropping it returns the
+/// memory to the pool. With incremental buffers (Linux 6.12+) several
+/// `RingBuf`s can point into one pool buffer.
 pub struct RingBuf {
     pool: Rc<BufPool>,
     bid: u16,
-    len: usize,
+    off: u32,
+    len: u32,
 }
 
 impl RingBuf {
-    pub(crate) fn new(pool: Rc<BufPool>, bid: u16, len: usize) -> RingBuf {
-        RingBuf { pool, bid, len }
+    pub(crate) fn new(pool: Rc<BufPool>, bid: u16, off: u32, len: u32) -> RingBuf {
+        RingBuf {
+            pool,
+            bid,
+            off,
+            len,
+        }
     }
 
-    /// The buffer's capacity (the pool's buffer size).
-    pub fn capacity(&self) -> usize {
-        self.pool.size
+    #[inline]
+    fn ptr(&self) -> *mut u8 {
+        unsafe { self.pool.ptr(self.bid).add(self.off as usize) }
     }
 }
 
 impl Deref for RingBuf {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.pool.ptr(self.bid), self.len) }
+        unsafe { std::slice::from_raw_parts(self.ptr(), self.len as usize) }
     }
 }
 
@@ -216,7 +333,7 @@ impl std::fmt::Debug for RingBuf {
 
 impl Drop for RingBuf {
     fn drop(&mut self) {
-        self.pool.recycle(self.bid);
+        self.pool.release(self.bid);
     }
 }
 
@@ -239,12 +356,12 @@ impl Drop for Lent {
 // without copying: the memory stays put until the buffer is dropped.
 unsafe impl crate::buf::IoBuf for RingBuf {
     fn stable_ptr(&self) -> *const u8 {
-        self.pool.ptr(self.bid)
+        self.ptr()
     }
     fn bytes_init(&self) -> usize {
-        self.len
+        self.len as usize
     }
     fn bytes_total(&self) -> usize {
-        self.pool.size
+        self.len as usize
     }
 }

@@ -367,7 +367,7 @@ fn bench_timer(quick: bool) {
 
 pub(crate) const MSG: usize = 64;
 /// Shape of each core's shared pool for the `KinetioPool` servers:
-/// `POOL=count:size`, 8192 buffers of 512 bytes (4 MiB) by default.
+/// `POOL=count:size`, 256 buffers of 16 KiB (4 MiB) by default.
 pub(crate) fn pool_shape() -> (usize, usize) {
     std::env::var("POOL")
         .ok()
@@ -375,7 +375,7 @@ pub(crate) fn pool_shape() -> (usize, usize) {
             let (c, s) = p.split_once(':')?;
             Some((c.parse().ok()?, s.parse().ok()?))
         })
-        .unwrap_or((8192, 512))
+        .unwrap_or((256, 16384))
 }
 
 struct EchoResult {
@@ -1038,5 +1038,8 @@ fn main() {
     }
     if matches!(which, "load" | "all") {
         load::bench_load(quick);
+    }
+    if matches!(which, "idle" | "all") {
+        load::bench_idle();
     }
 }

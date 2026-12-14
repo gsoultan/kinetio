@@ -347,3 +347,56 @@ pub fn bench_load(quick: bool) {
         }
     }
 }
+
+/// `idle`: open `conns` connections, make one echo round trip on each, then
+/// leave them idle and report the server's memory per connection.
+pub fn bench_idle() {
+    let conns_list: Vec<usize> = match std::env::var("CONNS") {
+        Ok(c) => c.split(',').map(|c| c.parse().unwrap()).collect(),
+        Err(_) => vec![10000],
+    };
+    let only = std::env::var("ONLY").ok();
+    for conns in conns_list {
+        println!("\n## Idle connections: {conns}, after one 64-byte echo each, server on 1 core\n");
+        println!("| runtime | server RSS/connection | server RSS total | errors |");
+        println!("|---|---:|---:|---:|");
+        for rt in ["kinetio", "kinetio-ring", "kinetio-epoll-pool", "tokio", "monoio"] {
+            if only.as_deref().is_some_and(|o| o != rt) {
+                continue;
+            }
+            let server = Proc::start(rt, 1);
+            std::thread::sleep(Duration::from_millis(200));
+            let rss0 = server.status_kb("VmRSS:");
+            let mut errors = 0u64;
+            let mut streams = Vec::with_capacity(conns);
+            let msg = [5u8; MSG];
+            for _ in 0..conns {
+                let ok = (|| -> std::io::Result<TcpStream> {
+                    let mut s = TcpStream::connect(server.addr)?;
+                    s.write_all(&msg)?;
+                    let mut back = [0u8; MSG];
+                    s.read_exact(&mut back)?;
+                    if back != msg {
+                        return Err(ErrorKind::InvalidData.into());
+                    }
+                    Ok(s)
+                })();
+                match ok {
+                    Ok(s) => streams.push(s),
+                    Err(_) => errors += 1,
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            let rss = server.status_kb("VmRSS:");
+            println!(
+                "| {} | {:.2} KiB | {:.1} MiB | {} |",
+                parse_rt(rt).name(),
+                rss.saturating_sub(rss0) as f64 / conns as f64,
+                rss as f64 / 1024.0,
+                errors
+            );
+            drop(streams);
+            server.stop();
+        }
+    }
+}

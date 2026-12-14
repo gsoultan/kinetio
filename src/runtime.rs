@@ -600,6 +600,7 @@ impl Runtime {
             ring_fd: d.ring_fd(),
             driver: d.kind_name(),
             buffer_ring: d.pool().is_some_and(|p| p.kernel_mode()),
+            incremental_buffers: d.pool().is_some_and(|p| p.incremental()),
             fixed_buffers: self.core.fixed.is_some(),
         }
     }
@@ -643,6 +644,8 @@ pub struct Stats {
     pub driver: &'static str,
     /// Whether the core's buffer pool is a kernel-registered buffer ring.
     pub buffer_ring: bool,
+    /// Whether small receives share pool buffers (Linux 6.12+).
+    pub incremental_buffers: bool,
     pub fixed_buffers: bool,
 }
 
