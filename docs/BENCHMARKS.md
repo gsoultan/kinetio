@@ -286,3 +286,48 @@ Across the three runs kinetio was 3.2–3.4x faster on one core, 3.8–4.3x
 across cores, and 2.3–2.7x on oneshot (which includes spawning a task).
 Monoio has no channels of its own, so it is not in this table.
 
+## Timing wheel
+
+`kinetio-bench timer` after replacing the timer heap with a hierarchical
+timing wheel. The first table is the same test as at the top of this file;
+the second arms a 30-second `timeout` around work that finishes first and
+cancels it, two million times, with 10,000 long sleeps armed throughout,
+which is what a server does on every request.
+
+| 10,000 concurrent 1 ms sleeps, 10 rounds | time/sleep | CPU/sleep | allocs/sleep |
+|---|---:|---:|---:|
+| kinetio (io_uring) | 253.1 ns | 121.3 ns | 0.00 |
+| kinetio (epoll) | 270.7 ns | 128.8 ns | 0.00 |
+| tokio (current_thread) | 621.5 ns | 533.0 ns | 1.00 |
+| monoio (io_uring) | 594.4 ns | 508.4 ns | 1.00 |
+
+| 2,000,000 timeouts armed and cancelled | time/timeout | CPU/timeout | allocs/timeout |
+|---|---:|---:|---:|
+| kinetio (io_uring) | 110.5 ns | 110.0 ns | 0.00 |
+| kinetio (epoll) | 122.0 ns | 122.0 ns | 0.00 |
+| tokio (current_thread) | 510.0 ns | 509.9 ns | 0.00 |
+| monoio (io_uring) | 87.6 ns | 88.0 ns | 0.00 |
+
+kinetio uses 4.2–4.4x less CPU per sleep than Tokio and Monoio, and arms
+and cancels a timeout 4.6x faster than Tokio. Monoio is about 1.3x faster
+than kinetio on the timeout test. Its wakers skip the atomic reference
+count that a kinetio waker pays for on every clone and drop, because
+Monoio's wakers are not safe to send to another thread. kinetio keeps
+cross-thread wakers safe.
+
+## UDP
+
+`kinetio-bench udp`: 64-byte datagrams echoed between two sockets on the
+loopback, both in one runtime on one core. Median of five runs:
+
+| runtime | time/round trip | allocs/round trip |
+|---|---:|---:|
+| kinetio (io_uring) | 2.50 µs | 0.00 |
+| kinetio (epoll) | 3.28 µs | 0.00 |
+| tokio (current_thread) | 3.46 µs | 0.00 |
+| monoio (io_uring) | 2.81 µs | 8.00 |
+
+Each round trip is four syscall-level operations through the kernel's UDP
+stack, which takes most of the time. kinetio on io_uring is 1.4x faster
+than Tokio and 1.1x faster than Monoio, and allocates nothing.
+

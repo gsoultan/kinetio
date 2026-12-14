@@ -363,6 +363,242 @@ fn bench_timer(quick: bool) {
     }
 }
 
+/// UDP round trips over loopback inside one runtime: a task echoes each
+/// datagram back, the main task sends and waits for the echo.
+fn bench_udp(quick: bool) {
+    let n: u64 = if quick { 20_000 } else { 200_000 };
+    print_header(
+        &format!("UDP echo round trips, 64-byte datagrams ({n}, one core)"),
+        "round trip",
+    );
+    for rt in ALL {
+        let m = rt.run(0, move |rt| match rt {
+            Rt::Kinetio | Rt::KinetioEpoll => block_on!(rt, async move {
+                use kinetio::net::UdpSocket;
+                let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let b_addr = b.local_addr().unwrap();
+                kinetio::spawn(async move {
+                    let mut buf = Vec::with_capacity(2048);
+                    loop {
+                        buf.clear();
+                        let (r, bb) = b.recv_from(buf).await;
+                        let Ok((_, from)) = r else { break };
+                        let (r, bb) = b.send_to(bb, from).await;
+                        if r.is_err() {
+                            break;
+                        }
+                        buf = bb;
+                    }
+                });
+                let mut buf = vec![7u8; 64];
+                let mut back = Vec::with_capacity(2048);
+                let mut measured = None;
+                for (k, measure) in [(n / 10, false), (n, true)] {
+                    let a0 = allocs();
+                    let c0 = cpu_time(RUSAGE_THREAD);
+                    let t0 = Instant::now();
+                    for _ in 0..k {
+                        let (r, b1) = a.send_to(buf, b_addr).await;
+                        r.unwrap();
+                        buf = b1;
+                        back.clear();
+                        let (r, b2) = a.recv_from(back).await;
+                        assert_eq!(r.unwrap().0, 64);
+                        back = b2;
+                    }
+                    if measure {
+                        measured = Some(Measured {
+                            wall: t0.elapsed(),
+                            cpu: cpu_time(RUSAGE_THREAD) - c0,
+                            allocs: allocs() - a0,
+                        });
+                    }
+                }
+                measured.unwrap()
+            }),
+            Rt::Tokio => block_on!(rt, async move {
+                use tokio::net::UdpSocket;
+                let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let b_addr = b.local_addr().unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    while let Ok((n, from)) = b.recv_from(&mut buf).await {
+                        if b.send_to(&buf[..n], from).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let msg = [7u8; 64];
+                let mut back = [0u8; 2048];
+                let mut measured = None;
+                for (k, measure) in [(n / 10, false), (n, true)] {
+                    let a0 = allocs();
+                    let c0 = cpu_time(RUSAGE_THREAD);
+                    let t0 = Instant::now();
+                    for _ in 0..k {
+                        a.send_to(&msg, b_addr).await.unwrap();
+                        assert_eq!(a.recv_from(&mut back).await.unwrap().0, 64);
+                    }
+                    if measure {
+                        measured = Some(Measured {
+                            wall: t0.elapsed(),
+                            cpu: cpu_time(RUSAGE_THREAD) - c0,
+                            allocs: allocs() - a0,
+                        });
+                    }
+                }
+                measured.unwrap()
+            }),
+            Rt::Monoio => block_on!(rt, async move {
+                use monoio::net::udp::UdpSocket;
+                let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let b_addr = b.local_addr().unwrap();
+                monoio::spawn(async move {
+                    let mut buf = Vec::with_capacity(2048);
+                    loop {
+                        buf.clear();
+                        let (r, bb) = b.recv_from(buf).await;
+                        let Ok((_, from)) = r else { break };
+                        let (r, bb) = b.send_to(bb, from).await;
+                        if r.is_err() {
+                            break;
+                        }
+                        buf = bb;
+                    }
+                });
+                let mut buf = vec![7u8; 64];
+                let mut back = Vec::with_capacity(2048);
+                let mut measured = None;
+                for (k, measure) in [(n / 10, false), (n, true)] {
+                    let a0 = allocs();
+                    let c0 = cpu_time(RUSAGE_THREAD);
+                    let t0 = Instant::now();
+                    for _ in 0..k {
+                        let (r, b1) = a.send_to(buf, b_addr).await;
+                        r.unwrap();
+                        buf = b1;
+                        back.clear();
+                        let (r, b2) = a.recv_from(back).await;
+                        assert_eq!(r.unwrap().0, 64);
+                        back = b2;
+                    }
+                    if measure {
+                        measured = Some(Measured {
+                            wall: t0.elapsed(),
+                            cpu: cpu_time(RUSAGE_THREAD) - c0,
+                            allocs: allocs() - a0,
+                        });
+                    }
+                }
+                measured.unwrap()
+            }),
+        });
+        print_row(rt, &m, n);
+    }
+}
+
+/// Timeouts that never fire: arm a long timeout around work that finishes
+/// first, then cancel it. This is what a server does on every request.
+fn bench_timeout_churn(quick: bool) {
+    let n: u64 = if quick { 200_000 } else { 2_000_000 };
+    print_header(
+        &format!("timeout churn ({n} 30 s timeouts armed and cancelled, 10k live)"),
+        "timeout",
+    );
+    for rt in ALL {
+        let m = rt.run(0, move |rt| {
+            macro_rules! body {
+                ($spawn:path, $sleep:path, $timeout:path, $yield:path) => {
+                    async move {
+                        // 10k long sleeps stay armed the whole time, so the
+                        // timer structure is not trivially small.
+                        let mut live = Vec::with_capacity(10_000);
+                        for _ in 0..10_000 {
+                            live.push($spawn(async { $sleep(Duration::from_secs(60)).await }));
+                        }
+                        $yield().await;
+                        let run = |k: u64| async move {
+                            for _ in 0..k {
+                                let _ = $timeout(Duration::from_secs(30), $yield()).await;
+                            }
+                        };
+                        run(n / 10).await;
+                        let a0 = allocs();
+                        let c0 = cpu_time(RUSAGE_THREAD);
+                        let t0 = Instant::now();
+                        run(n).await;
+                        let m = Measured {
+                            wall: t0.elapsed(),
+                            cpu: cpu_time(RUSAGE_THREAD) - c0,
+                            allocs: allocs() - a0,
+                        };
+                        for h in live {
+                            h.abort_handle_compat();
+                        }
+                        m
+                    }
+                };
+            }
+            match rt {
+                Rt::Kinetio | Rt::KinetioEpoll => block_on!(
+                    rt,
+                    body!(
+                        kinetio::spawn,
+                        kinetio::time::sleep,
+                        kinetio::time::timeout,
+                        kinetio::yield_now
+                    )
+                ),
+                Rt::Tokio => block_on!(
+                    rt,
+                    body!(
+                        tokio::task::spawn,
+                        tokio::time::sleep,
+                        tokio::time::timeout,
+                        tokio::task::yield_now
+                    )
+                ),
+                Rt::Monoio => block_on!(
+                    rt,
+                    body!(
+                        monoio::spawn,
+                        monoio::time::sleep,
+                        monoio::time::timeout,
+                        monoio_yield
+                    )
+                ),
+            }
+        });
+        print_row(rt, &m, n);
+    }
+}
+
+/// Lets the churn benchmark drop its long sleeps the same way everywhere.
+trait AbortCompat {
+    fn abort_handle_compat(self);
+}
+
+impl<T> AbortCompat for kinetio::JoinHandle<T> {
+    fn abort_handle_compat(self) {
+        self.abort();
+    }
+}
+
+impl<T> AbortCompat for tokio::task::JoinHandle<T> {
+    fn abort_handle_compat(self) {
+        self.abort();
+    }
+}
+
+impl<T> AbortCompat for monoio::task::JoinHandle<T> {
+    fn abort_handle_compat(self) {
+        drop(self);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TCP echo
 // ---------------------------------------------------------------------------
@@ -1031,6 +1267,7 @@ fn main() {
     }
     if matches!(which, "timer" | "all") {
         bench_timer(quick);
+        bench_timeout_churn(quick);
     }
     if matches!(which, "echo" | "all") {
         bench_echo(quick);
@@ -1043,6 +1280,9 @@ fn main() {
     }
     if matches!(which, "idle" | "all") {
         load::bench_idle();
+    }
+    if matches!(which, "udp" | "all") {
+        bench_udp(quick);
     }
     if matches!(which, "chan" | "all") {
         chan::bench_chan(quick);

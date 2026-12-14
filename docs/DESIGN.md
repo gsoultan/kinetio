@@ -23,7 +23,7 @@ staying dependency-free, allocation-free on hot paths, and idle-quiet.
             │ remote queue (lock-free MPSC) ◄──── other cores, │
             │                                     blocking pool│
             │ task list (intrusive, for shutdown)              │
-            │ timer heap + entry slab                          │
+            │ timing wheel + entry slab                        │
             │ io_uring ring ── op slab (chunked, stable slots) │
             │ eventfd (armed read on the ring, for wakeups)    │
             └──────────────────────────────────────────────────┘
@@ -100,10 +100,16 @@ registered with `IORING_REGISTER_BUFFERS` and used with `READ_FIXED` /
 
 ### Timers (`src/time.rs`)
 
-A per-core binary heap of `(deadline, slot, generation)` plus a slab of
-entries. Cancelling bumps the generation; stale heap items are skipped. No
-kernel timer is armed per sleep; only the earliest deadline is passed to the
-park call.
+A per-core hierarchical timing wheel: 6 levels of 64 slots, 1 ms per slot
+at the bottom and 64 times coarser per level, about 2 years in all.
+Entries sit in a recycled slab and link into their slot's list by index;
+each level has a 64-bit mask of occupied slots, so arming, cancelling and
+finding the next deadline are O(1). A cancelled timer (a `timeout` whose
+work finished first) is unlinked at once, so nothing piles up. Deadlines
+round up to the next millisecond, as in Tokio. A sleep compares its
+deadline with the time of the core's last timer pass instead of reading
+the clock again. No kernel timer is armed per sleep; only the next
+deadline is passed to the park call.
 
 ### Blocking pool (`src/blocking.rs`)
 
@@ -140,8 +146,16 @@ per call holds the closure, result and waker.
      only for the `recv` itself. A buffer returns to the pool when every
      message in it has been dropped. An empty pool is backpressure:
      receivers wait for a buffer instead of failing.
-   * Hierarchical timing wheel for very large timer counts.
-   * UDP, Unix sockets, files, `sendmsg`/`recvmsg`, zero-copy send.
+   * Hierarchical timing wheel for very large timer counts. Done (see
+     Timers above).
+   * UDP, Unix sockets and files. Done: `net::UdpSocket` (`send_to` and
+     `recv_from` through `sendmsg`/`recvmsg`, plus connected `send` and
+     `recv`), `net::UnixListener` and `net::UnixStream`, and `fs::File`
+     with positioned `read_at`/`write_at`, `sync_all` and `sync_data`. The
+     message header lives in the op slot's scratch memory, so it stays put
+     while the kernel uses it. On epoll, regular files are always ready, so
+     file operations run directly on the core.
+   * Still to do: zero-copy send (`SEND_ZC`), Unix datagrams, `statx`.
    * Channels. Done: `sync::oneshot` (one recycled block, no allocation
      after warmup) and `sync::mpsc`, a bounded ring of sequence-numbered
      slots. Senders claim a slot with one compare-and-swap; the single
