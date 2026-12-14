@@ -109,6 +109,12 @@ impl AsRawFd for TcpListener {
     }
 }
 
+impl IntoRawFd for TcpListener {
+    fn into_raw_fd(mut self) -> RawFd {
+        std::mem::replace(&mut self.fd.0, -1)
+    }
+}
+
 impl FromRawFd for TcpListener {
     unsafe fn from_raw_fd(fd: RawFd) -> Self {
         TcpListener { fd: Fd(fd) }

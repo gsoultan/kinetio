@@ -7,7 +7,7 @@ description = "Comparison benchmarks. The runtimes compared against are dependen
 
 [dependencies]
 kinetio = { path = ".." }
-tokio = { version = "1", features = ["rt", "net", "time", "io-util", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "io-util", "macros"] }
 monoio = { version = "0.2", default-features = false, features = ["iouring", "macros", "bytes"] }
 
 [profile.release]

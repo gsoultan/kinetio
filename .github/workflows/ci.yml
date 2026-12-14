@@ -14,3 +14,6 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo test --release
+      - run: cargo test --release
+        env:
+          KINETIO_DRIVER: epoll

@@ -1,7 +1,8 @@
 //! kinetio vs Tokio vs Monoio.
 //!
-//! Every runtime runs single-threaded on one pinned CPU, so the numbers
-//! compare the cost of the runtime itself rather than how many cores it uses.
+//! The single-core benchmarks run every runtime on one pinned CPU, so the
+//! numbers compare the cost of the runtime itself; `multi` then compares
+//! them spread over several cores.
 //!
 //! * `spawn`: spawn a batch of tiny tasks and await them all.
 //! * `yield`: one task yields to the scheduler over and over.
@@ -11,7 +12,12 @@
 //!   Reports requests/second, latency, and the server thread's CPU time and
 //!   heap allocations per request.
 //!
-//! Usage: `cargo run --release -- [spawn|yield|timer|echo|all] [--quick]`
+//! * `multi`: the echo server on several cores at once: kinetio with one
+//!   pinned core per worker (`Builder::run`), Tokio's multi-thread runtime,
+//!   and one Monoio runtime per pinned thread. Half the CPUs serve, the
+//!   other half run the clients (`WORKERS=n` overrides).
+//!
+//! Usage: `cargo run --release -- [spawn|yield|timer|echo|multi|all] [--quick]`
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -62,16 +68,26 @@ fn allocs() -> u64 {
 #[derive(Clone, Copy)]
 enum Rt {
     Kinetio,
+    KinetioEpoll,
     Tokio,
     Monoio,
 }
 
-const ALL: [Rt; 3] = [Rt::Kinetio, Rt::Tokio, Rt::Monoio];
+const ALL: [Rt; 4] = [Rt::Kinetio, Rt::KinetioEpoll, Rt::Tokio, Rt::Monoio];
+
+fn kinetio_rt(rt: Rt) -> kinetio::Runtime {
+    let kind = match rt {
+        Rt::KinetioEpoll => kinetio::DriverKind::Epoll,
+        _ => kinetio::DriverKind::IoUring,
+    };
+    kinetio::Builder::new().driver(kind).build().unwrap()
+}
 
 impl Rt {
     fn name(self) -> &'static str {
         match self {
-            Rt::Kinetio => "kinetio",
+            Rt::Kinetio => "kinetio (io_uring)",
+            Rt::KinetioEpoll => "kinetio (epoll)",
             Rt::Tokio => "tokio (current_thread)",
             Rt::Monoio => "monoio (io_uring)",
         }
@@ -98,7 +114,7 @@ struct Measured {
 macro_rules! block_on {
     ($rt:expr, $body:expr) => {
         match $rt {
-            Rt::Kinetio => kinetio::Runtime::new().unwrap().block_on($body),
+            Rt::Kinetio | Rt::KinetioEpoll => kinetio_rt($rt).block_on($body),
             Rt::Tokio => tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -177,9 +193,7 @@ fn bench_spawn(quick: bool) {
                 };
             }
             match rt {
-                Rt::Kinetio => kinetio::Runtime::new()
-                    .unwrap()
-                    .block_on(body!(kinetio::spawn)),
+                Rt::Kinetio | Rt::KinetioEpoll => kinetio_rt(rt).block_on(body!(kinetio::spawn)),
                 Rt::Tokio => tokio::runtime::Builder::new_current_thread()
                     .build()
                     .unwrap()
@@ -227,8 +241,8 @@ fn bench_yield(quick: bool) {
             }
             // The yield is done inside a spawned task, the common case.
             match rt {
-                Rt::Kinetio => {
-                    let r = kinetio::Runtime::new().unwrap();
+                Rt::Kinetio | Rt::KinetioEpoll => {
+                    let r = kinetio_rt(rt);
                     r.block_on(async {
                         kinetio::spawn(async move {
                             body!(kinetio::yield_now).await;
@@ -329,7 +343,9 @@ fn bench_timer(quick: bool) {
                 };
             }
             match rt {
-                Rt::Kinetio => block_on!(rt, body!(kinetio::spawn, kinetio::time::sleep)),
+                Rt::Kinetio | Rt::KinetioEpoll => {
+                    block_on!(rt, body!(kinetio::spawn, kinetio::time::sleep))
+                }
                 Rt::Tokio => block_on!(rt, body!(tokio::task::spawn, tokio::time::sleep)),
                 Rt::Monoio => block_on!(rt, body!(monoio::spawn, monoio::time::sleep)),
             }
@@ -361,8 +377,8 @@ fn echo_server(rt: Rt, listener: std::net::TcpListener, stop: Arc<AtomicBool>) -
     let c0 = cpu_time(RUSAGE_THREAD);
     let a0 = allocs();
     match rt {
-        Rt::Kinetio => {
-            let r = kinetio::Runtime::new().unwrap();
+        Rt::Kinetio | Rt::KinetioEpoll => {
+            let r = kinetio_rt(rt);
             r.block_on(async move {
                 let l = kinetio::net::TcpListener::from(listener);
                 let accept = kinetio::spawn(async move {
@@ -573,6 +589,342 @@ fn bench_echo(quick: bool) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// multi-core echo
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Mrt {
+    /// kinetio `Builder::run`: one pinned core each, SO_REUSEPORT listener per core.
+    Kinetio(kinetio::DriverKind),
+    /// Tokio's work-stealing multi-thread runtime, one shared listener.
+    TokioMt,
+    /// One Monoio runtime per pinned thread, SO_REUSEPORT listener per thread.
+    MonoioPerCore,
+}
+
+impl Mrt {
+    fn name(self) -> &'static str {
+        match self {
+            Mrt::Kinetio(kinetio::DriverKind::Epoll) => "kinetio (epoll, per core)",
+            Mrt::Kinetio(_) => "kinetio (io_uring, per core)",
+            Mrt::TokioMt => "tokio (multi_thread)",
+            Mrt::MonoioPerCore => "monoio (io_uring, per core)",
+        }
+    }
+}
+
+/// A listening socket with SO_REUSEPORT, as a std listener.
+fn reuseport_listener(addr: SocketAddr) -> std::net::TcpListener {
+    use std::os::fd::{FromRawFd, IntoRawFd};
+    let l = kinetio::net::TcpListener::bind_reuseport(addr).unwrap();
+    unsafe { std::net::TcpListener::from_raw_fd(l.into_raw_fd()) }
+}
+
+/// Run the echo server on `workers` cores until `stop`; returns the total
+/// CPU time of the server threads.
+fn multi_server(
+    rt: Mrt,
+    workers: usize,
+    addr: SocketAddr,
+    first: std::net::TcpListener,
+    ready: Arc<std::sync::Barrier>,
+    stop: Arc<AtomicBool>,
+) -> Duration {
+    match rt {
+        Mrt::Kinetio(kind) => {
+            let first = std::sync::Mutex::new(Some(first));
+            let cpus = kinetio::Builder::new()
+                .driver(kind)
+                .workers(workers)
+                .run(|_core| {
+                    let std_l = first
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or_else(|| reuseport_listener(addr));
+                    let stop = stop.clone();
+                    let ready = ready.clone();
+                    async move {
+                        let c0 = cpu_time(RUSAGE_THREAD);
+                        let l = kinetio::net::TcpListener::from(std_l);
+                        let accept = kinetio::spawn(async move {
+                            loop {
+                                let Ok((s, _)) = l.accept().await else { break };
+                                s.set_nodelay(true).unwrap();
+                                kinetio::spawn(async move {
+                                    let mut buf = Vec::with_capacity(4096);
+                                    loop {
+                                        buf.clear();
+                                        let (r, b) = s.read(buf).await;
+                                        match r {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(_) => {}
+                                        }
+                                        let (r, b) = s.write_all(b).await;
+                                        if r.is_err() {
+                                            break;
+                                        }
+                                        buf = b;
+                                    }
+                                });
+                            }
+                        });
+                        kinetio::spawn_blocking(move || {
+                            ready.wait();
+                        })
+                        .await;
+                        while !stop.load(Ordering::Relaxed) {
+                            kinetio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        accept.abort();
+                        cpu_time(RUSAGE_THREAD) - c0
+                    }
+                })
+                .unwrap();
+            cpus.into_iter().sum()
+        }
+        Mrt::TokioMt => {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let total = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+            let t2 = total.clone();
+            let next_cpu = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let r = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .on_thread_start(move || {
+                    // Pin workers like the other runtimes so clients keep their cores.
+                    let i = next_cpu.fetch_add(1, Ordering::Relaxed);
+                    let _ = pin_to_cpu(i % workers);
+                })
+                .on_thread_stop(move || {
+                    *t2.lock().unwrap() += cpu_time(RUSAGE_THREAD);
+                })
+                .build()
+                .unwrap();
+            first.set_nonblocking(true).unwrap();
+            r.block_on(async move {
+                let l = tokio::net::TcpListener::from_std(first).unwrap();
+                let accept = tokio::spawn(async move {
+                    loop {
+                        let Ok((mut s, _)) = l.accept().await else {
+                            break;
+                        };
+                        s.set_nodelay(true).unwrap();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 4096];
+                            loop {
+                                let n = match s.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => n,
+                                };
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+                // The barrier counts one party per server core.
+                let waits: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let ready = ready.clone();
+                        tokio::task::spawn_blocking(move || {
+                            ready.wait();
+                        })
+                    })
+                    .collect();
+                for w in waits {
+                    w.await.unwrap();
+                }
+                while !stop.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                accept.abort();
+            });
+            r.shutdown_timeout(Duration::from_secs(2));
+            let t = *total.lock().unwrap();
+            t
+        }
+        Mrt::MonoioPerCore => {
+            let mut first = Some(first);
+            let threads: Vec<_> = (0..workers)
+                .map(|core| {
+                    let std_l = first.take().unwrap_or_else(|| reuseport_listener(addr));
+                    let stop = stop.clone();
+                    let ready = ready.clone();
+                    std::thread::spawn(move || {
+                        use monoio::io::{AsyncReadRent, AsyncWriteRentExt};
+                        let _ = pin_to_cpu(core);
+                        let c0 = cpu_time(RUSAGE_THREAD);
+                        let mut r = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+                            .enable_timer()
+                            .build()
+                            .unwrap();
+                        r.block_on(async move {
+                            std_l.set_nonblocking(true).unwrap();
+                            let l = monoio::net::TcpListener::from_std(std_l).unwrap();
+                            monoio::spawn(async move {
+                                loop {
+                                    let Ok((mut s, _)) = l.accept().await else {
+                                        break;
+                                    };
+                                    s.set_nodelay(true).unwrap();
+                                    monoio::spawn(async move {
+                                        let mut buf = Vec::with_capacity(4096);
+                                        loop {
+                                            buf.clear();
+                                            let (r, b) = s.read(buf).await;
+                                            match r {
+                                                Ok(0) | Err(_) => break,
+                                                Ok(_) => {}
+                                            }
+                                            let (r, b) = s.write_all(b).await;
+                                            if r.is_err() {
+                                                break;
+                                            }
+                                            buf = b;
+                                        }
+                                    });
+                                }
+                            });
+                            // A blocking wait would stall this core's accepts:
+                            // poll the barrier's flag instead.
+                            let ready2 = ready.clone();
+                            let waited = Arc::new(AtomicBool::new(false));
+                            let w2 = waited.clone();
+                            std::thread::spawn(move || {
+                                ready2.wait();
+                                w2.store(true, Ordering::SeqCst);
+                            });
+                            while !waited.load(Ordering::Relaxed) {
+                                monoio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                            while !stop.load(Ordering::Relaxed) {
+                                monoio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        });
+                        cpu_time(RUSAGE_THREAD) - c0
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).sum()
+        }
+    }
+}
+
+fn bench_multi_one(rt: Mrt, workers: usize, conns: usize, dur: Duration) -> EchoResult {
+    let first = reuseport_listener("127.0.0.1:0".parse().unwrap());
+    let addr = first.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    // Every server core (plus this thread) must be listening before clients
+    // connect, or SO_REUSEPORT would send them all to the first listener.
+    let ready = Arc::new(std::sync::Barrier::new(workers + 1));
+    let (s2, r2) = (stop.clone(), ready.clone());
+    let server = std::thread::spawn(move || multi_server(rt, workers, addr, first, r2, s2));
+    ready.wait();
+    std::thread::sleep(Duration::from_millis(50));
+
+    let cpus = kinetio::sys::allowed_cpus();
+    let client_cpus: Vec<usize> = cpus.iter().copied().skip(workers).collect();
+    let measuring = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let clients: Vec<_> = (0..conns)
+        .map(|i| {
+            let measuring = measuring.clone();
+            let done = done.clone();
+            let cpu = client_cpus.get(i % client_cpus.len().max(1)).copied();
+            std::thread::spawn(move || {
+                if let Some(cpu) = cpu {
+                    let _ = pin_to_cpu(cpu);
+                }
+                let mut s = std::net::TcpStream::connect(addr).unwrap();
+                s.set_nodelay(true).unwrap();
+                let msg = [7u8; MSG];
+                let mut back = [0u8; MSG];
+                let mut lat = Vec::with_capacity(1 << 20);
+                let (mut count, mut total) = (0u64, 0u64);
+                while !done.load(Ordering::Relaxed) {
+                    let t = Instant::now();
+                    s.write_all(&msg).unwrap();
+                    s.read_exact(&mut back).unwrap();
+                    total += 1;
+                    if measuring.load(Ordering::Relaxed) {
+                        lat.push(t.elapsed());
+                        count += 1;
+                    }
+                }
+                (count, total, lat)
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    measuring.store(true, Ordering::SeqCst);
+    let t0 = Instant::now();
+    std::thread::sleep(dur);
+    measuring.store(false, Ordering::SeqCst);
+    let elapsed = t0.elapsed();
+    done.store(true, Ordering::SeqCst);
+    let (mut requests, mut total_requests, mut lats) = (0, 0, Vec::new());
+    for c in clients {
+        let (n, t, l) = c.join().unwrap();
+        requests += n;
+        total_requests += t;
+        lats.extend(l);
+    }
+    stop.store(true, Ordering::SeqCst);
+    let server_cpu = server.join().unwrap();
+    lats.sort_unstable();
+    let pct = |p: f64| {
+        lats.get(((lats.len() as f64 * p) as usize).min(lats.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or_default()
+    };
+    EchoResult {
+        requests,
+        total_requests,
+        elapsed,
+        server_cpu,
+        server_allocs: 0,
+        p50: pct(0.50),
+        p99: pct(0.99),
+    }
+}
+
+fn bench_multi(quick: bool) {
+    let dur = Duration::from_secs(if quick { 2 } else { 5 });
+    let ncpu = kinetio::sys::allowed_cpus().len();
+    // Half the CPUs serve, the other half run the load generator.
+    let workers = std::env::var("WORKERS")
+        .ok()
+        .and_then(|w| w.parse().ok())
+        .unwrap_or((ncpu / 2).max(1));
+    let conns = 64;
+    println!(
+        "\n## TCP echo across cores: {MSG}-byte messages, {conns} connections, server on {workers} pinned core(s), clients on the other {}\n",
+        ncpu.saturating_sub(workers)
+    );
+    println!("| runtime | requests/s | p50 | p99 | server CPU/request |");
+    println!("|---|---:|---:|---:|---:|");
+    for rt in [
+        Mrt::Kinetio(kinetio::DriverKind::IoUring),
+        Mrt::Kinetio(kinetio::DriverKind::Epoll),
+        Mrt::TokioMt,
+        Mrt::MonoioPerCore,
+    ] {
+        let r = bench_multi_one(rt, workers, conns, dur);
+        let rps = r.requests as f64 / r.elapsed.as_secs_f64();
+        println!(
+            "| {} | {:.0} | {:.1} µs | {:.1} µs | {:.2} µs |",
+            rt.name(),
+            rps,
+            r.p50.as_nanos() as f64 / 1000.0,
+            r.p99.as_nanos() as f64 / 1000.0,
+            r.server_cpu.as_nanos() as f64 / 1000.0 / r.total_requests.max(1) as f64,
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let quick = args.iter().any(|a| a == "--quick");
@@ -582,7 +934,7 @@ fn main() {
         .map(String::as_str)
         .unwrap_or("all");
     println!(
-        "# kinetio benchmarks\n\nCPUs available: {}. Each runtime runs single-threaded on a pinned CPU.",
+        "# kinetio benchmarks\n\nCPUs available: {}.",
         kinetio::sys::allowed_cpus().len()
     );
     if matches!(which, "spawn" | "all") {
@@ -596,5 +948,8 @@ fn main() {
     }
     if matches!(which, "echo" | "all") {
         bench_echo(quick);
+    }
+    if matches!(which, "multi" | "all") {
+        bench_multi(quick);
     }
 }

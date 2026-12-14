@@ -45,3 +45,58 @@ Reproduce with `cd bench && cargo run --release`.
 | kinetio | 76503 | 395.9 µs | 645.0 µs | 13.12 µs | 0.0002 |
 | tokio (current_thread) | 71338 | 412.2 µs | 851.4 µs | 13.96 µs | 0.0003 |
 | monoio (io_uring) | 56565 | 566.6 µs | 646.6 µs | 17.51 µs | 0.0006 |
+
+## Phase 2: epoll backend and multi-core
+
+A later run on the same VM, with the `kinetio (epoll)` rows added. The VM
+was noisier than in the run above (compare the Tokio and Monoio rows across
+the two), so compare rows within one table, not across tables.
+
+### TCP echo, 64-byte messages, 1 connection, server on 1 pinned core
+
+| runtime | requests/s | p50 | p99 | server CPU/request |
+|---|---:|---:|---:|---:|
+| kinetio (io_uring) | 22131 | 43.3 µs | 104.5 µs | 23.30 µs |
+| kinetio (epoll) | 24448 | 38.5 µs | 90.8 µs | 21.31 µs |
+| tokio (current_thread) | 21411 | 44.7 µs | 103.8 µs | 22.04 µs |
+| monoio (io_uring) | 22145 | 43.2 µs | 94.9 µs | 22.82 µs |
+
+### TCP echo, 64-byte messages, 32 connections, server on 1 pinned core
+
+| runtime | requests/s | p50 | p99 | server CPU/request |
+|---|---:|---:|---:|---:|
+| kinetio (io_uring) | 61963 | 541.7 µs | 660.6 µs | 15.84 µs |
+| kinetio (epoll) | 55820 | 569.1 µs | 682.3 µs | 17.89 µs |
+| tokio (current_thread) | 74618 | 380.3 µs | 1042.8 µs | 13.21 µs |
+| monoio (io_uring) | 60380 | 476.3 µs | 1131.2 µs | 16.68 µs |
+
+### 10k concurrent sleeps (quick run)
+
+| runtime | CPU/sleep | allocs/sleep |
+|---|---:|---:|
+| kinetio (io_uring) | 336.9 ns | 0 |
+| kinetio (epoll) | 286.1 ns | 0 |
+| tokio (current_thread) | 617.4 ns | 1 |
+| monoio (io_uring) | 629.9 ns | 1 |
+
+### TCP echo across cores: 64 connections, server on 2 pinned cores, clients on the other 2
+
+`cargo run --release -- multi`. kinetio runs one pinned core per worker
+through `Builder::run` with an `SO_REUSEPORT` listener per core; Tokio runs
+its work-stealing multi-thread runtime with 2 pinned workers and one shared
+listener; Monoio runs one runtime per pinned thread with an `SO_REUSEPORT`
+listener each. Three 5-second runs; the median run per runtime is shown.
+
+| runtime | requests/s | p50 | p99 | server CPU/request |
+|---|---:|---:|---:|---:|
+| kinetio (io_uring, per core) | 258854 | 226.1 µs | 663.6 µs | 7.33 µs |
+| kinetio (epoll, per core) | 238819 | 231.9 µs | 850.8 µs | 7.21 µs |
+| tokio (multi_thread) | 269570 | 225.5 µs | 554.5 µs | 7.00 µs |
+| monoio (io_uring, per core) | 231635 | 259.5 µs | 691.7 µs | 8.39 µs |
+
+On this 4-vCPU machine the multi-core test is bound by the two client
+cores: 64 blocking client threads saturate them, and every runtime peaks
+at about 260–275k requests/s. Individual runs varied by up to 2x (Tokio
+ranged from 109k to 274k), so these rows show that all four scale to
+2 cores, not which one scales best. Separating them needs a machine with
+more cores, or the load generator on a second machine.

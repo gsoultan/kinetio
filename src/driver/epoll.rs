@@ -1,0 +1,430 @@
+//! The epoll backend, for kernels or sandboxes without io_uring.
+//!
+//! Operations still arrive as SQEs. Each one is attempted right away with a
+//! non-blocking syscall; only if it would block is its slot queued on the
+//! fd, to be retried when epoll reports the fd ready. Every fd is registered
+//! once, edge-triggered for both directions, so steady-state I/O costs the
+//! syscall itself plus one `epoll_wait` per batch of ready fds, and no
+//! `epoll_ctl` calls.
+//!
+//! Like the io_uring backend this allocates nothing per operation: waiters
+//! are intrusive lists threaded through the driver's slot slab, and the fd
+//! table only grows when a higher fd number shows up.
+
+use super::{Backend, Driver, SlotState, NONE, UD_EVENTFD};
+use crate::sys::{self, epoll_event, uring::*};
+use std::io;
+use std::time::Duration;
+
+const EVENTS: usize = 256;
+/// When tasks keep the core busy, look for I/O every this many ticks.
+const POLL_EVERY: u32 = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FdState {
+    /// Never seen.
+    Unknown,
+    /// Known to be non-blocking (we accepted it with `SOCK_NONBLOCK`).
+    NonBlocking,
+    /// Non-blocking and in the epoll set.
+    Registered,
+    /// epoll refuses it (a regular file): operations never wait.
+    Unpollable,
+}
+
+#[derive(Clone, Copy)]
+struct FdEntry {
+    state: FdState,
+    read_head: u32,
+    read_tail: u32,
+    write_head: u32,
+    write_tail: u32,
+}
+
+const EMPTY: FdEntry = FdEntry {
+    state: FdState::Unknown,
+    read_head: NONE,
+    read_tail: NONE,
+    write_head: NONE,
+    write_tail: NONE,
+};
+
+pub(crate) struct Epoll {
+    epfd: i32,
+    eventfd: i32,
+    events: Box<[epoll_event]>,
+    fds: Vec<FdEntry>,
+    have_pwait2: bool,
+    ticks: u32,
+}
+
+impl Epoll {
+    pub(crate) fn new(eventfd: i32) -> io::Result<Epoll> {
+        let epfd = sys::epoll_create()?;
+        let setup = sys::set_nonblocking(eventfd)
+            .and_then(|_| sys::epoll_ctl(epfd, sys::EPOLL_CTL_ADD, eventfd, sys::EPOLLIN));
+        if let Err(e) = setup {
+            sys::close(epfd);
+            return Err(e);
+        }
+        Ok(Epoll {
+            epfd,
+            eventfd,
+            events: vec![epoll_event::default(); EVENTS].into_boxed_slice(),
+            fds: vec![EMPTY; 1024],
+            have_pwait2: true,
+            ticks: 0,
+        })
+    }
+
+    /// Whether a busy core should check for I/O on this tick.
+    #[inline]
+    pub(crate) fn should_poll(&mut self) -> bool {
+        self.ticks = self.ticks.wrapping_add(1);
+        self.ticks % POLL_EVERY == 0
+    }
+
+    #[inline]
+    fn entry(&mut self, fd: i32) -> &mut FdEntry {
+        let i = fd as usize;
+        if i >= self.fds.len() {
+            self.fds.resize((i + 1).next_power_of_two(), EMPTY);
+        }
+        &mut self.fds[i]
+    }
+
+    /// Make `fd` non-blocking and add it to the epoll set, once.
+    /// Returns false when the fd cannot be polled.
+    #[inline]
+    fn ensure(&mut self, fd: i32) -> bool {
+        if fd < 0 {
+            return false;
+        }
+        let epfd = self.epfd;
+        let e = self.entry(fd);
+        match e.state {
+            FdState::Registered => true,
+            FdState::Unpollable => false,
+            s => {
+                if s == FdState::Unknown {
+                    let _ = sys::set_nonblocking(fd);
+                }
+                let ev = sys::EPOLLIN | sys::EPOLLOUT | sys::EPOLLRDHUP | sys::EPOLLET;
+                let r = match sys::epoll_ctl(epfd, sys::EPOLL_CTL_ADD, fd, ev) {
+                    Err(err) if err.raw_os_error() == Some(sys::EEXIST) => {
+                        sys::epoll_ctl(epfd, sys::EPOLL_CTL_MOD, fd, ev)
+                    }
+                    r => r,
+                };
+                e.state = if r.is_ok() {
+                    FdState::Registered
+                } else {
+                    FdState::Unpollable
+                };
+                r.is_ok()
+            }
+        }
+    }
+}
+
+impl Drop for Epoll {
+    fn drop(&mut self) {
+        sys::close(self.epfd);
+    }
+}
+
+/// Whether an operation waits for the fd to become writable.
+#[inline]
+fn wants_write(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        IORING_OP_SEND | IORING_OP_WRITE | IORING_OP_WRITE_FIXED | IORING_OP_CONNECT
+    )
+}
+
+impl Driver {
+    #[inline]
+    fn ep(&mut self) -> &mut Epoll {
+        match &mut self.backend {
+            Backend::Epoll(e) => e,
+            Backend::Uring(_) => unreachable!("epoll call on an io_uring driver"),
+        }
+    }
+
+    /// Run one submitted operation now, or queue it until its fd is ready.
+    pub(super) fn epoll_submit(&mut self, sqe: &io_uring_sqe) {
+        let ud = sqe.user_data;
+        match sqe.opcode {
+            IORING_OP_ASYNC_CANCEL => {
+                if sqe.addr < UD_EVENTFD {
+                    self.epoll_cancel(sqe.addr as u32);
+                }
+            }
+            IORING_OP_CLOSE => {
+                self.epoll_forget(sqe.fd);
+                sys::close(sqe.fd);
+                if ud < UD_EVENTFD {
+                    self.epoll_complete(ud as u32, 0);
+                }
+            }
+            IORING_OP_NOP => {
+                if ud < UD_EVENTFD {
+                    self.epoll_complete(ud as u32, 0);
+                }
+            }
+            _ => {
+                if ud >= UD_EVENTFD {
+                    // Internal requests (the io_uring eventfd read) do not
+                    // apply here: the eventfd sits in the epoll set.
+                    return;
+                }
+                let idx = ud as u32;
+                let fd = sqe.fd;
+                self.slot(idx).sqe = *sqe;
+                let pollable = self.ep().ensure(fd);
+                let res = self.epoll_attempt(idx);
+                if res == -sys::EAGAIN && pollable {
+                    self.epoll_enqueue(idx);
+                } else {
+                    self.epoll_complete(idx, res);
+                }
+            }
+        }
+    }
+
+    /// Try the slot's operation once. Returns the result or `-errno`.
+    fn epoll_attempt(&mut self, idx: u32) -> i32 {
+        let slot = self.slot(idx);
+        let s = slot.sqe;
+        let fd = s.fd;
+        loop {
+            let r: isize = unsafe {
+                match s.opcode {
+                    IORING_OP_RECV => sys::raw_recv(
+                        fd,
+                        s.addr as *mut u8,
+                        s.len as usize,
+                        s.op_flags | sys::MSG_DONTWAIT,
+                    ),
+                    IORING_OP_SEND => sys::raw_send(
+                        fd,
+                        s.addr as *const u8,
+                        s.len as usize,
+                        s.op_flags | sys::MSG_DONTWAIT | sys::MSG_NOSIGNAL,
+                    ),
+                    IORING_OP_READ | IORING_OP_READ_FIXED => {
+                        sys::raw_read(fd, s.addr as *mut u8, s.len as usize)
+                    }
+                    IORING_OP_WRITE | IORING_OP_WRITE_FIXED => {
+                        sys::raw_write(fd, s.addr as *const u8, s.len as usize)
+                    }
+                    IORING_OP_ACCEPT => sys::raw_accept4(
+                        fd,
+                        s.addr as *mut u8,
+                        s.off as *mut u32,
+                        s.op_flags | sys::SOCK_NONBLOCK as u32,
+                    ),
+                    IORING_OP_CONNECT => {
+                        if slot.connecting {
+                            match sys::getsockopt_int(fd, sys::SOL_SOCKET, sys::SO_ERROR) {
+                                Ok(0) => 0,
+                                Ok(err) => -(err as isize),
+                                Err(e) => -(e.raw_os_error().unwrap_or(sys::EINVAL) as isize),
+                            }
+                        } else {
+                            match sys::raw_connect(fd, s.addr as *const u8, s.off as u32) {
+                                r if r == -(sys::EINPROGRESS as isize)
+                                    || r == -(sys::EALREADY as isize) =>
+                                {
+                                    slot.connecting = true;
+                                    -(sys::EAGAIN as isize)
+                                }
+                                r => r,
+                            }
+                        }
+                    }
+                    _ => -(sys::EINVAL as isize),
+                }
+            };
+            if r == -(sys::EINTR as isize) {
+                continue;
+            }
+            if s.opcode == IORING_OP_ACCEPT && r >= 0 {
+                self.ep().entry(r as i32).state = FdState::NonBlocking;
+            }
+            return r as i32;
+        }
+    }
+
+    fn epoll_enqueue(&mut self, idx: u32) {
+        let (fd, write) = {
+            let slot = self.slot(idx);
+            slot.next_waiter = NONE;
+            (slot.sqe.fd, wants_write(slot.sqe.opcode))
+        };
+        let e = self.ep().entry(fd);
+        let (head, tail) = if write {
+            (&mut e.write_head, &mut e.write_tail)
+        } else {
+            (&mut e.read_head, &mut e.read_tail)
+        };
+        let prev = *tail;
+        *tail = idx;
+        if prev == NONE {
+            *head = idx;
+        } else {
+            self.slot(prev).next_waiter = idx;
+        }
+    }
+
+    /// Record a result and wake (or release) whoever owns the slot.
+    fn epoll_complete(&mut self, idx: u32, res: i32) {
+        self.completions += 1;
+        let slot = self.slot(idx);
+        match std::mem::replace(&mut slot.state, SlotState::Done { res, flags: 0 }) {
+            SlotState::Pending { waker } => {
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            }
+            SlotState::Orphan { .. } => {
+                if slot.result_is_fd && res >= 0 {
+                    sys::close(res);
+                }
+                self.free_slot(idx);
+            }
+            other => slot.state = other,
+        }
+    }
+
+    /// Unlink a waiting slot and fail it with `ECANCELED`.
+    pub(super) fn epoll_cancel(&mut self, idx: u32) {
+        if !matches!(
+            self.slot(idx).state,
+            SlotState::Pending { .. } | SlotState::Orphan { .. }
+        ) {
+            return;
+        }
+        let (fd, write) = {
+            let s = &self.slot(idx).sqe;
+            (s.fd, wants_write(s.opcode))
+        };
+        if fd >= 0 && (fd as usize) < self.ep().fds.len() {
+            // Walk the fd's list to find the predecessor.
+            let e = self.ep().fds[fd as usize];
+            let (mut cur, head_is_write) = if write {
+                (e.write_head, true)
+            } else {
+                (e.read_head, false)
+            };
+            let mut prev = NONE;
+            while cur != NONE && cur != idx {
+                prev = cur;
+                cur = self.slot(cur).next_waiter;
+            }
+            if cur == idx {
+                let next = self.slot(idx).next_waiter;
+                if prev != NONE {
+                    self.slot(prev).next_waiter = next;
+                }
+                let e = self.ep().entry(fd);
+                let (head, tail) = if head_is_write {
+                    (&mut e.write_head, &mut e.write_tail)
+                } else {
+                    (&mut e.read_head, &mut e.read_tail)
+                };
+                if prev == NONE {
+                    *head = next;
+                }
+                if *tail == idx {
+                    *tail = prev;
+                }
+            }
+        }
+        self.epoll_complete(idx, -sys::ECANCELED);
+    }
+
+    /// The fd is being closed: fail its waiters and forget its registration
+    /// (the kernel drops it from the epoll set on close).
+    fn epoll_forget(&mut self, fd: i32) {
+        if fd < 0 || fd as usize >= self.ep().fds.len() {
+            return;
+        }
+        let e = std::mem::replace(&mut self.ep().fds[fd as usize], EMPTY);
+        for mut cur in [e.read_head, e.write_head] {
+            while cur != NONE {
+                let next = self.slot(cur).next_waiter;
+                self.epoll_complete(cur, -sys::EBADF);
+                cur = next;
+            }
+        }
+    }
+
+    /// Retry the waiters of one direction until one would block again.
+    fn epoll_retry(&mut self, fd: i32, write: bool) {
+        loop {
+            let e = self.ep().fds[fd as usize];
+            let head = if write { e.write_head } else { e.read_head };
+            if head == NONE {
+                return;
+            }
+            let res = self.epoll_attempt(head);
+            if res == -sys::EAGAIN {
+                return;
+            }
+            let next = self.slot(head).next_waiter;
+            let e = self.ep().entry(fd);
+            if write {
+                e.write_head = next;
+                if next == NONE {
+                    e.write_tail = NONE;
+                }
+            } else {
+                e.read_head = next;
+                if next == NONE {
+                    e.read_tail = NONE;
+                }
+            }
+            self.epoll_complete(head, res);
+        }
+    }
+
+    /// Wait for readiness (up to `timeout`; `None` blocks) and run whatever
+    /// became possible.
+    pub(super) fn epoll_wait(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
+        loop {
+            let ep = self.ep();
+            let n = match sys::epoll_wait(ep.epfd, &mut ep.events, timeout, &mut ep.have_pwait2) {
+                Ok(n) => n,
+                Err(e) if e.raw_os_error() == Some(sys::EINTR) => 0,
+                Err(e) => return Err(e),
+            };
+            for i in 0..n {
+                let ep = self.ep();
+                let ev = ep.events[i];
+                let (events, fd) = (ev.events, ev.data as i32);
+                if fd == ep.eventfd {
+                    let mut buf = 0u64;
+                    unsafe { sys::raw_read(fd, &mut buf as *mut u64 as *mut u8, 8) };
+                    crate::runtime::eventfd_drained();
+                    continue;
+                }
+                if (fd as usize) >= ep.fds.len() || ep.fds[fd as usize].state != FdState::Registered
+                {
+                    continue;
+                }
+                if events & (sys::EPOLLIN | sys::EPOLLHUP | sys::EPOLLERR | sys::EPOLLRDHUP) != 0 {
+                    self.epoll_retry(fd, false);
+                }
+                if events & (sys::EPOLLOUT | sys::EPOLLHUP | sys::EPOLLERR) != 0 {
+                    self.epoll_retry(fd, true);
+                }
+            }
+            // A full buffer may mean more is ready: collect it without waiting.
+            if n < EVENTS {
+                return Ok(());
+            }
+            timeout = Some(Duration::ZERO);
+        }
+    }
+}

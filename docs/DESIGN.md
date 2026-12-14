@@ -76,6 +76,21 @@ closed. Cancels are submitted immediately rather than batched: on Linux 6.x a
 cancel sharing a batch with a new accept on the same listener can leave the
 new accept stuck (`src/driver/ring.rs` has a regression test).
 
+`epoll.rs` is the fallback backend. Operations are still built as SQEs, so
+nothing above the driver changes. Each SQE runs immediately as a
+non-blocking syscall (`recv`/`send` with `MSG_DONTWAIT`, `accept4` with
+`SOCK_NONBLOCK`, non-blocking `connect`). If it would block, its slot is
+linked onto the fd's read or write waiter list. Each fd is added to the
+epoll set once, edge-triggered for both directions, so steady-state I/O
+makes no `epoll_ctl` calls. When epoll reports an fd ready, its waiters
+retry in order until one would block again. Cancellation unlinks the slot
+and completes it with `ECANCELED`. The wakeup eventfd sits in the epoll set
+level-triggered, and parking is a single `epoll_pwait2` (falling back to
+`epoll_pwait`) with the next timer deadline. A busy core checks for
+readiness every 16 ticks. The backend allocates nothing per operation: the
+waiter lists run through the existing slot slab, and the fd table grows
+only when a higher fd number appears.
+
 ### Buffers (`src/buf.rs`)
 
 `IoBuf`/`IoBufMut` describe memory with a stable address (`Vec<u8>`,
@@ -103,7 +118,9 @@ per call holds the closure, result and waker.
 2. **Phase 2: throughput and portability.**
    * Opt-in work stealing / task migration between cores for uneven load.
    * epoll fallback driver for kernels or sandboxes without io_uring
-     (Docker's default seccomp profile blocks it).
+     (Docker's default seccomp profile blocks it). Done.
+   * Multi-core echo benchmark against Tokio multi-thread and Monoio
+     per core. Done.
    * Multishot accept and multishot receive with provided buffer rings.
    * Hierarchical timing wheel for very large timer counts.
    * UDP, Unix sockets, files, `sendmsg`/`recvmsg`, zero-copy send.
@@ -116,8 +133,11 @@ per call holds the closure, result and waker.
 
 ## Known limits
 
-* Linux 5.11+ on x86_64 or aarch64 only (needs `IORING_FEAT_EXT_ARG`).
-* No epoll fallback yet: io_uring must be allowed.
+* Linux only, x86_64 or aarch64. io_uring needs 5.11+
+  (`IORING_FEAT_EXT_ARG`); otherwise the epoll backend is used.
+* On the epoll backend each fd's registration is cached per core. An fd
+  taken out with `into_raw_fd` and closed elsewhere can leave a stale entry
+  if its number is reused on that core.
 * A task blocked in synchronous code still stalls its core; use
   `spawn_blocking` for that.
 * `spawn_blocking` and cross-core `spawn_on` are not allocation-free
