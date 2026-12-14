@@ -271,7 +271,12 @@ impl Core {
         } else {
             let r = self.driver.borrow_mut().poll();
             r.unwrap_or_else(|e| panic!("io_uring error: {e}"));
-            self.fire_timers();
+            // Reading the clock costs about as much as running a task, so a
+            // busy core looks at its timers every 16 passes, as Tokio does
+            // every 61 polls. An idle core checks them on every wake-up.
+            if ticks % 16 == 0 {
+                self.fire_timers();
+            }
         }
     }
 

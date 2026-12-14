@@ -73,8 +73,10 @@ Single core each, same machine (4 vCPU VM), from [docs/BENCHMARKS.md](docs/BENCH
 
 | | kinetio | Tokio (current_thread) | Monoio |
 |---|---:|---:|---:|
-| spawn + join, CPU per task | **41.5 ns**, 0 allocs | 182.1 ns, 1 alloc | 50.1 ns, 1 alloc |
-| yield, CPU per yield | **24.4 ns** | 106.9 ns | 62.7 ns |
+| spawn + join, CPU per task | **35.9 ns**, 0 allocs | 182.2 ns, 1 alloc | 51.5 ns, 1 alloc |
+| yield, CPU per yield | **16.3 ns** | 114.9 ns | 61.8 ns |
+| timeout armed and cancelled | **54–60 ns** | 399–436 ns | 58–60 ns |
+| mpsc send + receive, same core | **15.6–17.6 ns** | 68.9–69.9 ns | – |
 | 10k concurrent sleeps, CPU per sleep | **196 ns**, 0 allocs | 404 ns, 1 alloc | 344 ns, 1 alloc |
 | TCP echo, 1 conn, requests/s | **31.7k** | 26.7k | 23.6k |
 | TCP echo, 32 conns, server CPU per request | **13.1 µs** | 14.0 µs | 17.5 µs |

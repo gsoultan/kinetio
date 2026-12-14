@@ -358,3 +358,44 @@ side's receive processing). The part a runtime controls is the remaining
 parsing. One syscall costs about 76 ns on this VM, so removing one per
 request would save about 1%. Large further gains on network I/O need a
 kernel-bypass network stack, not a faster runtime.
+
+## Fewer atomic operations and clock reads
+
+Changes after Phase 3, measured with `kinetio-bench spawn`, `yield`,
+`timer` and `chan` on the same 4 vCPU VM. This VM is noisy, so ranges are
+across runs.
+
+| benchmark | kinetio before | kinetio now | Tokio | Monoio |
+|---|---:|---:|---:|---:|
+| spawn + join, CPU per task | 41.5–46.6 ns | 35.9 ns | 182.2 ns | 51.5 ns |
+| yield, CPU per yield | 24.4–32.7 ns | 16.3 ns | 114.9 ns | 61.8 ns |
+| timeout armed and cancelled, CPU | 110 ns | 54–60 ns | 399–436 ns | 58–60 ns |
+| mpsc same core, CPU per message | 25.5 ns | 15.6–17.6 ns | 68.9–69.9 ns | – |
+| mpsc across cores, CPU per message | 46.8 ns | 46.2–48.9 ns | 246–355 ns | – |
+
+What changed:
+
+* **The clock.** Reading `Instant::now()` costs about 25 ns on this VM,
+  as much as running a task. A busy core used to read it on every
+  scheduler pass to fire timers; it now does so every 16 passes (Tokio
+  checks every 61 polls), and an idle core still checks on every wake-up.
+  This halved the timeout cost and took the yield loop of a `block_on`
+  future from 45 ns to 8 ns.
+* **One atomic per poll.** A task already on its core's task list is kept
+  alive by that list, so the run queue's reference is dropped in the same
+  atomic step that clears `NOTIFIED`. Before, these were two steps.
+* **One atomic per completion.** When a local `JoinHandle` still holds
+  the task, setting `COMPLETE` and dropping the task list's reference are
+  a single atomic add.
+* **Wake by value** hands the waker's reference to the run queue instead
+  of taking a new one and dropping the old.
+* **mpsc.** The receiver's "waiting" flag now lives in the low bit of the
+  tail counter, so the compare-and-swap that claims a slot also tells the
+  sender whether to wake the receiver. A send is one atomic
+  read-modify-write, and the slot is published with a plain release
+  store. The minimum ring size is now 2: with one slot, "written" and
+  "free again" looked the same and the channel could lose values.
+
+At these costs, most of what is left per operation is one or two locked
+instructions (about 6 ns each here) and, for timers, the clock read in
+`sleep`.
