@@ -362,7 +362,7 @@ async fn statx(dirfd: i32, path: &[u8], flags: u32) -> io::Result<Metadata> {
         stack.as_ptr()
     } else {
         heap = CString::new(path).expect("checked for NUL above");
-        heap.as_ptr() as *const u8
+        heap.as_ptr().cast::<u8>()
     };
     let mask = sys::STATX_BASIC_STATS | sys::STATX_BTIME;
     loop {
