@@ -7,7 +7,7 @@ mod unix;
 
 pub(crate) use tcp::RecvCore;
 pub use tcp::{Incoming, RecvStream, TcpListener, TcpStream};
-pub use udp::UdpSocket;
+pub use udp::{UdpGroup, UdpSocket};
 pub use unix::{UnixAddr, UnixDatagram, UnixListener, UnixStream};
 
 use std::io;
