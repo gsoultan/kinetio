@@ -294,6 +294,7 @@ pub fn sleep_until(deadline: Instant) -> Sleep {
 }
 
 /// Future returned by [`sleep`] and [`sleep_until`].
+#[derive(Debug)]
 #[must_use = "futures do nothing unless polled"]
 pub struct Sleep {
     deadline: Instant,
@@ -304,17 +305,19 @@ pub struct Sleep {
 }
 
 impl Sleep {
+    /// When the sleep ends.
     pub fn deadline(&self) -> Instant {
         self.deadline
     }
 
+    /// Whether the deadline has passed (reads the clock).
     pub fn is_elapsed(&self) -> bool {
         Instant::now() >= self.deadline
     }
 
     /// Move the deadline, re-arming the timer.
     pub fn reset(self: Pin<&mut Self>, deadline: Instant) {
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.get_mut();
         this.cancel();
         this.deadline = deadline;
         this.zero = false;
@@ -335,7 +338,7 @@ impl Future for Sleep {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.get_mut();
         if this.zero {
             return Poll::Ready(());
         }
@@ -420,15 +423,27 @@ pub struct Timeout<F> {
     sleep: Sleep,
 }
 
+impl<F> std::fmt::Debug for Timeout<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Timeout")
+            .field("deadline", &self.sleep.deadline())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<F: Future> Future for Timeout<F> {
     type Output = Result<F::Output, Elapsed>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `future` is structurally pinned: it is only ever reached
+        // through this `Pin` and is never moved out; `Timeout` has no `Drop`
+        // impl and is `Unpin` only when `F` is (the auto impl).
         let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: see above; `this.future` stays where it is until dropped.
         if let Poll::Ready(v) = unsafe { Pin::new_unchecked(&mut this.future) }.poll(cx) {
             return Poll::Ready(Ok(v));
         }
-        match unsafe { Pin::new_unchecked(&mut this.sleep) }.poll(cx) {
+        match Pin::new(&mut this.sleep).poll(cx) {
             Poll::Ready(()) => Poll::Ready(Err(Elapsed(()))),
             Poll::Pending => Poll::Pending,
         }
@@ -447,6 +462,7 @@ pub fn interval(period: Duration) -> Interval {
 }
 
 /// Fires at a fixed period. Missed ticks are skipped, not bunched.
+#[derive(Debug)]
 pub struct Interval {
     next: Instant,
     period: Duration,
@@ -458,11 +474,11 @@ impl Interval {
     pub async fn tick(&mut self) -> Instant {
         let at = self.next;
         match &mut self.sleep {
-            Some(s) => unsafe { Pin::new_unchecked(&mut *s) }.reset(at),
+            Some(s) => Pin::new(s).reset(at),
             None => self.sleep = Some(sleep_until(at)),
         }
-        let s = self.sleep.as_mut().unwrap();
-        unsafe { Pin::new_unchecked(s) }.await;
+        let s = self.sleep.as_mut().expect("sleep was just set");
+        s.await;
         let now = Instant::now();
         self.next = at + self.period;
         if self.next <= now {

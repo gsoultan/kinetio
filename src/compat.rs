@@ -29,7 +29,11 @@ impl<S: AsRawFd> tokio::io::AsyncRead for PollStream<S> {
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // SAFETY: `poll_read_uninit` only writes initialised bytes into the slice, never
+        // de-initialises it.
         let n = std::task::ready!(this.poll_read_uninit(cx, unsafe { buf.unfilled_mut() }))?;
+        // SAFETY: `poll_read_uninit` returned `Ok(n)`, so it initialised the first `n` unfilled
+        // bytes.
         unsafe { buf.assume_init(n) };
         buf.advance(n);
         Poll::Ready(Ok(()))
@@ -75,7 +79,10 @@ impl<S: AsRawFd> hyper::rt::Read for PollStream<S> {
         mut buf: hyper::rt::ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // SAFETY: as for `tokio::io::AsyncRead` above: `poll_read_uninit` only writes into the
+        // slice.
         let n = std::task::ready!(this.poll_read_uninit(cx, unsafe { buf.as_mut() }))?;
+        // SAFETY: the first `n` bytes of the cursor were just filled.
         unsafe { buf.advance(n) };
         Poll::Ready(Ok(()))
     }

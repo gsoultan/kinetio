@@ -39,6 +39,8 @@ impl Drop for Cache {
             let layout = class_layout(class);
             let mut p = head.replace(ptr::null_mut());
             while !p.is_null() {
+                // SAFETY: every node on a free list is a block of this class's layout that this
+                // cache owns.
                 unsafe {
                     let next = (*p).next;
                     alloc::dealloc(p as *mut u8, layout);
@@ -88,6 +90,8 @@ fn class_size(class: usize) -> usize {
 
 #[inline(always)]
 fn class_layout(class: usize) -> Layout {
+    // SAFETY: class sizes are non-zero multiples of 64 well below `isize::MAX`, and `ALIGN` is
+    // a power of two.
     unsafe { Layout::from_size_align_unchecked(class_size(class), ALIGN) }
 }
 
@@ -102,6 +106,8 @@ pub(crate) fn allocate(layout: Layout) -> *mut u8 {
                     if head.is_null() {
                         ptr::null_mut()
                     } else {
+                        // SAFETY: `head` is a free block of this class owned by this thread's
+                        // cache; its first word holds the next pointer.
                         unsafe { c.heads[class].set((*head).next) };
                         c.counts[class].set(c.counts[class].get() - 1);
                         head as *mut u8
@@ -111,8 +117,10 @@ pub(crate) fn allocate(layout: Layout) -> *mut u8 {
             if !cached.is_null() {
                 return cached;
             }
+            // SAFETY: the class layout has a non-zero size.
             unsafe { alloc::alloc(class_layout(class)) }
         }
+        // SAFETY: task and channel layouts are never zero-sized: they hold at least a header.
         None => unsafe { alloc::alloc(layout) },
     };
     if p.is_null() {
@@ -173,9 +181,11 @@ mod tests {
     fn reuse() {
         let l = Layout::from_size_align(100, 8).unwrap();
         let a = allocate(l);
+        // SAFETY: `a` came from `allocate` with the same layout.
         unsafe { deallocate(a, l) };
         let b = allocate(l);
         assert_eq!(a, b);
+        // SAFETY: `b` came from `allocate` with the same layout.
         unsafe { deallocate(b, l) };
     }
 }

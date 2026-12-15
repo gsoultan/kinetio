@@ -65,7 +65,11 @@ struct Chan<T> {
     tx_waiting: AtomicUsize,
 }
 
+// SAFETY: values only move through the slots (a sender writes a slot it claimed, the receiver
+// reads it after the slot's sequence says it is full), so `T: Send` is enough. `head` is a
+// `Cell` touched only by the single `Receiver`, whose methods all take `&mut self`.
 unsafe impl<T: Send> Send for Chan<T> {}
+// SAFETY: see `Send` above.
 unsafe impl<T: Send> Sync for Chan<T> {}
 
 /// Create a channel holding up to `capacity` values (rounded up to a power
@@ -118,6 +122,9 @@ impl<T> Chan<T> {
                     Relaxed,
                 ) {
                     Ok(_) => {
+                        // SAFETY: winning the compare-exchange gave this sender exclusive
+                        // ownership of the slot until it publishes `seq` below, and the slot is
+                        // empty (its sequence was `pos`).
                         unsafe { (*slot.value.get()).write(value) };
                         slot.seq.store(pos.wrapping_add(1), Release);
                         if t & RX_WAITING != 0 {
@@ -166,6 +173,8 @@ impl<T> Chan<T> {
         if slot.seq.load(Acquire) != pos.wrapping_add(1) {
             return None;
         }
+        // SAFETY: the slot's sequence is `pos + 1` (Acquire), so its sender finished writing
+        // the value; only the receiver reads it, once, before marking the slot free.
         let v = unsafe { (*slot.value.get()).assume_init_read() };
         // SeqCst for the same reason as in `push`, against `tx_waiting`.
         slot.seq
@@ -322,6 +331,12 @@ pub struct Sending<'a, T> {
 
 impl<T> Unpin for Sending<'_, T> {}
 
+impl<T> std::fmt::Debug for Sending<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sending").finish_non_exhaustive()
+    }
+}
+
 impl<T> Future for Sending<'_, T> {
     type Output = Result<(), SendError<T>>;
 
@@ -442,6 +457,12 @@ impl<T> Drop for Receiver<T> {
 #[must_use = "futures do nothing unless polled"]
 pub struct Recv<'a, T> {
     rx: &'a mut Receiver<T>,
+}
+
+impl<T> std::fmt::Debug for Recv<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recv").finish_non_exhaustive()
+    }
 }
 
 impl<T> Future for Recv<'_, T> {
