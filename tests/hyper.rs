@@ -9,7 +9,9 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use kinetio::io::PollStream;
-use kinetio::net::{TcpListener, TcpStream, UnixStream};
+#[cfg(unix)]
+use kinetio::net::UnixStream;
+use kinetio::net::{TcpListener, TcpStream};
 
 async fn echo(req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
     let path = req.uri().path().to_string();
@@ -67,6 +69,7 @@ fn hyper_server_keep_alive_and_bodies() {
     server.join().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn tokio_traits_copy_through_a_unix_pair() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

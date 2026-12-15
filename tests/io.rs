@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use kinetio::fs::{self, File, OpenOptions};
-use kinetio::net::{UdpSocket, UnixListener, UnixStream};
+use kinetio::net::UdpSocket;
+#[cfg(unix)]
+use kinetio::net::{UnixListener, UnixStream};
 use kinetio::spawn;
 
 fn tmp(name: &str) -> std::path::PathBuf {
@@ -70,6 +72,7 @@ fn udp_ipv6() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn unix_listener_echo() {
     let path = tmp("echo.sock");
@@ -105,6 +108,7 @@ fn unix_listener_echo() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(unix)]
 #[test]
 fn unix_pair_and_connect_missing() {
     kinetio::block_on(async {

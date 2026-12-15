@@ -61,10 +61,12 @@ extern "C" {
     fn __error() -> *mut c_int;
     #[link_name = "close"]
     fn c_close(fd: c_int) -> c_int;
+    // The exact C signatures: newer compilers check declarations of the
+    // symbols the standard library itself uses.
     #[link_name = "read"]
-    fn c_read(fd: c_int, buf: *mut u8, len: usize) -> isize;
+    fn c_read(fd: c_int, buf: *mut std::ffi::c_void, len: usize) -> isize;
     #[link_name = "write"]
-    fn c_write(fd: c_int, buf: *const u8, len: usize) -> isize;
+    fn c_write(fd: c_int, buf: *const std::ffi::c_void, len: usize) -> isize;
     fn pread(fd: c_int, buf: *mut u8, len: usize, off: i64) -> isize;
     fn pwrite(fd: c_int, buf: *const u8, len: usize, off: i64) -> isize;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
@@ -193,7 +195,7 @@ pub fn close(fd: i32) {
 }
 
 pub unsafe fn read(fd: i32, buf: *mut u8, len: usize) -> io::Result<usize> {
-    let r = c_read(fd, buf, len);
+    let r = c_read(fd, buf.cast(), len);
     if r < 0 {
         Err(io::Error::from_raw_os_error(errno()))
     } else {
@@ -202,7 +204,7 @@ pub unsafe fn read(fd: i32, buf: *mut u8, len: usize) -> io::Result<usize> {
 }
 
 pub unsafe fn write(fd: i32, buf: *const u8, len: usize) -> io::Result<usize> {
-    let r = c_write(fd, buf, len);
+    let r = c_write(fd, buf.cast(), len);
     if r < 0 {
         Err(io::Error::from_raw_os_error(errno()))
     } else {
@@ -228,12 +230,12 @@ pub fn set_nonblocking(fd: i32) -> io::Result<()> {
 
 #[inline(always)]
 pub unsafe fn raw_read(fd: i32, buf: *mut u8, len: usize) -> isize {
-    raw(c_read(fd, buf, len))
+    raw(c_read(fd, buf.cast(), len))
 }
 
 #[inline(always)]
 pub unsafe fn raw_write(fd: i32, buf: *const u8, len: usize) -> isize {
-    raw(c_write(fd, buf, len))
+    raw(c_write(fd, buf.cast(), len))
 }
 
 #[inline(always)]

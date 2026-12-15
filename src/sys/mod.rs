@@ -40,3 +40,19 @@ pub mod uring;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 compile_error!("kinetio supports Linux, macOS and Windows");
+
+/// The standard trait for "has a raw socket": `AsRawFd` on Unix,
+/// `AsRawSocket` on Windows. `io::PollStream` takes either.
+#[cfg(unix)]
+pub use std::os::fd::AsRawFd as AsRawSource;
+#[cfg(windows)]
+pub use std::os::windows::io::AsRawSocket as AsRawSource;
+
+/// The runtime's number for `s`'s socket.
+#[inline]
+pub fn raw_source<S: AsRawSource + ?Sized>(s: &S) -> i32 {
+    #[cfg(unix)]
+    return s.as_raw_fd();
+    #[cfg(windows)]
+    return fd_of(s.as_raw_socket() as usize);
+}

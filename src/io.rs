@@ -14,10 +14,10 @@
 //! implements `tokio::io::AsyncRead`/`AsyncWrite`, and with the `hyper`
 //! feature `hyper::rt::Read`/`Write` (see [`crate::compat`]).
 
+use crate::sys::AsRawSource;
 use std::future::Future;
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 
@@ -28,7 +28,7 @@ use crate::sys::{self, uring::*};
 /// [`PollStream::new`] from a [`TcpStream`](crate::net::TcpStream) or
 /// [`UnixStream`](crate::net::UnixStream). Like the socket inside it, a
 /// `PollStream` stays on the core that made it.
-pub struct PollStream<S: AsRawFd> {
+pub struct PollStream<S: AsRawSource> {
     inner: S,
     /// Waits for the socket to become readable / writable.
     rpoll: Option<Op<()>>,
@@ -39,7 +39,7 @@ pub struct PollStream<S: AsRawFd> {
     drained: bool,
 }
 
-impl<S: AsRawFd + std::fmt::Debug> std::fmt::Debug for PollStream<S> {
+impl<S: AsRawSource + std::fmt::Debug> std::fmt::Debug for PollStream<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PollStream")
             .field("inner", &self.inner)
@@ -47,7 +47,7 @@ impl<S: AsRawFd + std::fmt::Debug> std::fmt::Debug for PollStream<S> {
     }
 }
 
-impl<S: AsRawFd> PollStream<S> {
+impl<S: AsRawSource> PollStream<S> {
     /// Wrap a connected stream socket.
     pub fn new(inner: S) -> Self {
         PollStream {
@@ -106,7 +106,7 @@ impl<S: AsRawFd> PollStream<S> {
         cx: &mut Context<'_>,
         dst: &mut [MaybeUninit<u8>],
     ) -> Poll<io::Result<usize>> {
-        let fd = self.inner.as_raw_fd();
+        let fd = sys::raw_source(&self.inner);
         loop {
             if self.rpoll.is_none() && !self.drained {
                 // SAFETY: `dst` is a live, exclusive slice of `dst.len()` bytes; `recv` writes
@@ -143,7 +143,7 @@ impl<S: AsRawFd> PollStream<S> {
 
     /// Send from `src`. Returns how much the kernel took.
     pub fn poll_write(&mut self, cx: &mut Context<'_>, src: &[u8]) -> Poll<io::Result<usize>> {
-        let fd = self.inner.as_raw_fd();
+        let fd = sys::raw_source(&self.inner);
         loop {
             if self.wpoll.is_none() {
                 // SAFETY: `src` is a live slice of `src.len()` bytes; `send` only reads it.
@@ -174,7 +174,7 @@ impl<S: AsRawFd> PollStream<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let fd = self.inner.as_raw_fd();
+        let fd = sys::raw_source(&self.inner);
         loop {
             if self.wpoll.is_none() {
                 let mut msg = sys::msghdr::zeroed();
@@ -206,7 +206,7 @@ impl<S: AsRawFd> PollStream<S> {
 
     /// Shut down the write half.
     pub fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match sys::shutdown(self.inner.as_raw_fd(), sys::SHUT_WR) {
+        match sys::shutdown(sys::raw_source(&self.inner), sys::SHUT_WR) {
             // Not connected (any more): nothing to shut down.
             Err(e) if e.raw_os_error() == Some(sys::ENOTCONN) => Poll::Ready(Ok(())),
             r => Poll::Ready(r),
@@ -231,4 +231,4 @@ impl<S: AsRawFd> PollStream<S> {
     }
 }
 
-impl<S: AsRawFd> Unpin for PollStream<S> {}
+impl<S: AsRawSource> Unpin for PollStream<S> {}
