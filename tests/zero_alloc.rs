@@ -179,3 +179,37 @@ fn counter_sees_allocations() {
     drop(b);
     assert!(allocs() > before, "the counting allocator is not counting");
 }
+
+#[test]
+// Only this task ever borrows the receiver.
+#[allow(clippy::await_holding_refcell_ref)]
+fn channels_do_not_allocate_per_message() {
+    let rt = Runtime::new().unwrap();
+    // The mpsc ring is allocated once, outside the counted runs.
+    let (tx, rx) = kinetio::sync::mpsc::channel::<u64>(64);
+    let rx = std::rc::Rc::new(std::cell::RefCell::new(rx));
+    let n = measure(&rt, || {
+        let tx = tx.clone();
+        let rx = rx.clone();
+        async move {
+            let producer = spawn(async move {
+                for i in 0..10_000u64 {
+                    tx.send(i).await.unwrap();
+                }
+            });
+            let mut rx = rx.borrow_mut();
+            for i in 0..10_000u64 {
+                assert_eq!(rx.recv().await, Some(i));
+            }
+            producer.await.unwrap();
+            for i in 0..1_000u64 {
+                let (otx, orx) = kinetio::sync::oneshot::channel();
+                spawn(async move {
+                    let _ = otx.send(i);
+                });
+                assert_eq!(orx.await, Ok(i));
+            }
+        }
+    });
+    assert_eq!(n, 0, "channels allocated {n} times");
+}

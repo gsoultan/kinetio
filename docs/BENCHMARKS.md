@@ -45,3 +45,357 @@ Reproduce with `cd bench && cargo run --release`.
 | kinetio | 76503 | 395.9 µs | 645.0 µs | 13.12 µs | 0.0002 |
 | tokio (current_thread) | 71338 | 412.2 µs | 851.4 µs | 13.96 µs | 0.0003 |
 | monoio (io_uring) | 56565 | 566.6 µs | 646.6 µs | 17.51 µs | 0.0006 |
+
+## Phase 2: epoll backend and multi-core
+
+A later run on the same VM, with the `kinetio (epoll)` rows added. The VM
+was noisier than in the run above (compare the Tokio and Monoio rows across
+the two), so compare rows within one table, not across tables.
+
+### TCP echo, 64-byte messages, 1 connection, server on 1 pinned core
+
+| runtime | requests/s | p50 | p99 | server CPU/request |
+|---|---:|---:|---:|---:|
+| kinetio (io_uring) | 22131 | 43.3 µs | 104.5 µs | 23.30 µs |
+| kinetio (epoll) | 24448 | 38.5 µs | 90.8 µs | 21.31 µs |
+| tokio (current_thread) | 21411 | 44.7 µs | 103.8 µs | 22.04 µs |
+| monoio (io_uring) | 22145 | 43.2 µs | 94.9 µs | 22.82 µs |
+
+### TCP echo, 64-byte messages, 32 connections, server on 1 pinned core
+
+| runtime | requests/s | p50 | p99 | server CPU/request |
+|---|---:|---:|---:|---:|
+| kinetio (io_uring) | 61963 | 541.7 µs | 660.6 µs | 15.84 µs |
+| kinetio (epoll) | 55820 | 569.1 µs | 682.3 µs | 17.89 µs |
+| tokio (current_thread) | 74618 | 380.3 µs | 1042.8 µs | 13.21 µs |
+| monoio (io_uring) | 60380 | 476.3 µs | 1131.2 µs | 16.68 µs |
+
+### 10k concurrent sleeps (quick run)
+
+| runtime | CPU/sleep | allocs/sleep |
+|---|---:|---:|
+| kinetio (io_uring) | 336.9 ns | 0 |
+| kinetio (epoll) | 286.1 ns | 0 |
+| tokio (current_thread) | 617.4 ns | 1 |
+| monoio (io_uring) | 629.9 ns | 1 |
+
+### TCP echo across cores: 64 connections, server on 2 pinned cores, clients on the other 2
+
+`cargo run --release -- multi`. kinetio runs one pinned core per worker
+through `Builder::run` with an `SO_REUSEPORT` listener per core; Tokio runs
+its work-stealing multi-thread runtime with 2 pinned workers and one shared
+listener; Monoio runs one runtime per pinned thread with an `SO_REUSEPORT`
+listener each. Three 5-second runs; the median run per runtime is shown.
+
+| runtime | requests/s | p50 | p99 | server CPU/request |
+|---|---:|---:|---:|---:|
+| kinetio (io_uring, per core) | 258854 | 226.1 µs | 663.6 µs | 7.33 µs |
+| kinetio (epoll, per core) | 238819 | 231.9 µs | 850.8 µs | 7.21 µs |
+| tokio (multi_thread) | 269570 | 225.5 µs | 554.5 µs | 7.00 µs |
+| monoio (io_uring, per core) | 231635 | 259.5 µs | 691.7 µs | 8.39 µs |
+
+On this 4-vCPU machine the multi-core test is bound by the two client
+cores: 64 blocking client threads saturate them, and every runtime peaks
+at about 260–275k requests/s. Individual runs varied by up to 2x (Tokio
+ranged from 109k to 274k), so these rows show that all four scale to
+2 cores, not which one scales best. Separating them needs a machine with
+more cores, or the load generator on a second machine.
+
+## Load: 100 to 5000 connections, server in its own process
+
+`cargo run --release -- load` (`CONNS=100,1000,5000`, `WORKERS=1`). The
+server runs as a separate process (`kinetio-bench serve <runtime>`) so its
+CPU and memory come from `/proc/<pid>` alone. The load generator is
+runtime-neutral: plain non-blocking sockets on raw epoll, one thread on
+each of the 3 other CPUs, closed loop per connection (send 64 bytes, wait
+for the echo, verify it, repeat). Every connect failure, reset, EOF and
+corrupted echo counts as an error. Tokio runs its multi-thread runtime
+with one worker. Two 3-second runs; the second is shown.
+
+| connections | runtime | requests/s | p50 | p99 | server CPU/request | server RSS/connection | errors |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 100 | kinetio (io_uring) | 126039 | 716 µs | 2125 µs | 7.64 µs | 5.2 KiB | 0 |
+| 100 | kinetio (epoll) | 122785 | 805 µs | 1380 µs | 8.06 µs | 4.6 KiB | 0 |
+| 100 | tokio (multi_thread) | 109245 | 791 µs | 2184 µs | 9.03 µs | 4.8 KiB | 0 |
+| 100 | monoio (io_uring) | 120456 | 791 µs | 2030 µs | 8.22 µs | 4.8 KiB | 0 |
+| 1000 | kinetio (io_uring) | 71748 | 12449 µs | 17280 µs | 13.75 µs | 3.0 KiB | 0 |
+| 1000 | kinetio (epoll) | 100042 | 9980 µs | 14429 µs | 9.89 µs | 4.6 KiB | 0 |
+| 1000 | tokio (multi_thread) | 91673 | 2202 µs | 162131 µs | 10.69 µs | 4.8 KiB | 0 |
+| 1000 | monoio (io_uring) | 119639 | 7237 µs | 11951 µs | 7.58 µs | 2.5 KiB | 0 |
+| 5000 | kinetio (io_uring) | 61363 | 80200 µs | 99837 µs | 15.21 µs | 4.7 KiB | 0 |
+| 5000 | kinetio (epoll) | 59677 | 86820 µs | 115299 µs | 16.48 µs | 4.8 KiB | 0 |
+| 5000 | tokio (multi_thread) | 78596 | 2677 µs | 939037 µs | 12.55 µs | 4.8 KiB | 0 |
+| 5000 | monoio (io_uring) | 51416 | 100182 µs | 110086 µs | 16.98 µs | 4.3 KiB | 0 |
+
+What this shows, and what it does not:
+
+* No runtime produced an error at any load.
+* At 100 connections kinetio leads on throughput and CPU per request.
+* At 1000 and 5000 connections Tokio's total throughput is higher, but it
+  gets there by starving connections: its p99 is 13 to 350 times its p50
+  (939 ms at 5000 connections). kinetio and Monoio serve every connection
+  in turn, so p50 and p99 stay close, which is what Little's law predicts
+  for a fair server (5000 connections / 61k requests/s ≈ 82 ms).
+* Server CPU per request is noisy between runs (Monoio at 1000 connections
+  moved from 13.0 µs to 7.6 µs between the two runs). Profiling shows over
+  90% of the server's CPU in the kernel TCP stack for every runtime, and
+  the largest single item (25–40%) is the loopback send waking a sleeping
+  client thread, which is charged to the server. How often that happens
+  depends on how a runtime orders its responses, not on how much work the
+  runtime itself does, so these rows cannot rank the runtimes on CPU.
+  Measuring that properly needs the load generator on another machine.
+* Memory per connection is about 4.5–5 KiB for every runtime because
+  every server here keeps a 4 KiB read buffer per connection.
+
+### Shared receive buffers
+
+The same load test with two more kinetio servers that receive through
+`TcpStream::recv_stream` into a per-core pool of 1024 × 4 KiB buffers
+(`Builder::buffer_ring`) and accept through `TcpListener::incoming`. On
+io_uring the pool is a registered buffer ring with multishot receive and
+multishot accept; on epoll the driver picks a pool buffer only for the
+moment of the `recv`. Received buffers are echoed back without a copy.
+One 3-second run:
+
+| connections | runtime | requests/s | p50 | p99 | server CPU/request | server RSS/connection | server peak RSS | errors |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1000 | kinetio (io_uring, 4 KiB per connection) | 87359 | 9.2 ms | 18.2 ms | 11.03 µs | 3.0 KiB | 8.1 MiB | 0 |
+| 1000 | kinetio (io_uring, buffer ring) | 80025 | 7.7 ms | 49.3 ms | 12.00 µs | 4.8 KiB | 8.3 MiB | 0 |
+| 1000 | kinetio (epoll, shared buffers) | 92659 | 10.8 ms | 16.2 ms | 10.68 µs | 4.7 KiB | 8.1 MiB | 0 |
+| 1000 | tokio (multi_thread) | 66104 | 3.2 ms | 165.5 ms | 15.08 µs | 4.8 KiB | 7.9 MiB | 0 |
+| 1000 | monoio (io_uring) | 74689 | 10.5 ms | 14.4 ms | 11.96 µs | 1.8 KiB | 7.8 MiB | 0 |
+| 5000 | kinetio (io_uring, 4 KiB per connection) | 48637 | 102.0 ms | 107.7 ms | 19.46 µs | 4.7 KiB | 26.7 MiB | 0 |
+| 5000 | kinetio (io_uring, buffer ring) | 65284 | 69.0 ms | 205.8 ms | 14.81 µs | **1.7 KiB** | **12.1 MiB** | 0 |
+| 5000 | kinetio (epoll, shared buffers) | 63752 | 45.8 ms | 350.5 ms | 15.42 µs | **1.7 KiB** | **11.9 MiB** | 0 |
+| 5000 | tokio (multi_thread) | 112100 | 1.8 ms | 906.1 ms | 8.89 µs | 4.8 KiB | 26.6 MiB | 0 |
+| 5000 | monoio (io_uring) | 43006 | 109.7 ms | 117.2 ms | 20.77 µs | 4.2 KiB | 24.3 MiB | 0 |
+
+At 5000 connections the shared pool cuts the server's peak memory from
+about 26.7 MiB (every other server here) to 12 MiB, and raises kinetio's
+throughput by about a third over its own per-connection-buffer server.
+The 1000-connection rows show no memory difference because 1000 × 4 KiB
+is about the pool's size. When every pool buffer is in use, receives wait
+for one to come back instead of failing (the data waits in the socket),
+which is where the higher p99 of the pooled servers comes from; a pool
+with more, smaller buffers would shorten that wait for small messages.
+
+#### Pool shape
+
+The pool's total size matters less than its buffer count: with small
+messages each receive takes a whole buffer, so more, smaller buffers keep
+receivers from waiting. 5000 connections, kinetio on io_uring with the
+buffer ring, same 4 MiB pool cut four ways (`POOL=count:size`):
+
+| pool | requests/s | p50 | p99 | peak RSS | errors |
+|---|---:|---:|---:|---:|---:|
+| 1024 × 4 KiB | 77539 | 61.3 ms | 180.3 ms | 11.7 MiB | 0 |
+| 4096 × 1 KiB | 65431 | 38.5 ms | 278.2 ms | 12.7 MiB | 0 |
+| 8192 × 512 B | 79525 | 61.8 ms | 97.5 ms | 13.3 MiB | 0 |
+| 16384 × 256 B | 79534 | 62.8 ms | 95.0 ms | 13.5 MiB | 0 |
+
+#### Packing small messages into one buffer
+
+A whole buffer per receive wastes most of it on small messages. The pool
+now packs receives: on io_uring 6.12+ the buffer ring is registered with
+`IOU_PBUF_RING_INC`, so the kernel keeps writing into the same buffer
+until it is full, and the epoll driver does the same in user space. A
+buffer goes back to the pool once every message in it has been dropped.
+With packing, fewer and larger buffers work best, and the benchmark's
+default is now 256 × 16 KiB (the same 4 MiB). One run, 5000 connections,
+server on 1 core:
+
+| 5000 connections | requests/s | p50 | p99 | server CPU/request | server RSS/connection | peak RSS | errors |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| kinetio (io_uring, buffer ring) | 73746 | 66.6 ms | 96.6 ms | 12.93 µs | 1.2 KiB | 11.2 MiB | 0 |
+| kinetio (epoll, shared buffers) | 61143 | 82.5 ms | 94.4 ms | 16.19 µs | **0.7 KiB** | **7.0 MiB** | 0 |
+| tokio (multi_thread) | 99780 | 2.1 ms | 924.8 ms | 9.99 µs | 3.8 KiB | 26.7 MiB | 0 |
+| monoio (io_uring) | 62592 | 34.0 ms | 42.5 ms | 13.79 µs | 1.9 KiB | 13.3 MiB | 0 |
+
+Tokio keeps the highest request rate on this loopback test, at about 10x
+kinetio's p99 and 2.4–3.8x its memory. As noted above, the CPU column here
+is mostly the kernel's and does not rank the runtimes.
+
+### Idle connections
+
+`kinetio-bench idle` opens 10,000 connections, sends one 64-byte echo on
+each, then measures the server's resident memory while they sit idle.
+This is the cost of holding connections open (websockets, keep-alive,
+long polling), and it is where the runtime, not the kernel, decides the
+result:
+
+| runtime | server RSS/connection | server RSS total | errors |
+|---|---:|---:|---:|
+| kinetio (io_uring, 4 KiB per connection) | 4.55 KiB | 47.9 MiB | 0 |
+| kinetio (io_uring, buffer ring) | **0.74 KiB** | **10.6 MiB** | 0 |
+| kinetio (epoll, shared buffers) | **0.64 KiB** | **9.6 MiB** | 0 |
+| tokio (multi_thread) | 4.75 KiB | 49.6 MiB | 0 |
+| monoio (io_uring) | 4.51 KiB | 47.4 MiB | 0 |
+
+With the shared pool an idle kinetio connection costs 6.4–7.4x less memory
+than one on Tokio or Monoio, because it holds no read buffer at all: the
+remainder is the task, its socket state and the kernel's own socket.
+
+## Uneven load across cores
+
+`kinetio-bench uneven`: 20,000 CPU-bound jobs (about 10 µs of work, a
+yield, then another 10 µs) all spawned from one core of a 4-core runtime.
+Thread-per-core runtimes keep each task where it was spawned, so the other
+three cores sit idle; `spawn_balanced` lets idle cores take unstarted
+tasks instead. Monoio has no equivalent and runs on one core here.
+
+| runtime | wall time | jobs/s | speed-up over one core | total CPU |
+|---|---:|---:|---:|---:|
+| kinetio, spawn (stays on core 0) | 260.9 ms | 76663 | 1.00x | 266.0 ms |
+| kinetio, spawn_balanced | 68.5 ms | 291838 | **3.81x** | 263.6 ms |
+| tokio multi_thread, spawn (work stealing) | 73.4 ms | 272623 | 3.56x | 277.3 ms |
+| monoio, spawn (stays on core 0) | 272.9 ms | 73299 | 0.96x | 272.8 ms |
+
+With tiny jobs (`ROUNDS=50`, well under a microsecond each) moving work
+costs more than doing it, for kinetio and Tokio alike:
+
+| runtime | wall time | jobs/s | total CPU |
+|---|---:|---:|---:|
+| kinetio, spawn (stays on core 0) | 7.8 ms | 2555751 | 10.8 ms |
+| kinetio, spawn_balanced | 16.7 ms | 1195014 | 44.5 ms |
+| tokio multi_thread, spawn (work stealing) | 16.4 ms | 1217752 | 45.3 ms |
+| monoio, spawn (stays on core 0) | 21.5 ms | 932327 | 21.5 ms |
+
+So plain `spawn` stays the default, and `spawn_balanced` is for work that
+is large or unevenly spread.
+
+## Channels
+
+`kinetio-bench chan`: `kinetio::sync::mpsc` and `kinetio::sync::oneshot`
+against Tokio's. kinetio's mpsc is a fixed ring of slots: a send is one
+compare-and-swap and one swap, a receive needs no compare-and-swap, and
+the receiver is woken only when it is waiting. A oneshot channel is one
+block from the task-memory recycler. Neither allocates per message. Third
+of three runs (cross-core rows varied by about 1.5x between runs; the
+others by under 10%):
+
+| test | runtime | time/message | CPU/message | messages/s | allocs/message |
+|---|---|---:|---:|---:|---:|
+| mpsc, same core, capacity 1024 | kinetio | 21.2 ns | 21.0 ns | 47.2 M/s | 0.00 |
+| mpsc, same core, capacity 1024 | tokio (current_thread) | 66.9 ns | 65.6 ns | 14.9 M/s | 0.01 |
+| mpsc, producer and consumer on 2 cores | kinetio | 43.0 ns | 76.8 ns | 23.2 M/s | – |
+| mpsc, producer and consumer on 2 cores | tokio (multi_thread, 2 workers) | 184.6 ns | 252.8 ns | 5.4 M/s | – |
+| oneshot: create, send from a new task, await | kinetio | 98.5 ns | 96.1 ns | 10.1 M/s | 0.00 |
+| oneshot: create, send from a new task, await | tokio (current_thread) | 241.8 ns | 235.4 ns | 4.1 M/s | 2.00 |
+
+Across the three runs kinetio was 3.2–3.4x faster on one core, 3.8–4.3x
+across cores, and 2.3–2.7x on oneshot (which includes spawning a task).
+Monoio has no channels of its own, so it is not in this table.
+
+## Timing wheel
+
+`kinetio-bench timer` after replacing the timer heap with a hierarchical
+timing wheel. The first table is the same test as at the top of this file;
+the second arms a 30-second `timeout` around work that finishes first and
+cancels it, two million times, with 10,000 long sleeps armed throughout,
+which is what a server does on every request.
+
+| 10,000 concurrent 1 ms sleeps, 10 rounds | time/sleep | CPU/sleep | allocs/sleep |
+|---|---:|---:|---:|
+| kinetio (io_uring) | 253.1 ns | 121.3 ns | 0.00 |
+| kinetio (epoll) | 270.7 ns | 128.8 ns | 0.00 |
+| tokio (current_thread) | 621.5 ns | 533.0 ns | 1.00 |
+| monoio (io_uring) | 594.4 ns | 508.4 ns | 1.00 |
+
+| 2,000,000 timeouts armed and cancelled | time/timeout | CPU/timeout | allocs/timeout |
+|---|---:|---:|---:|
+| kinetio (io_uring) | 110.5 ns | 110.0 ns | 0.00 |
+| kinetio (epoll) | 122.0 ns | 122.0 ns | 0.00 |
+| tokio (current_thread) | 510.0 ns | 509.9 ns | 0.00 |
+| monoio (io_uring) | 87.6 ns | 88.0 ns | 0.00 |
+
+kinetio uses 4.2–4.4x less CPU per sleep than Tokio and Monoio, and arms
+and cancels a timeout 4.6x faster than Tokio. Monoio is about 1.3x faster
+than kinetio on the timeout test; closing that gap is open work.
+
+## UDP
+
+`kinetio-bench udp`: 64-byte datagrams echoed between two sockets on the
+loopback, both in one runtime on one core. Median of five runs:
+
+| runtime | time/round trip | allocs/round trip |
+|---|---:|---:|
+| kinetio (io_uring) | 2.50 µs | 0.00 |
+| kinetio (epoll) | 3.28 µs | 0.00 |
+| tokio (current_thread) | 3.46 µs | 0.00 |
+| monoio (io_uring) | 2.81 µs | 8.00 |
+
+Each round trip is four syscall-level operations through the kernel's UDP
+stack, which takes most of the time. kinetio on io_uring is 1.4x faster
+than Tokio and 1.1x faster than Monoio, and allocates nothing.
+
+
+## HTTP with hyper
+
+`kinetio-bench http --quick`: hyper 1.x HTTP/1.1 server answering
+`GET /` with `Hello, World!`, in its own process on 1 pinned core. The load
+generator runs keep-alive connections from the other 3 vCPUs, one request
+in flight per connection. kinetio uses `io::PollStream`; Tokio uses
+`current_thread` with `hyper_util::rt::TokioIo`. Two runs each, 3 s per
+row, all with 0 errors. "in kernel" is the share of the server's CPU
+spent in system time.
+
+| connections | server | requests/s | p50 | p99 | CPU/request | in kernel | RSS/connection |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 64 | hyper on kinetio | 149,031 / 151,567 | 374–390 µs | 1.0 ms | 6.46–6.64 µs | 81–83% | 10.9–11.8 KiB |
+| 64 | hyper on tokio | 106,414 / 90,513 | 560–699 µs | 1.1–1.5 ms | 9.21–11.05 µs | 82–85% | 10.4–11.2 KiB |
+| 1000 | hyper on kinetio | 75,540 / 61,410 | 12.9–15.8 ms | 21–27 ms | 13.1–16.0 µs | 78–79% | 7.5–8.5 KiB |
+| 1000 | hyper on tokio | 56,875 / 63,836 | 15.2–17.9 ms | 22–24 ms | 15.7–17.4 µs | 77–79% | 10.1 KiB |
+
+At 64 connections kinetio serves 1.4–1.7x the requests of Tokio with
+28–42% less CPU per request. At 1000 connections the two are within the
+run-to-run noise of this shared VM on throughput, and kinetio holds
+15–25% less memory per connection.
+
+Why not 10x: about 80% of the server's CPU, for both runtimes, is the
+kernel's TCP stack (on loopback the server's `send` also runs the client
+side's receive processing). The part a runtime controls is the remaining
+~20%, about 1.2 µs per request on kinetio, which includes hyper's own
+parsing. One syscall costs about 76 ns on this VM, so removing one per
+request would save about 1%. Large further gains on network I/O need a
+kernel-bypass network stack, not a faster runtime.
+
+## Fewer atomic operations and clock reads
+
+Changes after Phase 3, measured with `kinetio-bench spawn`, `yield`,
+`timer` and `chan` on the same 4 vCPU VM. This VM is noisy, so ranges are
+across runs.
+
+| benchmark | kinetio before | kinetio now | Tokio | Monoio |
+|---|---:|---:|---:|---:|
+| spawn + join, CPU per task | 41.5–46.6 ns | 35.9 ns | 182.2 ns | 51.5 ns |
+| yield, CPU per yield | 24.4–32.7 ns | 16.3 ns | 114.9 ns | 61.8 ns |
+| timeout armed and cancelled, CPU | 110 ns | 54–60 ns | 399–436 ns | 58–60 ns |
+| mpsc same core, CPU per message | 25.5 ns | 15.6–17.6 ns | 68.9–69.9 ns | – |
+| mpsc across cores, CPU per message | 46.8 ns | 46.2–48.9 ns | 246–355 ns | – |
+
+What changed:
+
+* **The clock.** Reading `Instant::now()` costs about 25 ns on this VM,
+  as much as running a task. A busy core used to read it on every
+  scheduler pass to fire timers; it now does so every 16 passes (Tokio
+  checks every 61 polls), and an idle core still checks on every wake-up.
+  This halved the timeout cost and took the yield loop of a `block_on`
+  future from 45 ns to 8 ns.
+* **One atomic per poll.** A task already on its core's task list is kept
+  alive by that list, so the run queue's reference is dropped in the same
+  atomic step that clears `NOTIFIED`. Before, these were two steps.
+* **One atomic per completion.** When a local `JoinHandle` still holds
+  the task, setting `COMPLETE` and dropping the task list's reference are
+  a single atomic add.
+* **Wake by value** hands the waker's reference to the run queue instead
+  of taking a new one and dropping the old.
+* **mpsc.** The receiver's "waiting" flag now lives in the low bit of the
+  tail counter, so the compare-and-swap that claims a slot also tells the
+  sender whether to wake the receiver. A send is one atomic
+  read-modify-write, and the slot is published with a plain release
+  store. The minimum ring size is now 2: with one slot, "written" and
+  "free again" looked the same and the channel could lose values.
+
+At these costs, most of what is left per operation is one or two locked
+instructions (about 6 ns each here) and, for timers, the clock read in
+`sleep`.

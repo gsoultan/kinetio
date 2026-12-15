@@ -44,28 +44,102 @@ fn main() {
 }
 ```
 
+With the default `macros` feature:
+
+```rust
+#[kinetio::main]
+async fn main() {
+    kinetio::time::sleep(std::time::Duration::from_millis(5)).await;
+}
+
+#[kinetio::test]
+async fn it_works() {
+    assert_eq!(kinetio::spawn(async { 2 }).await.unwrap(), 2);
+}
+```
+
+### hyper and axum
+
+With the `hyper` feature, wrap a socket in `io::PollStream` and hand it to
+hyper; `compat::HyperExecutor` spawns hyper's background tasks. See
+`examples/hyper_hello.rs` and `examples/axum_hello.rs`
+(`cargo run --release --features hyper --example axum_hello`). The
+`tokio-io` feature adds `tokio::io::AsyncRead`/`AsyncWrite` for other
+Tokio-based libraries.
+
 ## Performance
 
 Single core each, same machine (4 vCPU VM), from [docs/BENCHMARKS.md](docs/BENCHMARKS.md):
 
 | | kinetio | Tokio (current_thread) | Monoio |
 |---|---:|---:|---:|
-| spawn + join, CPU per task | **41.5 ns**, 0 allocs | 182.1 ns, 1 alloc | 50.1 ns, 1 alloc |
-| yield, CPU per yield | **24.4 ns** | 106.9 ns | 62.7 ns |
+| spawn + join, CPU per task | **35.9 ns**, 0 allocs | 182.2 ns, 1 alloc | 51.5 ns, 1 alloc |
+| yield, CPU per yield | **16.3 ns** | 114.9 ns | 61.8 ns |
+| timeout armed and cancelled | **54–60 ns** | 399–436 ns | 58–60 ns |
+| mpsc send + receive, same core | **15.6–17.6 ns** | 68.9–69.9 ns | – |
 | 10k concurrent sleeps, CPU per sleep | **196 ns**, 0 allocs | 404 ns, 1 alloc | 344 ns, 1 alloc |
 | TCP echo, 1 conn, requests/s | **31.7k** | 26.7k | 23.6k |
 | TCP echo, 32 conns, server CPU per request | **13.1 µs** | 14.0 µs | 17.5 µs |
 
+HTTP/1.1 keep-alive with hyper, 64 connections, server on 1 core, 0 errors:
+kinetio serves 149k to 163k requests/s with 5.9 to 6.6 µs of CPU per
+request. Tokio serves 91k to 122k with 8.1 to 11.4 µs. About 80% of the
+server's CPU in both is the kernel's TCP code; see
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md#http-with-hyper).
+
 The TCP load generator shares the same 4 vCPUs, so those rows are bounded by
-the clients and loopback TCP; see the notes in the benchmark file.
+the clients and loopback TCP; see the notes in the benchmark file. That file
+also has the epoll backend's numbers and a multi-core echo comparison
+(kinetio one core per worker vs Tokio multi-thread vs Monoio per core).
+
+## Multi-core
+
+`Builder::run` starts one pinned thread per CPU, each with its own executor,
+its own io_uring (or epoll) instance and, typically, its own `SO_REUSEPORT`
+listener. Tasks never migrate on their own; `spawn_on(core, || fut)` moves
+work to a chosen core.
+
+```rust
+kinetio::Builder::new().run(|core| async move {
+    let listener = kinetio::net::TcpListener::bind_reuseport("0.0.0.0:8080").unwrap();
+    loop {
+        let (stream, _) = listener.accept().await.unwrap();
+        kinetio::spawn(async move { /* handle stream on this core */ });
+    }
+})?;
+```
 
 ## Status
 
 Phase 1 of the [design](docs/DESIGN.md): executor, io_uring driver, timers,
-TCP, registered buffers, blocking pool and multi-core launcher. Work stealing,
-an epoll fallback and Tokio-compatible I/O traits are planned next.
+TCP, registered buffers, blocking pool and multi-core launcher. Phase 2 so
+far adds an epoll backend, multishot accept (`TcpListener::incoming`) and
+receives into a shared per-core buffer pool (`TcpStream::recv_stream` with
+`Builder::buffer_ring`), so idle connections hold no read buffer and
+small messages share one buffer. With 10,000 idle connections a kinetio
+server uses 0.6–0.7 KiB per connection, against 4.5–4.8 KiB for Tokio and
+Monoio ([benchmarks](docs/BENCHMARKS.md)). `spawn_balanced` spreads uneven
+load: unstarted tasks go to whichever core is free first, which matches
+Tokio's work stealing on a skewed load and runs about 3.8x faster than
+keeping the work on one core. `sync::mpsc` and `sync::oneshot` pass values
+between tasks and cores without allocating, 2.3–4.3x faster than Tokio's.
+Timers run on a hierarchical timing wheel (about 4.4x less CPU per sleep
+than Tokio), and UDP, Unix sockets and files (`kinetio::fs`) are in.
 
-Requires Linux 5.11+ (x86_64 or aarch64) with io_uring enabled.
+Phase 3 adds the ecosystem: hyper and axum run on kinetio through
+`io::PollStream` (features `hyper` and `tokio-io`), `#[kinetio::main]` and
+`#[kinetio::test]` come from a dependency-free macro crate, and
+`kinetio::stats()`, thread and park hooks, and `kinetio::topology` (NUMA
+nodes, `Builder::cpus`) help with monitoring and placement.
+
+Every change is tested on x86_64 and aarch64, on both drivers, with
+randomised cross-thread stress tests, and under AddressSanitizer and
+ThreadSanitizer (see [docs/DESIGN.md](docs/DESIGN.md#testing-and-correctness)).
+
+Requires Linux 5.11+ for io_uring (x86_64 or aarch64). Where io_uring is
+missing or blocked (older kernels, Docker's default seccomp profile) the
+runtime falls back to epoll automatically. Pick one explicitly with
+`Builder::driver(DriverKind::Epoll)` or `KINETIO_DRIVER=epoll`.
 
 ## License
 

@@ -7,15 +7,15 @@ use std::marker::PhantomData;
 use std::pin::{pin, Pin};
 use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::{Duration, Instant};
 
 use crate::buf::FixedPool;
-use crate::driver::Driver;
+use crate::driver::{Driver, DriverKind};
 use crate::sys;
-use crate::task::{self, JoinHandle, LocalQueue, OwnedList, RemoteQueue, TaskRef};
+use crate::task::{self, Injector, JoinHandle, LocalQueue, OwnedList, RemoteQueue, TaskRef};
 use crate::time::Timers;
 
 /// Tasks run per scheduler tick before the core checks I/O, timers and
@@ -84,6 +84,10 @@ pub(crate) struct Core {
     driver: RefCell<Driver>,
     timers: RefCell<Timers>,
     siblings: Arc<[Arc<Shared>]>,
+    /// Unstarted tasks any core may take (`spawn_balanced`).
+    injector: Arc<Injector>,
+    /// Scheduler passes, to look at the injector now and then while busy.
+    ticks: Cell<u32>,
     fixed: Option<Rc<FixedPool>>,
     shutting_down: Cell<bool>,
     /// Tasks spawned and freed on this thread. Tasks only point at
@@ -91,6 +95,7 @@ pub(crate) struct Core {
     /// the runtime at drop whether any task memory still refers to it.
     spawned: Cell<u64>,
     freed: Cell<u64>,
+    hooks: Hooks,
 }
 
 thread_local! {
@@ -159,7 +164,7 @@ pub(crate) fn eventfd_drained() {}
 /// Put a notified task on its owner's run queue. Takes the queue reference
 /// the caller already added.
 pub(crate) unsafe fn schedule(h: TaskRef) {
-    let owner = (*h).owner;
+    let owner = (*h).owner.load(Relaxed) as *const Shared;
     let c = current();
     if !c.is_null() && (*c).shared_ptr == owner && !(*c).shutting_down.get() {
         (*c).queue.push(h);
@@ -193,8 +198,12 @@ impl Core {
         builder: &Builder,
         shared: Arc<Shared>,
         siblings: Arc<[Arc<Shared>]>,
+        injector: Arc<Injector>,
     ) -> io::Result<Box<Core>> {
-        let driver = Driver::new(builder.entries, shared.eventfd)?;
+        let mut driver = Driver::new(builder.entries, shared.eventfd, builder.driver)?;
+        if let Some((count, size)) = builder.buffer_ring {
+            driver.setup_pool(count, size)?;
+        }
         let fixed = match builder.fixed_buffers {
             Some((count, size)) => {
                 let pool =
@@ -216,10 +225,13 @@ impl Core {
             driver: RefCell::new(driver),
             timers: RefCell::new(Timers::new(builder.timer_capacity)),
             siblings,
+            injector,
+            ticks: Cell::new(0),
             fixed,
             shutting_down: Cell::new(false),
             spawned: Cell::new(0),
             freed: Cell::new(0),
+            hooks: builder.hooks.clone(),
         }))
     }
 
@@ -247,6 +259,11 @@ impl Core {
             }
         }
         unsafe { self.shared.remote.drain_into(&self.queue) };
+        let ticks = self.ticks.get().wrapping_add(1);
+        self.ticks.set(ticks);
+        if self.queue.is_empty() || ticks % 32 == 0 {
+            self.take_injected();
+        }
 
         let idle = self.queue.is_empty() && !self.shared.main_woken.load(Acquire);
         if idle {
@@ -254,7 +271,53 @@ impl Core {
         } else {
             let r = self.driver.borrow_mut().poll();
             r.unwrap_or_else(|e| panic!("io_uring error: {e}"));
-            self.fire_timers();
+            // Reading the clock costs about as much as running a task, so a
+            // busy core looks at its timers every 16 passes, as Tokio does
+            // every 61 polls. An idle core checks them on every wake-up.
+            if ticks % 16 == 0 {
+                self.fire_timers();
+            }
+        }
+    }
+
+    /// Take a fair share of the unstarted tasks in the runtime-wide queue
+    /// (at most 32, in one lock) and make them ours.
+    #[inline]
+    fn take_injected(&self) {
+        let len = self.injector.len();
+        if len == 0 {
+            return;
+        }
+        let share = (len / self.siblings.len()).clamp(1, 32);
+        let mut h = self.injector.pop_batch(share);
+        while !h.is_null() {
+            unsafe {
+                let next = *(*h).queue_next.get();
+                self.adopt(h);
+                h = next;
+            }
+        }
+    }
+
+    /// Become the owner of an unstarted, unbound task and queue it.
+    unsafe fn adopt(&self, h: TaskRef) {
+        (*h).owner.store(self.shared_ptr as *mut Shared, Relaxed);
+        self.spawned.set(self.spawned.get() + 1);
+        self.queue.push(h);
+    }
+
+    /// Queue an unstarted task for whichever core is free first, and wake
+    /// one sleeping core to take it.
+    unsafe fn inject(&self, h: TaskRef) {
+        if !self.injector.push(h) {
+            self.adopt(h);
+            return;
+        }
+        for s in self.siblings.iter() {
+            if !ptr::eq(Arc::as_ptr(s), self.shared_ptr) && s.sleeping.load(SeqCst) {
+                s.unpark();
+                return;
+            }
         }
     }
 
@@ -275,13 +338,21 @@ impl Core {
             .next_deadline()
             .map(|d| d.saturating_duration_since(Instant::now()));
         self.shared.sleeping.store(true, SeqCst);
-        let must_stay_awake = !self.shared.remote.is_empty() || self.shared.main_woken.load(SeqCst);
+        let must_stay_awake = !self.shared.remote.is_empty()
+            || self.shared.main_woken.load(SeqCst)
+            || self.injector.len() > 0;
         let r = if must_stay_awake {
             self.shared.sleeping.store(false, Relaxed);
             self.driver.borrow_mut().poll()
         } else {
+            if let Some(h) = &self.hooks.park {
+                h();
+            }
             let r = self.driver.borrow_mut().park(timeout);
             self.shared.sleeping.store(false, Relaxed);
+            if let Some(h) = &self.hooks.unpark {
+                h();
+            }
             r
         };
         r.unwrap_or_else(|e| panic!("io_uring error: {e}"));
@@ -310,6 +381,13 @@ impl Core {
         unsafe {
             // Nothing new can arrive from other threads after this.
             self.shared.remote.close_into(&self.queue);
+            // The last core to stop takes every task nobody started.
+            let mut h = self.injector.leave();
+            while !h.is_null() {
+                let next = *(*h).queue_next.get();
+                self.adopt(h);
+                h = next;
+            }
             loop {
                 while let Some(h) = self.queue.pop() {
                     if (*h).state.load(Acquire) & task::BOUND == 0 {
@@ -374,6 +452,27 @@ unsafe fn main_waker_drop(p: *const ()) {
 // Public API
 // ---------------------------------------------------------------------------
 
+/// Callbacks run at points of a core's life. All are optional; a core that
+/// has none pays one predictable branch at each point.
+#[derive(Clone, Default)]
+pub(crate) struct Hooks {
+    thread_start: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    thread_stop: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    park: Option<Arc<dyn Fn() + Send + Sync>>,
+    unpark: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for Hooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hooks")
+            .field("thread_start", &self.thread_start.is_some())
+            .field("thread_stop", &self.thread_stop.is_some())
+            .field("park", &self.park.is_some())
+            .field("unpark", &self.unpark.is_some())
+            .finish()
+    }
+}
+
 /// Configures and creates runtimes.
 #[derive(Clone, Debug)]
 pub struct Builder {
@@ -383,6 +482,10 @@ pub struct Builder {
     fixed_buffers: Option<(usize, usize)>,
     fixed_buffers_required: bool,
     timer_capacity: usize,
+    driver: DriverKind,
+    buffer_ring: Option<(usize, usize)>,
+    cpus: Option<Vec<usize>>,
+    hooks: Hooks,
 }
 
 impl Default for Builder {
@@ -400,7 +503,52 @@ impl Builder {
             fixed_buffers: None,
             fixed_buffers_required: false,
             timer_capacity: 1024,
+            driver: DriverKind::Auto,
+            buffer_ring: None,
+            cpus: None,
+            hooks: Hooks::default(),
         }
+    }
+
+    /// Run the cores of [`Builder::run`] on these CPUs, one core per CPU in
+    /// order (wrapping if there are more workers than CPUs). Defaults to
+    /// every CPU this process may use. Combine with
+    /// [`topology::numa_nodes`](crate::topology::numa_nodes) to keep a
+    /// runtime on one NUMA node. Also sets the worker count to `cpus.len()`.
+    pub fn cpus(mut self, cpus: Vec<usize>) -> Self {
+        if !cpus.is_empty() {
+            self.workers = cpus.len();
+            self.cpus = Some(cpus);
+        }
+        self
+    }
+
+    /// Run `f(core_index)` on each worker thread of [`Builder::run`] once
+    /// it is pinned and before its runtime starts, for example to set up
+    /// thread-local state, logging or tracing context.
+    pub fn on_thread_start(mut self, f: impl Fn(usize) + Send + Sync + 'static) -> Self {
+        self.hooks.thread_start = Some(Arc::new(f));
+        self
+    }
+
+    /// Run `f(core_index)` on each worker thread of [`Builder::run`] after
+    /// its runtime has shut down.
+    pub fn on_thread_stop(mut self, f: impl Fn(usize) + Send + Sync + 'static) -> Self {
+        self.hooks.thread_stop = Some(Arc::new(f));
+        self
+    }
+
+    /// Run `f` each time a core is about to sleep in the kernel for lack of
+    /// work. Keep it short: it runs on the core.
+    pub fn on_park(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+        self.hooks.park = Some(Arc::new(f));
+        self
+    }
+
+    /// Run `f` each time a core wakes up from sleeping in the kernel.
+    pub fn on_unpark(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+        self.hooks.unpark = Some(Arc::new(f));
+        self
     }
 
     /// Size of each core's submission queue (rounded up to a power of two).
@@ -436,6 +584,26 @@ impl Builder {
         self
     }
 
+    /// Give each core a pool of `count` buffers of `size` bytes for
+    /// [`TcpStream::recv_stream`](crate::net::TcpStream::recv_stream). With
+    /// io_uring (5.19+) it is registered as a provided-buffer ring, and
+    /// receives stay armed as one multishot request; otherwise buffers are
+    /// handed out from the pool one receive at a time. `count` is at most
+    /// 32768.
+    pub fn buffer_ring(mut self, count: usize, size: usize) -> Self {
+        self.buffer_ring = Some((count, size));
+        self
+    }
+
+    /// Which kernel I/O interface to use. [`DriverKind::Auto`] (the default)
+    /// prefers io_uring and falls back to epoll where io_uring is missing or
+    /// blocked; the `KINETIO_DRIVER` environment variable (`epoll` or
+    /// `io_uring`) overrides `Auto`.
+    pub fn driver(mut self, kind: DriverKind) -> Self {
+        self.driver = kind;
+        self
+    }
+
     /// Timers that can be armed per core before the timer heap grows.
     pub fn timer_capacity(mut self, n: usize) -> Self {
         self.timer_capacity = n;
@@ -447,7 +615,7 @@ impl Builder {
         let shared = Shared::new(0)?;
         let siblings: Arc<[Arc<Shared>]> = Arc::from(vec![shared.clone()]);
         Ok(Runtime {
-            core: Core::new(self, shared, siblings)?,
+            core: Core::new(self, shared, siblings, Arc::new(Injector::new(1)))?,
             _not_send: PhantomData,
         })
     }
@@ -455,6 +623,11 @@ impl Builder {
     /// Start one core per worker, each on its own (optionally pinned)
     /// thread, and run `f(core_index)` on every core. Returns each core's
     /// result once all of them finish.
+    ///
+    /// A core whose future finishes early keeps running its other tasks,
+    /// and work sent to it (`spawn_on`, `spawn_balanced`), until every
+    /// core's future has finished. Then all cores shut down together and
+    /// tasks still running are cancelled.
     ///
     /// The futures need not be `Send`: each is created and polled on its
     /// own thread. Use [`spawn_on`] to move work between cores.
@@ -467,12 +640,19 @@ impl Builder {
         let n = self.workers;
         let shareds: Vec<Arc<Shared>> = (0..n).map(Shared::new).collect::<io::Result<_>>()?;
         let siblings: Arc<[Arc<Shared>]> = Arc::from(shareds);
-        let cpus = sys::allowed_cpus();
+        let injector = Arc::new(Injector::new(n));
+        let cpus = self.cpus.clone().unwrap_or_else(sys::allowed_cpus);
         let f = &f;
+        let finish = Arc::new(Finish {
+            left: AtomicUsize::new(n),
+            wakers: Mutex::new(Vec::new()),
+        });
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..n)
                 .map(|i| {
                     let siblings = siblings.clone();
+                    let injector = injector.clone();
+                    let finish = finish.clone();
                     let cpu = cpus.get(i % cpus.len().max(1)).copied();
                     std::thread::Builder::new()
                         .name(format!("kinetio-core-{i}"))
@@ -482,12 +662,26 @@ impl Builder {
                                     let _ = sys::pin_to_cpu(cpu);
                                 }
                             }
+                            if let Some(h) = &self.hooks.thread_start {
+                                h(i);
+                            }
+                            // Counts this core as finished however it ends,
+                            // including by error or panic, so no core waits
+                            // forever for it.
+                            let mut done = FinishGuard(Some(finish.clone()));
                             let shared = siblings[i].clone();
                             let rt = Runtime {
-                                core: Core::new(self, shared, siblings)?,
+                                core: Core::new(self, shared, siblings, injector)?,
                                 _not_send: PhantomData,
                             };
-                            Ok(rt.block_on(f(i)))
+                            let out = rt.block_on(f(i));
+                            done.finish();
+                            rt.block_on(AllFinished(&finish));
+                            drop(rt);
+                            if let Some(h) = &self.hooks.thread_stop {
+                                h(i);
+                            }
+                            Ok(out)
                         })
                         .expect("failed to spawn kinetio worker thread")
                 })
@@ -508,6 +702,56 @@ impl Builder {
                 None => Ok(out),
             }
         })
+    }
+}
+
+/// How many cores of a `Builder::run` are still running their future.
+struct Finish {
+    left: AtomicUsize,
+    wakers: Mutex<Vec<Waker>>,
+}
+
+struct FinishGuard(Option<Arc<Finish>>);
+
+impl FinishGuard {
+    fn finish(&mut self) {
+        if let Some(f) = self.0.take() {
+            if f.left.fetch_sub(1, AcqRel) == 1 {
+                let ws = std::mem::take(&mut *f.wakers.lock().unwrap_or_else(|e| e.into_inner()));
+                for w in ws {
+                    w.wake();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Ready once every core's future has finished.
+struct AllFinished<'a>(&'a Finish);
+
+impl Future for AllFinished<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let f = self.0;
+        if f.left.load(Acquire) == 0 {
+            return Poll::Ready(());
+        }
+        f.wakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(cx.waker().clone());
+        if f.left.load(Acquire) == 0 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     }
 }
 
@@ -562,16 +806,28 @@ impl Runtime {
 
     /// Counters for this core.
     pub fn stats(&self) -> Stats {
-        let d = self.core.driver.borrow();
+        self.core.stats()
+    }
+}
+
+impl Core {
+    fn stats(&self) -> Stats {
+        let d = self.driver.borrow();
         Stats {
-            tasks: self.core.owned.len(),
-            queued: self.core.queue.len(),
+            core: self.shared.index,
+            tasks: self.owned.len(),
+            queued: self.queue.len(),
+            spawned: self.spawned.get() + self.shared.remote_spawned.load(Relaxed),
+            timers: self.timers.borrow().len(),
             io_in_flight: d.in_flight(),
             completions: d.completions,
             parks: d.parks,
             defer_taskrun: d.uses_defer_taskrun(),
             ring_fd: d.ring_fd(),
-            fixed_buffers: self.core.fixed.is_some(),
+            driver: d.kind_name(),
+            buffer_ring: d.pool().is_some_and(|p| p.kernel_mode()),
+            incremental_buffers: d.pool().is_some_and(|p| p.incremental()),
+            fixed_buffers: self.fixed.is_some(),
         }
     }
 }
@@ -597,8 +853,14 @@ impl Drop for Runtime {
 /// Per-core counters, mostly for tests and tuning.
 #[derive(Debug, Clone, Copy)]
 pub struct Stats {
+    /// Index of the core within its runtime.
+    pub core: usize,
     /// Live tasks owned by the core.
     pub tasks: usize,
+    /// Tasks ever created on this core.
+    pub spawned: u64,
+    /// Timers (sleeps and timeouts) currently armed.
+    pub timers: usize,
     /// Tasks waiting to run.
     pub queued: usize,
     pub io_in_flight: usize,
@@ -608,8 +870,26 @@ pub struct Stats {
     pub parks: u64,
     /// Whether the ring uses `IORING_SETUP_DEFER_TASKRUN`.
     pub defer_taskrun: bool,
+    /// The ring fd, or -1 on the epoll backend.
     pub ring_fd: i32,
+    /// `"io_uring"` or `"epoll"`.
+    pub driver: &'static str,
+    /// Whether the core's buffer pool is a kernel-registered buffer ring.
+    pub buffer_ring: bool,
+    /// Whether small receives share pool buffers (Linux 6.12+).
+    pub incremental_buffers: bool,
     pub fixed_buffers: bool,
+}
+
+/// Counters for the current core, from inside any kinetio runtime
+/// (including each core of [`Builder::run`]). Reading them costs a few loads;
+/// the counters themselves are plain per-core integers, so keeping them
+/// costs nothing on the hot path.
+///
+/// # Panics
+/// Outside a kinetio runtime.
+pub fn stats() -> Stats {
+    expect_current().stats()
 }
 
 /// Spawn a task on the current core.
@@ -655,6 +935,34 @@ where
     target.remote_spawned.fetch_add(1, Relaxed);
     let (h, join) = task::new_task(future, Arc::as_ptr(target), false);
     unsafe { schedule(h) };
+    join
+}
+
+/// Spawn a task on whichever core of the current runtime is free first.
+///
+/// The task waits in a runtime-wide queue until a core takes it: an idle
+/// core takes it at once (a sleeping one is woken for it), and busy cores
+/// look at the queue every few scheduler passes. Once started, the task stays
+/// on that core, so like [`spawn_on`] only `make` must be `Send` and the
+/// future it builds can hold `!Send` state. Use it to spread uneven work,
+/// such as CPU-heavy requests, across cores; plain [`spawn`] keeps work on
+/// the current core, which is cheaper when the load is already even.
+///
+/// # Panics
+/// Outside a kinetio runtime.
+pub fn spawn_balanced<F, Fut>(make: F) -> JoinHandle<Fut::Output>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future + 'static,
+    Fut::Output: Send + 'static,
+{
+    let core = expect_current();
+    let future = SpawnOn::<F, Fut>::Init(Some(make));
+    if core.siblings.len() == 1 {
+        return core.spawn(future);
+    }
+    let (h, join) = task::new_task(future, core.shared_ptr, false);
+    unsafe { core.inject(h) };
     join
 }
 
