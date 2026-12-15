@@ -252,6 +252,8 @@ pub fn bench_http(quick: bool) {
         .ok()
         .and_then(|w| w.parse().ok())
         .unwrap_or(1);
+    // `ONLY=kinetio-ring` runs a single row.
+    let only = std::env::var("ONLY").ok();
     let conns_list: Vec<usize> = match std::env::var("CONNS") {
         Ok(c) => c.split(',').map(|c| c.parse().unwrap()).collect(),
         Err(_) => vec![64, 1000],
@@ -267,6 +269,9 @@ pub fn bench_http(quick: bool) {
             ("hyper-tokio", "hyper on tokio"),
             ("hyper-monoio", "hyper on monoio"),
         ] {
+            if only.as_deref().is_some_and(|o| !rt.ends_with(o)) {
+                continue;
+            }
             let r = run_one(rt, workers, conns, dur, Proto::Http);
             println!(
                 "| {name} | {:.0} | {:.0} µs | {:.0} µs | {:.2} µs | {:.0}% | {:.1} KiB | {:.1} MiB | {} |",

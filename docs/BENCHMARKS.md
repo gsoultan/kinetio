@@ -585,9 +585,18 @@ server cores it serves 2.1x Tokio's requests at 64 connections and 1.5x at
 kinetio's own API does without hyper, so the adapter is no longer what
 limits these rows; the kernel's TCP stack is.
 
-Two rows are not wins. With 1 core and 1000 connections `RingStream` is 12%
-behind `PollStream`: `flush` waits for the send's completion, which costs
-each response a second wake-up of its task, and with that many connections
-per core the batching no longer makes up for it. With 3 server cores and 64
-connections the one client core is the limit and every server but Monoio
-lands within noise of the others.
+Two rows are not wins, and both are within this VM's noise. With 1 core and
+1000 connections the table has `RingStream` 12% behind `PollStream`, but
+the table ran its servers one after the other, and throughput on this VM
+drifts by more than that between runs. Seven runs of just these two,
+alternating (`ONLY=kinetio-ring` and `ONLY=hyper-kinetio`), gave medians of
+89,550 for `RingStream` and 66,805 for `PollStream`, with single runs from
+54,000 to 109,000. A profile of either shows why the adapters cannot
+differ much here: over 80% of the server's time is the kernel's TCP stack,
+a third of all time in the wake-up of the client thread over loopback, and
+no kinetio function above 2.5%. With 3 server cores and 64 connections the
+one client core is the limit and every server but Monoio lands within noise
+of the others.
+
+Telling these apart needs a machine with more cores, a real network card
+and the load generator on a second machine.
