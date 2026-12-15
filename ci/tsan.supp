@@ -1,0 +1,5 @@
+# io_uring rings are mapped with raw mmap/munmap syscalls, which ThreadSanitizer
+# does not intercept. When the kernel reuses an address for a new ring, the
+# old ring's shadow state makes the new ring's setup writes look like races.
+# The ring memory is shared with the kernel, which TSan cannot model anyway.
+race:kinetio::driver::ring::
