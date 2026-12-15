@@ -13,7 +13,10 @@ pub(crate) struct AtomicWaker {
     waker: UnsafeCell<Option<Waker>>,
 }
 
+// SAFETY: the `UnsafeCell` is only accessed by the thread that won the `REGISTERING` or
+// `WAKING` state, so access is never concurrent, and `Waker` is `Send + Sync`.
 unsafe impl Send for AtomicWaker {}
+// SAFETY: see `Send` above.
 unsafe impl Sync for AtomicWaker {}
 
 impl AtomicWaker {
@@ -32,6 +35,8 @@ impl AtomicWaker {
             .compare_exchange(WAITING, REGISTERING, Acquire, Acquire)
             .unwrap_or_else(|x| x)
         {
+            // SAFETY: we moved the state from `WAITING` to `REGISTERING`, so no other thread
+            // touches the cell until we leave it.
             WAITING => unsafe {
                 let slot = &mut *self.waker.get();
                 match slot {
@@ -60,6 +65,8 @@ impl AtomicWaker {
     pub(crate) fn take(&self) -> Option<Waker> {
         match self.state.fetch_or(WAKING, AcqRel) {
             WAITING => {
+                // SAFETY: we moved the state from `WAITING` to `WAKING`, so no other thread
+                // touches the cell until we clear it.
                 let w = unsafe { (*self.waker.get()).take() };
                 self.state.fetch_and(!WAKING, Release);
                 w

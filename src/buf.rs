@@ -20,6 +20,7 @@ use std::rc::Rc;
 /// `stable_ptr` must stay valid for `bytes_total` bytes, at the same address,
 /// for as long as the value lives, even if the value itself is moved.
 pub unsafe trait IoBuf: 'static {
+    /// Start of the memory. Must not change while the value lives.
     fn stable_ptr(&self) -> *const u8;
     /// Bytes holding data (written by a write operation).
     fn bytes_init(&self) -> usize;
@@ -37,12 +38,20 @@ pub unsafe trait IoBuf: 'static {
 /// As for [`IoBuf`], and `set_init` must only grow the initialised region to
 /// at most `bytes_total`.
 pub unsafe trait IoBufMut: IoBuf {
+    /// Start of the memory, for writing. The same address as
+    /// [`stable_ptr`](IoBuf::stable_ptr).
     fn stable_mut_ptr(&mut self) -> *mut u8;
+    /// Mark the first `pos` bytes as initialised (only ever grows the
+    /// initialised region).
+    ///
     /// # Safety
     /// The first `pos` bytes must be initialised.
     unsafe fn set_init(&mut self, pos: usize);
 }
 
+// SAFETY: a `Vec`'s heap buffer does not move when the `Vec` does, and `as_ptr` is valid for
+// `capacity()` bytes for as long as the `Vec` is neither dropped nor reallocated, which the
+// operation that owns it never does.
 unsafe impl IoBuf for Vec<u8> {
     fn stable_ptr(&self) -> *const u8 {
         self.as_ptr()
@@ -55,6 +64,8 @@ unsafe impl IoBuf for Vec<u8> {
     }
 }
 
+// SAFETY: as for `IoBuf`; `set_len` only grows within the capacity, and the caller guarantees
+// the bytes up to `pos` were initialised.
 unsafe impl IoBufMut for Vec<u8> {
     fn stable_mut_ptr(&mut self) -> *mut u8 {
         self.as_mut_ptr()
@@ -66,6 +77,8 @@ unsafe impl IoBufMut for Vec<u8> {
     }
 }
 
+// SAFETY: a boxed slice's memory does not move when the box does, and is valid for `len()`
+// bytes.
 unsafe impl IoBuf for Box<[u8]> {
     fn stable_ptr(&self) -> *const u8 {
         self.as_ptr()
@@ -78,6 +91,7 @@ unsafe impl IoBuf for Box<[u8]> {
     }
 }
 
+// SAFETY: as for `IoBuf`; a boxed slice is always fully initialised.
 unsafe impl IoBufMut for Box<[u8]> {
     fn stable_mut_ptr(&mut self) -> *mut u8 {
         self.as_mut_ptr()
@@ -85,6 +99,7 @@ unsafe impl IoBufMut for Box<[u8]> {
     unsafe fn set_init(&mut self, _pos: usize) {}
 }
 
+// SAFETY: static memory never moves or goes away.
 unsafe impl IoBuf for &'static [u8] {
     fn stable_ptr(&self) -> *const u8 {
         self.as_ptr()
@@ -97,6 +112,7 @@ unsafe impl IoBuf for &'static [u8] {
     }
 }
 
+// SAFETY: static memory never moves or goes away.
 unsafe impl IoBuf for &'static str {
     fn stable_ptr(&self) -> *const u8 {
         self.as_ptr()
@@ -109,6 +125,7 @@ unsafe impl IoBuf for &'static str {
     }
 }
 
+// SAFETY: as for `Vec<u8>`: the heap buffer does not move with the `String`.
 unsafe impl IoBuf for String {
     fn stable_ptr(&self) -> *const u8 {
         self.as_ptr()
@@ -148,12 +165,15 @@ impl FixedPool {
         let layout = std::alloc::Layout::from_size_align(count * size, 4096).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "fixed buffer pool too large")
         })?;
+        // SAFETY: `layout` has a non-zero size (`count` and `size` are both non-zero, checked
+        // above).
         let memory = unsafe { std::alloc::alloc_zeroed(layout) };
         if memory.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
         let iovecs: Vec<_> = (0..count)
             .map(|i| crate::sys::uring::iovec {
+                // SAFETY: `i * size` is within the `count * size` bytes just allocated.
                 iov_base: unsafe { memory.add(i * size) },
                 iov_len: size,
             })
@@ -173,6 +193,8 @@ impl FixedPool {
 
 impl Drop for FixedPool {
     fn drop(&mut self) {
+        // SAFETY: `memory` came from `alloc_zeroed` with this same `layout` and is freed once,
+        // here.
         unsafe { std::alloc::dealloc(self.memory, self.layout) };
     }
 }
@@ -202,39 +224,54 @@ impl FixedBuf {
         })
     }
 
+    /// Size of the buffer in bytes.
     pub fn capacity(&self) -> usize {
         self.pool.buf_size
     }
 
+    /// Bytes of data in the buffer.
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Whether the buffer holds no data.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// Forget the buffer's data (its length becomes 0).
     pub fn clear(&mut self) {
         self.len = 0;
     }
 
-    /// Set the number of initialised bytes.
+    /// Set the number of bytes holding data. The memory is always
+    /// initialised (zeroed when the pool is made), so any length up to the
+    /// capacity is safe.
+    ///
+    /// # Panics
+    /// If `len` exceeds the capacity.
     pub fn set_len(&mut self, len: usize) {
         assert!(len <= self.capacity());
         self.len = len;
     }
 
     /// Copy `data` into the buffer, replacing its contents.
+    ///
+    /// # Panics
+    /// If `data` is longer than the capacity.
     pub fn copy_from(&mut self, data: &[u8]) {
         assert!(
             data.len() <= self.capacity(),
             "data larger than fixed buffer"
         );
+        // SAFETY: the assert above shows `data` fits in the buffer, and pool memory never
+        // overlaps a borrowed slice.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr(), data.len()) };
         self.len = data.len();
     }
 
     fn ptr(&self) -> *mut u8 {
+        // SAFETY: `index < count`, so this offset lies within the pool's allocation.
         unsafe {
             self.pool
                 .memory
@@ -243,15 +280,28 @@ impl FixedBuf {
     }
 }
 
+impl std::fmt::Debug for FixedBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FixedBuf")
+            .field("index", &self.index)
+            .field("len", &self.len)
+            .field("capacity", &self.capacity())
+            .finish()
+    }
+}
+
 impl Deref for FixedBuf {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
+        // SAFETY: the pool memory is zero-initialised and `len <= capacity`, and this buffer's
+        // region is used by no other `FixedBuf` (the index is taken from the free list).
         unsafe { std::slice::from_raw_parts(self.ptr(), self.len) }
     }
 }
 
 impl DerefMut for FixedBuf {
     fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as for `deref`; `&mut self` gives exclusive access to this buffer's region.
         unsafe { std::slice::from_raw_parts_mut(self.ptr(), self.len) }
     }
 }
@@ -263,6 +313,8 @@ impl Drop for FixedBuf {
     }
 }
 
+// SAFETY: the pool memory is a single allocation that lives as long as any `FixedBuf` (each
+// holds an `Rc` to the pool) and never moves.
 unsafe impl IoBuf for FixedBuf {
     fn stable_ptr(&self) -> *const u8 {
         self.ptr()
@@ -282,6 +334,8 @@ unsafe impl IoBuf for FixedBuf {
     }
 }
 
+// SAFETY: as for `IoBuf`; the memory is zero-initialised, so every byte up to the capacity is
+// initialised.
 unsafe impl IoBufMut for FixedBuf {
     fn stable_mut_ptr(&mut self) -> *mut u8 {
         self.ptr()

@@ -43,6 +43,7 @@ struct Inner<T> {
 pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
     let layout = Layout::new::<Inner<T>>();
     let p = crate::pool::allocate(layout) as *mut Inner<T>;
+    // SAFETY: `allocate` returned a block of `Inner<T>`'s layout.
     unsafe {
         ptr::write(
             p,
@@ -53,12 +54,18 @@ pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
             },
         );
     }
+    // SAFETY: `allocate` never returns null (it aborts through `handle_alloc_error`).
     let inner = unsafe { NonNull::new_unchecked(p) };
     (Sender { inner }, Receiver { inner })
 }
 
 /// Free the block once both ends are gone. Each end calls this exactly once,
 /// after setting its `*_GONE` bit with the `prev` state that returned.
+///
+/// # Safety
+/// `inner` must be the channel's block, `mine` the caller's `*_GONE` bit,
+/// and `prev` the state the `fetch_or` that set it returned. The caller
+/// must not touch the block afterwards.
 unsafe fn release<T>(inner: NonNull<Inner<T>>, prev: usize, mine: usize) {
     let other = (TX_GONE | RX_GONE) & !mine;
     if prev & other == 0 {
@@ -77,16 +84,23 @@ pub struct Sender<T> {
     inner: NonNull<Inner<T>>,
 }
 
+// SAFETY: the value is moved in by the sender and out by the receiver, ordered by the `VALUE`
+// bit (AcqRel), never shared; so `T: Send` is enough. `&Sender` only reads the atomic state.
 unsafe impl<T: Send> Send for Sender<T> {}
+// SAFETY: see `Send` above.
 unsafe impl<T: Send> Sync for Sender<T> {}
 
 impl<T> Sender<T> {
     /// Send `value`. Returns it back if the receiver is gone.
     pub fn send(self, value: T) -> Result<(), T> {
+        // SAFETY: the block stays allocated until both ends have set their `*_GONE` bit, and
+        // this end has not set its own yet.
         let inner = unsafe { self.inner.as_ref() };
         if inner.state.load(Acquire) & RX_GONE != 0 {
             return Err(value);
         }
+        // SAFETY: `RX_GONE` is clear and `VALUE` is not yet set, so the receiver does not read
+        // the value cell; only this sender writes it.
         unsafe { (*inner.value.get()).write(value) };
         let prev = inner.state.fetch_or(VALUE, AcqRel);
         let ptr = self.inner;
@@ -94,6 +108,8 @@ impl<T> Sender<T> {
         if prev & RX_GONE != 0 {
             // The receiver left while we wrote: take the value back. It is
             // gone, so nothing else touches the block.
+            // SAFETY: `RX_GONE` was set, so the receiver is gone and will not touch the block
+            // again; we still hold it (no `TX_GONE`), and the value we wrote is initialised.
             unsafe {
                 let v = (*inner.value.get()).assume_init_read();
                 inner.state.fetch_and(!VALUE, Relaxed);
@@ -106,18 +122,24 @@ impl<T> Sender<T> {
         // block, even if it takes the value and is dropped meanwhile.
         inner.waker.wake();
         let prev = inner.state.fetch_or(TX_GONE, AcqRel);
+        // SAFETY: `TX_GONE` is now set, as `release` requires, and `prev` is the state it
+        // returned.
         unsafe { release(ptr, prev, TX_GONE) };
         Ok(())
     }
 
     /// Whether the receiver is gone.
     pub fn is_closed(&self) -> bool {
+        // SAFETY: the block stays allocated until both ends have set their `*_GONE` bit, and
+        // this end has not set its own yet.
         unsafe { self.inner.as_ref() }.state.load(Acquire) & RX_GONE != 0
     }
 }
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
+        // SAFETY: the block stays allocated until both ends have set their `*_GONE` bit, and
+        // this end has not set its own yet.
         let inner = unsafe { self.inner.as_ref() };
         let prev = inner.state.fetch_or(CLOSED, AcqRel);
         if prev & RX_GONE == 0 {
@@ -125,6 +147,8 @@ impl<T> Drop for Sender<T> {
         }
         // Only now may the receiver free the block.
         let prev = inner.state.fetch_or(TX_GONE, AcqRel);
+        // SAFETY: `TX_GONE` is now set, as `release` requires, and `prev` is the state it
+        // returned.
         unsafe { release(self.inner, prev, TX_GONE) };
     }
 }
@@ -146,17 +170,23 @@ pub struct Receiver<T> {
     inner: NonNull<Inner<T>>,
 }
 
+// SAFETY: as for `Sender`: the value only moves between threads.
 unsafe impl<T: Send> Send for Receiver<T> {}
+// SAFETY: `&Receiver` gives access to nothing.
 unsafe impl<T: Send> Sync for Receiver<T> {}
 impl<T> Unpin for Receiver<T> {}
 
 impl<T> Receiver<T> {
     /// Take the value if it has arrived, without waiting.
     pub fn try_recv(&mut self) -> Result<Option<T>, RecvError> {
+        // SAFETY: the block stays allocated until both ends have set their `*_GONE` bit, and
+        // this end has not set its own yet.
         let inner = unsafe { self.inner.as_ref() };
         let state = inner.state.load(Acquire);
         if state & VALUE != 0 {
             inner.state.fetch_and(!VALUE, Relaxed);
+            // SAFETY: `VALUE` was set (Acquire), so the sender's write is complete and visible;
+            // clearing the bit first makes this the only read.
             return Ok(Some(unsafe { (*inner.value.get()).assume_init_read() }));
         }
         if state & CLOSED != 0 {
@@ -173,6 +203,8 @@ impl<T> Future for Receiver<T> {
         if let Some(v) = self.try_recv()? {
             return Poll::Ready(Ok(v));
         }
+        // SAFETY: the block stays allocated until both ends have set their `*_GONE` bit, and
+        // this end has not set its own yet.
         unsafe { self.inner.as_ref() }.waker.register(cx.waker());
         match self.try_recv()? {
             Some(v) => Poll::Ready(Ok(v)),
@@ -183,8 +215,12 @@ impl<T> Future for Receiver<T> {
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
+        // SAFETY: the block stays allocated until both ends have set their `*_GONE` bit, and
+        // this end has not set its own yet.
         let inner = unsafe { self.inner.as_ref() };
         let prev = inner.state.fetch_or(RX_GONE, AcqRel);
+        // SAFETY: `RX_GONE` is now set, as `release` requires, and `prev` is the state it
+        // returned.
         unsafe { release(self.inner, prev, RX_GONE) };
     }
 }

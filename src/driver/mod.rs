@@ -206,9 +206,16 @@ impl Driver {
         self.free = base;
     }
 
+    /// The slot at `idx`. `idx` must come from [`alloc_slot`](Self::alloc_slot)
+    /// (directly or as an SQE's `user_data`): slots are never removed, so
+    /// every index handed out stays in bounds.
     #[inline]
     pub(crate) fn slot(&mut self, idx: u32) -> &mut Slot {
         let i = idx as usize;
+        debug_assert!(i < self.chunks.len() * CHUNK, "slot index out of range");
+        // SAFETY: every index we hand out is below `chunks.len() * CHUNK`
+        // (see above), and chunks are only ever appended, so both lookups
+        // are in bounds.
         unsafe {
             self.chunks
                 .get_unchecked_mut(i / CHUNK)
@@ -360,6 +367,8 @@ impl Driver {
                     return;
                 }
                 let i = ud as usize;
+                // SAFETY: `ud` is below `UD_EVENTFD`, so it is a slot index
+                // we put in the SQE ourselves; slots are never removed.
                 let slot = unsafe {
                     chunks
                         .get_unchecked_mut(i / CHUNK)
@@ -418,7 +427,6 @@ impl Driver {
         }
         if eventfd_fired {
             self.eventfd_armed = false;
-            crate::runtime::eventfd_drained();
         }
         self.completions += total as u64;
         total
@@ -457,6 +465,11 @@ impl Driver {
         }
     }
 
+    /// Register fixed buffers with the ring.
+    ///
+    /// # Safety
+    /// Every iovec must describe memory that stays valid, and is not freed or
+    /// reused for anything else, until the ring is closed.
     pub(crate) unsafe fn register_buffers(&self, iovecs: &[iovec]) -> io::Result<()> {
         match &self.backend {
             Backend::Uring(r) => r.register_buffers(iovecs),
@@ -549,6 +562,9 @@ impl Driver {
         let pool = BufPool::new(count, size, |addr, entries| match backend {
             // Prefer incremental consumption (6.12+): small messages then
             // share a buffer instead of taking one each.
+            // SAFETY: `BufPool::new` passes a zeroed, page-aligned ring of
+            // `entries` entries that it keeps alive until after the ring
+            // is closed (the driver drops `backend` before `pool`).
             Backend::Uring(r) => unsafe {
                 r.register_buf_ring(addr, entries, BGID, IOU_PBUF_RING_INC)
                     .map(|_| true)
@@ -738,8 +754,7 @@ impl<T: 'static> Op<T> {
         })
     }
 
-    /// Address of this op's slot scratch space. Slots never move.
-    /// The slot's scratch memory. It stays valid until a later submission
+    /// The slot's scratch memory. Slots never move. It stays valid until a later submission
     /// reuses the slot, so it can be read right after the op completes.
     pub(crate) fn scratch_ptr(&self) -> *const Scratch {
         let idx = self.idx;
@@ -752,11 +767,16 @@ impl<T: 'static> Op<T> {
     }
 }
 
+// `T` is never pinned: the kernel uses the memory `T` points to (whose
+// address `IoBuf` guarantees to be stable across moves), never `T` itself,
+// and an orphaned op moves `T` into its slot anyway.
+impl<T: 'static> Unpin for Op<T> {}
+
 impl<T: 'static> Future for Op<T> {
     type Output = (Completion, T);
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.get_mut();
         let idx = this.idx;
         let done = crate::runtime::with_driver(|d| {
             let slot = d.slot(idx);
@@ -795,19 +815,19 @@ impl<T: 'static> Drop for Op<T> {
             return;
         }
         let idx = self.idx;
-        let data = self.data.take();
-        let ok = crate::runtime::try_with_driver(|d| {
+        let mut data = self.data.take();
+        crate::runtime::try_with_driver(|d| {
             let slot = d.slot(idx);
             match slot.state {
                 SlotState::Done { .. } => {
                     d.free_slot(idx);
-                    drop(data);
+                    drop(data.take());
                 }
                 _ => {
                     let keep: Option<Box<dyn Any>> = if std::mem::size_of::<T>() == 0 {
                         None
                     } else {
-                        data.map(|t| Box::new(t) as Box<dyn Any>)
+                        data.take().map(|t| Box::new(t) as Box<dyn Any>)
                     };
                     slot.state = SlotState::Orphan { _keep: keep };
                     let mut sqe = io_uring_sqe::new(IORING_OP_ASYNC_CANCEL, -1);
@@ -823,9 +843,11 @@ impl<T: 'static> Drop for Op<T> {
                 }
             }
         });
-        if ok.is_none() {
-            // No runtime on this thread: we cannot know whether the kernel is
-            // done with the data, so leak it rather than risk corruption.
+        if let Some(data) = data {
+            // No runtime on this thread (or its driver is busy): we cannot
+            // know whether the kernel is done with the data, so leak it
+            // rather than let the kernel write into freed memory.
+            std::mem::forget(data);
         }
     }
 }
