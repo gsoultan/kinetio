@@ -67,6 +67,7 @@ impl BufPool {
         }
         let mem_layout = Layout::from_size_align(count * size, 64)
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        // SAFETY: `mem_layout` is non-zero: `count` and `size` are at least 1 (checked above).
         let mem = unsafe { alloc::alloc(mem_layout) };
         if mem.is_null() {
             alloc::handle_alloc_error(mem_layout);
@@ -74,6 +75,7 @@ impl BufPool {
         let entries = count.next_power_of_two();
         let ring_layout =
             Layout::from_size_align(entries * std::mem::size_of::<io_uring_buf>(), 4096).unwrap();
+        // SAFETY: `ring_layout` is non-zero: `entries` is at least 1.
         let ring_mem = unsafe { alloc::alloc_zeroed(ring_layout) };
         if ring_mem.is_null() {
             alloc::handle_alloc_error(ring_layout);
@@ -89,6 +91,8 @@ impl BufPool {
             ring: if registered {
                 Some((ring_mem as *mut io_uring_buf, ring_layout))
             } else {
+                // SAFETY: `ring_mem` came from `alloc_zeroed` with `ring_layout` and was not
+                // registered, so nothing else refers to it.
                 unsafe { alloc::dealloc(ring_mem, ring_layout) };
                 None
             },
@@ -125,6 +129,7 @@ impl BufPool {
 
     #[inline]
     pub(crate) fn ptr(&self, bid: u16) -> *mut u8 {
+        // SAFETY: `bid < count`, so the offset lies within the pool's allocation.
         unsafe { self.mem.add(bid as usize * self.size) }
     }
 
@@ -132,6 +137,8 @@ impl BufPool {
     fn push_ring(&self, bid: u16) {
         let (ring, _) = self.ring.unwrap();
         let t = self.tail.get();
+        // SAFETY: the masked index is below `entries`, the ring's size, and only this thread
+        // writes ring entries.
         unsafe {
             let e = ring.add((t & self.mask) as usize);
             (*e).addr = self.ptr(bid) as u64;
@@ -145,6 +152,8 @@ impl BufPool {
     fn publish(&self) {
         let (ring, _) = self.ring.unwrap();
         // The tail shares memory with entry 0's `resv` field.
+        // SAFETY: offset 14 is entry 0's `resv` field, which the kernel ABI defines as the
+        // ring's 16-bit tail; the ring is page-aligned, so the `AtomicU16` is aligned.
         unsafe {
             let tail = (ring as *mut u8).add(14) as *const AtomicU16;
             (*tail).store(self.tail.get(), Release);
@@ -277,6 +286,9 @@ impl Drop for BufPool {
     fn drop(&mut self) {
         // The ring is unregistered when its io_uring closes, which happens
         // before the driver drops its reference.
+        // SAFETY: both regions were allocated in `new` with these layouts and are freed once.
+        // The kernel stops using them when the ring is closed, which happens before the driver
+        // drops its reference to the pool.
         unsafe {
             alloc::dealloc(self.mem, self.mem_layout);
             if let Some((ring, layout)) = self.ring {
@@ -308,6 +320,8 @@ impl RingBuf {
 
     #[inline]
     fn ptr(&self) -> *mut u8 {
+        // SAFETY: `off + len` lies within buffer `bid` (the kernel or the user-space packer
+        // never fills past a buffer's size).
         unsafe { self.pool.ptr(self.bid).add(self.off as usize) }
     }
 }
@@ -315,6 +329,9 @@ impl RingBuf {
 impl Deref for RingBuf {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
+        // SAFETY: the kernel finished writing these `len` bytes before the completion that
+        // produced this `RingBuf`, and the buffer is not handed out again while any `RingBuf`
+        // points into it (`refs`).
         unsafe { std::slice::from_raw_parts(self.ptr(), self.len as usize) }
     }
 }
@@ -354,6 +371,8 @@ impl Drop for Lent {
 
 // A received buffer can be written straight back out (echo, proxying)
 // without copying: the memory stays put until the buffer is dropped.
+// SAFETY: the bytes stay at the same address until the `RingBuf` (and with it the pool
+// reference) is dropped.
 unsafe impl crate::buf::IoBuf for RingBuf {
     fn stable_ptr(&self) -> *const u8 {
         self.ptr()

@@ -12,6 +12,7 @@ use crate::BufResult;
 /// Like [`TcpStream`](super::TcpStream), sends and receives take buffers by
 /// value and hand them back with the result. A receive fills the
 /// uninitialised tail of the buffer with one datagram.
+#[derive(Debug)]
 pub struct UdpSocket {
     fd: i32,
 }
@@ -45,6 +46,7 @@ impl UdpSocket {
     pub fn connect(&self, addr: impl ToSocketAddrs) -> io::Result<()> {
         let addr = super::first_addr(addr)?;
         let (buf, len) = SockAddrBuf::from_std(&addr);
+        // SAFETY: `buf` is a live encoded address and `len` its length.
         let r = unsafe { sys::raw_connect(self.fd, buf.bytes.as_ptr(), len) };
         if r < 0 {
             return Err(io::Error::from_raw_os_error(-r as i32));
@@ -66,6 +68,9 @@ impl UdpSocket {
         let op = Op::submit(buf, |buf, slot| {
             let (addr, len) = SockAddrBuf::from_std(&target);
             let sc = slot.scratch();
+            // SAFETY: the scratch cells belong to this op's slot, which nothing else uses until
+            // the op completes; the buffer pointer stays valid because the op owns `buf` until
+            // then.
             unsafe {
                 *sc.addr.get() = addr;
                 *sc.iov.get() = sys::iovec {
@@ -96,6 +101,8 @@ impl UdpSocket {
         let op = Op::submit(buf, |buf, slot| {
             let init = buf.bytes_init();
             let sc = slot.scratch();
+            // SAFETY: as in `send_to`; `init <= bytes_total`, so the iovec covers only the
+            // buffer's unused tail.
             unsafe {
                 *sc.iov.get() = sys::iovec {
                     iov_base: buf.stable_mut_ptr().add(init),
@@ -118,8 +125,13 @@ impl UdpSocket {
         match c.result() {
             Ok(n) => {
                 // Read before anything else can submit on this core.
+                // SAFETY: `scratch` points into this op's slot, which is never freed and is
+                // only overwritten by a later submission; nothing has submitted on this core
+                // since the completion.
                 let from = unsafe { (*(*scratch).addr.get()).to_std() };
                 let init = buf.bytes_init();
+                // SAFETY: the kernel wrote `n` bytes right after the initialised part, and `n`
+                // is at most the room we offered.
                 unsafe { buf.set_init(init + n as usize) };
                 match from {
                     Ok(a) => (Ok((n as usize, a)), buf),
@@ -150,6 +162,8 @@ impl UdpSocket {
         let op = Op::submit(buf, |buf, _| {
             let init = buf.bytes_init();
             let mut sqe = io_uring_sqe::new(IORING_OP_RECV, fd);
+            // SAFETY: `init <= bytes_total`, so the pointer stays within (or one past) the
+            // buffer.
             sqe.addr = unsafe { buf.stable_mut_ptr().add(init) } as u64;
             sqe.len = (buf.bytes_total() - init).min(u32::MAX as usize) as u32;
             sqe
@@ -158,6 +172,8 @@ impl UdpSocket {
         match c.result() {
             Ok(n) => {
                 let init = buf.bytes_init();
+                // SAFETY: the kernel wrote `n` bytes right after the initialised part, and `n`
+                // is at most the room we offered.
                 unsafe { buf.set_init(init + n as usize) };
                 (Ok(n as usize), buf)
             }
@@ -165,10 +181,12 @@ impl UdpSocket {
         }
     }
 
+    /// The address the socket is bound to.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         sys::getsockname(self.fd)
     }
 
+    /// The address set with [`connect`](Self::connect).
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         sys::getpeername(self.fd)
     }

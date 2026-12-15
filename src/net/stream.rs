@@ -23,6 +23,7 @@ pub(crate) async fn read<B: IoBufMut>(
     let mut want = 0usize;
     let op = Op::submit(buf, |buf, _| {
         let init = buf.bytes_init();
+        // SAFETY: `init <= bytes_total`, so the pointer stays within (or one past) the buffer.
         let ptr = unsafe { buf.stable_mut_ptr().add(init) };
         let len = (buf.bytes_total() - init).min(u32::MAX as usize) as u32;
         want = len as usize;
@@ -49,6 +50,8 @@ pub(crate) async fn read<B: IoBufMut>(
             // A short read means the socket is (very likely) empty now.
             drained.set((n as usize) < want);
             let init = buf.bytes_init();
+            // SAFETY: the kernel wrote `n` bytes right after the initialised part, and `n` is
+            // at most the room we offered.
             unsafe { buf.set_init(init + n as usize) };
             (Ok(n as usize), buf)
         }
@@ -59,6 +62,8 @@ pub(crate) async fn read<B: IoBufMut>(
 /// Write the initialised part of `buf` from `offset` once.
 pub(crate) async fn write_at<B: IoBuf>(fd: i32, buf: B, offset: usize) -> BufResult<usize, B> {
     let op = Op::submit(buf, |buf, _| {
+        // SAFETY: callers pass `offset <= bytes_init`, so the pointer stays within (or one
+        // past) the buffer.
         let ptr = unsafe { buf.stable_ptr().add(offset) };
         let len = (buf.bytes_init() - offset).min(u32::MAX as usize) as u32;
         match buf.fixed_index() {
