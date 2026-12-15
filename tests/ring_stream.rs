@@ -35,7 +35,12 @@ fn echo_many_connections_keeps_data_apart() {
                             if n == 0 {
                                 break;
                             }
-                            s.write_all(&buf[..n]).await.unwrap();
+                            // Write and flush as hyper does: with io_uring
+                            // the flush does not wait for the send.
+                            std::future::poll_fn(|cx| s.poll_write(cx, &buf[..n]))
+                                .await
+                                .unwrap();
+                            std::future::poll_fn(|cx| s.poll_flush(cx)).await.unwrap();
                         }
                     });
                 }

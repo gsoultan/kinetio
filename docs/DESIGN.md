@@ -186,7 +186,9 @@ per call holds the closure, result and waker.
      core's buffer ring through one multishot receive per connection, and
      are copied into the caller's slice. Writes are copied into one of two
      per-connection buffers that swap roles, and go out as one send
-     request; `flush` waits for it. Every connection that became ready in a
+     request with `MSG_WAITALL`, which the kernel finishes by itself, so
+     `flush` does not wait for it and a response costs its task no second
+     wake-up (an error surfaces on the next write). Every connection that became ready in a
      loop turn is served by the same `io_uring_enter`, where `PollStream`
      makes a `recv` and a `send` call per request. The price is the two
      write buffers per connection and one copy each way. Where a receive's

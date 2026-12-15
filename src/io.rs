@@ -253,8 +253,11 @@ const RING_HIGH_WATER: usize = 256 * 1024;
 ///
 /// Prefer `RingStream` for servers with many connections; prefer
 /// [`PollStream`] where memory per connection matters most (it keeps no
-/// buffers) or the runtime has no buffer pool. `flush` waits until the
-/// kernel took everything written so far.
+/// buffers) or the runtime has no buffer pool.
+///
+/// End a connection with `shutdown`, which waits until the kernel took
+/// everything written. Dropping a `RingStream` cancels a send the socket
+/// has not accepted yet.
 pub struct RingStream<S: AsRawFd> {
     recv: RecvCore,
     /// A received chunk not fully handed out yet, and how much of it was.
@@ -267,6 +270,8 @@ pub struct RingStream<S: AsRawFd> {
     sent: usize,
     /// The other of the two write buffers, kept for reuse.
     spare: Vec<u8>,
+    /// Flush need not wait for a send in flight (see `poll_flush`).
+    lazy: bool,
     // Last, so every request above is cancelled before the socket closes.
     inner: S,
 }
@@ -292,6 +297,7 @@ impl<S: AsRawFd> RingStream<S> {
             sending: None,
             sent: 0,
             spare: Vec::new(),
+            lazy: crate::runtime::with_driver(|d| d.is_uring()),
             inner,
         })
     }
@@ -355,7 +361,9 @@ impl<S: AsRawFd> RingStream<S> {
             // SAFETY: `from < buf.len()`, so the pointer stays inside the buffer.
             sqe.addr = unsafe { buf.as_ptr().add(from) } as u64;
             sqe.len = (buf.len() - from).min(u32::MAX as usize) as u32;
-            sqe.op_flags = sys::MSG_NOSIGNAL;
+            // WAITALL: io_uring keeps sending until the socket took all of
+            // it, so one request carries the whole buffer.
+            sqe.op_flags = sys::MSG_NOSIGNAL | sys::MSG_WAITALL;
             sqe
         }));
     }
@@ -366,6 +374,33 @@ impl<S: AsRawFd> RingStream<S> {
             let buf = std::mem::replace(&mut self.wbuf, std::mem::take(&mut self.spare));
             self.submit(buf, 0);
         }
+    }
+
+    /// Account for a finished send: send the rest if it came up short,
+    /// otherwise keep its buffer for reuse.
+    fn finished(&mut self, c: crate::driver::Completion, mut buf: Vec<u8>) -> io::Result<()> {
+        self.sending = None;
+        let n = c.result()? as usize;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        let done = self.sent + n;
+        if done < buf.len() {
+            self.submit(buf, done);
+        } else {
+            buf.clear();
+            self.spare = buf;
+        }
+        Ok(())
+    }
+
+    /// Pick up the send in flight if it has completed, without waiting for
+    /// it or asking to be woken.
+    fn reap(&mut self) -> io::Result<()> {
+        if let Some((c, buf)) = self.sending.as_mut().and_then(Op::try_take) {
+            self.finished(c, buf)?;
+        }
+        Ok(())
     }
 
     /// Wait for the send in flight, then start the next one. Ready once no
@@ -379,26 +414,16 @@ impl<S: AsRawFd> RingStream<S> {
                 self.kick();
                 continue;
             };
-            let (c, mut buf) = ready!(Pin::new(op).poll(cx));
-            self.sending = None;
-            let n = c.result()? as usize;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            let done = self.sent + n;
-            if done < buf.len() {
-                // The socket took only part of it: send the rest.
-                self.submit(buf, done);
-            } else {
-                buf.clear();
-                self.spare = buf;
-            }
+            let (c, buf) = ready!(Pin::new(op).poll(cx));
+            self.finished(c, buf)?;
         }
     }
 
     /// Buffer `src` for sending and start a send if none is in flight.
-    /// Waits only when more than 256 KiB are unsent.
+    /// Waits only when more than 256 KiB are unsent. An error of an earlier
+    /// send is reported here.
     pub fn poll_write(&mut self, cx: &mut Context<'_>, src: &[u8]) -> Poll<io::Result<usize>> {
+        self.reap()?;
         if self.wbuf.len() >= RING_HIGH_WATER {
             ready!(self.poll_drain(cx))?;
         }
@@ -413,6 +438,7 @@ impl<S: AsRawFd> RingStream<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        self.reap()?;
         if self.wbuf.len() >= RING_HIGH_WATER {
             ready!(self.poll_drain(cx))?;
         }
@@ -425,8 +451,20 @@ impl<S: AsRawFd> RingStream<S> {
         Poll::Ready(Ok(n))
     }
 
-    /// Wait until the kernel took everything written so far.
+    /// Make sure everything written so far is on its way.
+    ///
+    /// With io_uring this is ready as soon as all of it is in one send
+    /// request: the kernel finishes that request by itself, and waiting
+    /// for its result would wake the task once more per response for
+    /// nothing. An error of that send is reported by the next write, flush
+    /// or shutdown. Only when more was written while a send was in flight
+    /// (or on the epoll driver) does flush wait for the kernel.
     pub fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.reap()?;
+        self.kick();
+        if self.lazy && self.wbuf.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
         self.poll_drain(cx)
     }
 
@@ -448,7 +486,7 @@ impl<S: AsRawFd> RingStream<S> {
     /// Write all of `src` and wait until the kernel took it.
     pub async fn write_all(&mut self, src: &[u8]) -> io::Result<()> {
         std::future::poll_fn(|cx| self.poll_write(cx, src)).await?;
-        std::future::poll_fn(|cx| self.poll_flush(cx)).await
+        std::future::poll_fn(|cx| self.poll_drain(cx)).await
     }
 }
 
