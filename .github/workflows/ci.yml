@@ -32,6 +32,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly --profile minimal --component rust-src
+      # The leak suppressions match function names, so reports need symbols.
+      - name: Find llvm-symbolizer
+        run: |
+          sym=$(ls /usr/bin/llvm-symbolizer* 2>/dev/null | head -1)
+          if [ -z "$sym" ]; then sudo apt-get install -y llvm && sym=/usr/bin/llvm-symbolizer; fi
+          echo "ASAN_SYMBOLIZER_PATH=$sym" >> "$GITHUB_ENV"
       - name: AddressSanitizer
         run: cargo +nightly test --target x86_64-unknown-linux-gnu --lib --tests
         env:
