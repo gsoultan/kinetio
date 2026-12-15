@@ -624,6 +624,10 @@ impl Driver {
                 unsafe { sys::CancelIoEx(target as HANDLE, ov) };
             }
         }
+        // The cancelled packet is usually queued by now: reap it, so the
+        // slot (and the buffer it keeps) is free without waiting for the
+        // next time the core looks for completions.
+        let _ = self.iocp_wait(Some(Duration::ZERO));
     }
 
     /// The result of the slot's finished overlapped operation, from its
