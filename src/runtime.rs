@@ -7,8 +7,8 @@ use std::marker::PhantomData;
 use std::pin::{pin, Pin};
 use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::{Duration, Instant};
 
@@ -624,6 +624,11 @@ impl Builder {
     /// thread, and run `f(core_index)` on every core. Returns each core's
     /// result once all of them finish.
     ///
+    /// A core whose future finishes early keeps running its other tasks,
+    /// and work sent to it (`spawn_on`, `spawn_balanced`), until every
+    /// core's future has finished. Then all cores shut down together and
+    /// tasks still running are cancelled.
+    ///
     /// The futures need not be `Send`: each is created and polled on its
     /// own thread. Use [`spawn_on`] to move work between cores.
     pub fn run<F, Fut>(&self, f: F) -> io::Result<Vec<Fut::Output>>
@@ -638,11 +643,16 @@ impl Builder {
         let injector = Arc::new(Injector::new(n));
         let cpus = self.cpus.clone().unwrap_or_else(sys::allowed_cpus);
         let f = &f;
+        let finish = Arc::new(Finish {
+            left: AtomicUsize::new(n),
+            wakers: Mutex::new(Vec::new()),
+        });
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..n)
                 .map(|i| {
                     let siblings = siblings.clone();
                     let injector = injector.clone();
+                    let finish = finish.clone();
                     let cpu = cpus.get(i % cpus.len().max(1)).copied();
                     std::thread::Builder::new()
                         .name(format!("kinetio-core-{i}"))
@@ -655,12 +665,18 @@ impl Builder {
                             if let Some(h) = &self.hooks.thread_start {
                                 h(i);
                             }
+                            // Counts this core as finished however it ends,
+                            // including by error or panic, so no core waits
+                            // forever for it.
+                            let mut done = FinishGuard(Some(finish.clone()));
                             let shared = siblings[i].clone();
                             let rt = Runtime {
                                 core: Core::new(self, shared, siblings, injector)?,
                                 _not_send: PhantomData,
                             };
                             let out = rt.block_on(f(i));
+                            done.finish();
+                            rt.block_on(AllFinished(&finish));
                             drop(rt);
                             if let Some(h) = &self.hooks.thread_stop {
                                 h(i);
@@ -686,6 +702,56 @@ impl Builder {
                 None => Ok(out),
             }
         })
+    }
+}
+
+/// How many cores of a `Builder::run` are still running their future.
+struct Finish {
+    left: AtomicUsize,
+    wakers: Mutex<Vec<Waker>>,
+}
+
+struct FinishGuard(Option<Arc<Finish>>);
+
+impl FinishGuard {
+    fn finish(&mut self) {
+        if let Some(f) = self.0.take() {
+            if f.left.fetch_sub(1, AcqRel) == 1 {
+                let ws = std::mem::take(&mut *f.wakers.lock().unwrap_or_else(|e| e.into_inner()));
+                for w in ws {
+                    w.wake();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Ready once every core's future has finished.
+struct AllFinished<'a>(&'a Finish);
+
+impl Future for AllFinished<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let f = self.0;
+        if f.left.load(Acquire) == 0 {
+            return Poll::Ready(());
+        }
+        f.wakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(cx.waker().clone());
+        if f.left.load(Acquire) == 0 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     }
 }
 

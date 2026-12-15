@@ -1,0 +1,4 @@
+# A runtime dropped while one of its tasks is still referenced (a JoinHandle
+# or waker held elsewhere) keeps its small shared state alive on purpose,
+# because tasks point at it without a reference count. See Runtime::drop.
+leak:kinetio::runtime::Shared>::new

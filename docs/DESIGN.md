@@ -189,6 +189,31 @@ per call holds the closure, result and waker.
      places cores on chosen CPUs, for example one runtime per NUMA node.
    * Still to do: tonic example, HTTP/2 benchmark.
 
+## Testing and correctness
+
+* `tests/stress.rs` runs randomised cross-thread races: wakes by value, by
+  reference and through clones from other cores; aborts and dropped or
+  awaited `JoinHandle`s; balanced spawns; oneshots and mpsc channels whose
+  ends are sent, dropped or awaited on different cores; timers that must
+  never fire early; and a panic on one core. Every future counts its
+  drops, so a leak or a double drop fails the test, and a watchdog turns a
+  hang into a failure. `STRESS_ROUNDS=N` runs longer.
+* CI runs the tests on x86_64 and aarch64, on both drivers, and runs them
+  again under AddressSanitizer and ThreadSanitizer (nightly).
+* Bugs these found and fixed: an mpsc channel of capacity 1 could lose
+  values (the ring now has at least 2 slots); a oneshot sender woke the
+  receiver after the receiver could already free the channel, a
+  use-after-free (the sender now marks itself gone only after the wake);
+  and in `Builder::run` a core whose own future had finished shut down and
+  cancelled work other cores sent it (cores now stay up until every
+  core's future is done).
+* Known and deliberate: a runtime dropped while one of its tasks is still
+  referenced (a `JoinHandle` or waker kept elsewhere) keeps its small
+  shared state alive, because tasks point at it without a reference
+  count. `ci/lsan.supp` records this for the leak checker.
+* Miri cannot run kinetio's tests, since every one of them makes raw
+  syscalls through inline assembly.
+
 ## Known limits
 
 * Linux only, x86_64 or aarch64. io_uring needs 5.11+
