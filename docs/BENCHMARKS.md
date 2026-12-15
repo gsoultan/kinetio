@@ -535,3 +535,119 @@ On loopback about 80% of the server's CPU is the kernel's TCP stack, and a
 fifth of it is the server's `send` waking the client thread. A real
 deployment with remote clients pays neither, so these rows understate what
 the server can do per core.
+
+## hyper through the io_uring queue (RingStream)
+
+`WORKERS=n CONNS=64,1000 kinetio-bench http --quick`, on 2026-12-15, the
+same 4-vCPU VM and setup as the section above. "kinetio RingStream" serves
+hyper through `io::RingStream` with `Builder::buffer_ring(1024, 4096)`;
+"kinetio PollStream" is the adapter measured above. "kinetio, no hyper" is
+kinetio's own API (`recv_stream` and `write_all`) answering with a fixed
+response, as a ceiling for what an adapter can reach. Medians of 5 runs of
+3 s each; every run had 0 errors.
+
+| server cores | connections | server | requests/s | p99 | CPU/request |
+|---:|---:|---|---:|---:|---:|
+| 1 | 64 | kinetio RingStream | **162,687** | 0.8 ms | **6.11 µs** |
+| 1 | 64 | kinetio PollStream | 126,760 | 1.0 ms | 7.84 µs |
+| 1 | 64 | kinetio, no hyper | 147,584 | 1.0 ms | 6.64 µs |
+| 1 | 64 | tokio | 115,844 | 0.9 ms | 8.54 µs |
+| 1 | 64 | monoio | 108,848 | 0.8 ms | 9.12 µs |
+| 1 | 1000 | kinetio RingStream | 83,456 | 19.5 ms | 11.90 µs |
+| 1 | 1000 | kinetio PollStream | **95,351** | 15.1 ms | **10.42 µs** |
+| 1 | 1000 | kinetio, no hyper | 97,719 | 17.0 ms | 10.13 µs |
+| 1 | 1000 | tokio | 84,694 | 18.1 ms | 11.77 µs |
+| 1 | 1000 | monoio | 92,429 | 16.2 ms | 10.75 µs |
+| 2 | 64 | kinetio RingStream | **336,106** | 0.5 ms | **5.93 µs** |
+| 2 | 64 | kinetio PollStream | 287,559 | 0.6 ms | 6.89 µs |
+| 2 | 64 | kinetio, no hyper | 301,204 | 0.5 ms | 6.60 µs |
+| 2 | 64 | tokio | 160,350 | 0.7 ms | 11.99 µs |
+| 2 | 64 | monoio | 254,429 | 0.5 ms | 7.65 µs |
+| 2 | 1000 | kinetio RingStream | **309,381** | 6.4 ms | **6.40 µs** |
+| 2 | 1000 | kinetio PollStream | 257,187 | 6.3 ms | 7.72 µs |
+| 2 | 1000 | kinetio, no hyper | 365,159 | 5.8 ms | 5.36 µs |
+| 2 | 1000 | tokio | 204,668 | 33.4 ms | 9.53 µs |
+| 2 | 1000 | monoio | 222,221 | 7.6 ms | 8.92 µs |
+| 3 | 64 | kinetio RingStream | 224,687 | 0.6 ms | 11.30 µs |
+| 3 | 64 | kinetio PollStream | 179,731 | 0.6 ms | 12.56 µs |
+| 3 | 64 | kinetio, no hyper | 218,235 | 0.6 ms | 10.09 µs |
+| 3 | 64 | tokio | **228,111** | 0.6 ms | 10.82 µs |
+| 3 | 64 | monoio | 150,405 | 0.9 ms | **8.34 µs** |
+| 3 | 1000 | kinetio RingStream | **228,643** | 6.5 ms | **10.42 µs** |
+| 3 | 1000 | kinetio PollStream | 201,982 | 8.1 ms | 12.46 µs |
+| 3 | 1000 | kinetio, no hyper | 176,168 | 8.2 ms | 13.89 µs |
+| 3 | 1000 | tokio | 206,738 | 7.7 ms | 11.56 µs |
+| 3 | 1000 | monoio | 88,976 | 16.8 ms | 13.18 µs |
+
+`RingStream` beats `PollStream` in five of the six rows, by 13–28%. With 2
+server cores it serves 2.1x Tokio's requests at 64 connections and 1.5x at
+1000, with half and two thirds of Tokio's CPU per request. It reaches what
+kinetio's own API does without hyper, so the adapter is no longer what
+limits these rows; the kernel's TCP stack is.
+
+Two rows are not wins, and both are within this VM's noise. With 1 core and
+1000 connections the table has `RingStream` 12% behind `PollStream`, but
+the table ran its servers one after the other, and throughput on this VM
+drifts by more than that between runs. Seven runs of just these two,
+alternating (`ONLY=kinetio-ring` and `ONLY=hyper-kinetio`), gave medians of
+89,550 for `RingStream` and 66,805 for `PollStream`, with single runs from
+54,000 to 109,000. A profile of either shows why the adapters cannot
+differ much here: over 80% of the server's time is the kernel's TCP stack,
+a third of all time in the wake-up of the client thread over loopback, and
+no kinetio function above 2.5%. With 3 server cores and 64 connections the
+one client core is the limit and every server but Monoio lands within noise
+of the others.
+
+Telling these apart needs a machine with more cores, a real network card
+and the load generator on a second machine.
+
+### On a 15-core machine
+
+The same benchmark on an Apple M5 Pro (5 performance and 10 efficiency
+cores), in a Linux 6.18 VM that sees 15 CPUs, on 2026-12-15 at commit
+263e241. The server gets `n` cores and the load generator the other
+`15 − n`. Medians of 5 runs; every run had 0 errors, and runs differed by a
+few percent.
+
+| server cores | connections | kinetio RingStream | kinetio PollStream | tokio | monoio |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 64 | **453,763** | 372,220 | 376,056 | 350,271 |
+| 1 | 1000 | **428,065** | 238,045 | 343,211 | 331,295 |
+| 2 | 64 | **397,357** | 373,071 | 308,028 | 343,671 |
+| 2 | 1000 | **500,159** | 302,893 | 330,277 | 439,850 |
+| 4 | 64 | **428,165** | 399,888 | 357,923 | 413,128 |
+| 4 | 1000 | **660,754** | 435,845 | 425,203 | 562,444 |
+| 7 | 64 | **1,084,326** | 1,031,028 | 475,330 | 793,624 |
+| 7 | 1000 | **1,954,386** | 1,853,762 | 756,900 | 1,748,415 |
+
+`RingStream` leads in every row: 1.2–2.6x Tokio's requests and 1.04–1.37x
+Monoio's. At 1000 connections on 2 cores its p99 is 2.4 ms against Tokio's
+18.5 ms. Before `flush` stopped waiting for the send's completion (which
+woke each task a second time per response), Monoio led by 9–15% at 1000
+connections on 2 and 4 cores; that change alone gave `RingStream` 27–43%
+there.
+
+Compare within a core count only. The VM does not say which of its CPUs are
+performance cores and which are efficiency cores, and throughput is flat
+from 1 to 4 server cores and then jumps at 7, which is the placement of
+threads on the two kinds of core and not the runtimes. kinetio's own API
+without hyper reaches 1.50 million requests/s at 64 connections on 7 cores
+against 1.08 million through hyper, so on many cores with few connections
+hyper is now the larger cost.
+
+### Running it on real hardware
+
+On the server, with the load generator on a second machine on the same
+network (so the client's cores and the loopback wake-ups are out of the
+picture):
+
+```sh
+cd bench && cargo build --release
+# One of: hyper-kinetio-ring, hyper-kinetio, hyper-tokio, hyper-monoio.
+# The last argument is the number of server cores. Stops when stdin closes.
+sleep infinity | BIND=0.0.0.0:8080 ./target/release/kinetio-bench serve hyper-kinetio-ring "$(nproc)"
+```
+
+On the client, any HTTP/1.1 keep-alive load generator, for example
+`wrk -t16 -c1000 -d30s http://SERVER:8080/`. Run each server at least five
+times, alternating between them, and compare medians.

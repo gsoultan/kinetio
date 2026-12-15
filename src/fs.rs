@@ -199,8 +199,11 @@ impl OpenOptions {
             .create_new(self.create_new)
             .custom_flags(sys::FILE_FLAG_OVERLAPPED)
             .open(path)?;
+        let fd = file.into_raw_handle() as isize as i32;
+        // Known to be a file, so closing it skips `closesocket`.
+        sys::handles::set(fd, sys::handles::FILE);
         Ok(File {
-            fd: file.into_raw_handle() as isize as i32,
+            fd,
             append: self.append,
         })
     }
@@ -404,7 +407,9 @@ impl FromRawHandle for File {
 #[cfg(windows)]
 impl IntoRawHandle for File {
     fn into_raw_handle(mut self) -> RawHandle {
-        std::mem::replace(&mut self.fd, -1) as isize as RawHandle
+        let fd = std::mem::replace(&mut self.fd, -1);
+        sys::handles::forget(fd);
+        fd as isize as RawHandle
     }
 }
 
@@ -413,10 +418,9 @@ impl IntoRawHandle for File {
 #[cfg(windows)]
 impl From<std::fs::File> for File {
     fn from(f: std::fs::File) -> Self {
-        File {
-            fd: f.into_raw_handle() as isize as i32,
-            append: false,
-        }
+        let fd = f.into_raw_handle() as isize as i32;
+        sys::handles::set(fd, sys::handles::FILE);
+        File { fd, append: false }
     }
 }
 
