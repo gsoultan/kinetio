@@ -81,8 +81,48 @@ where
     }
 }
 
+/// The same service on tachyon: its own HTTP/2, gRPC framing and protobuf
+/// codec, on kinetio.
+mod tachyon_greeter {
+    use tachyon::grpc::{Call, GrpcService, Status};
+
+    #[derive(tachyon::protobuf::Message, Default)]
+    pub struct HelloRequest {
+        #[proto(1)]
+        pub name: String,
+    }
+
+    #[derive(tachyon::protobuf::Message, Default)]
+    pub struct HelloReply {
+        #[proto(1)]
+        pub message: String,
+    }
+
+    pub struct Greeter;
+
+    impl GrpcService for Greeter {
+        const NAME: &'static str = "helloworld.Greeter";
+
+        async fn call(&self, method: &str, call: Call<'_>) -> Result<(), Status> {
+            match method {
+                "SayHello" => {
+                    call.unary(async |req: HelloRequest| {
+                        let mut message = String::with_capacity(6 + req.name.len());
+                        message.push_str("Hello ");
+                        message.push_str(&req.name);
+                        Ok(HelloReply { message })
+                    })
+                    .await
+                }
+                _ => Err(Status::unimplemented("")),
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Server {
+    Tachyon,
     Kinetio,
     KinetioEpoll,
     TonicTokio,
@@ -92,11 +132,22 @@ enum Server {
 impl Server {
     fn name(self) -> &'static str {
         match self {
+            Server::Tachyon => "tachyon on kinetio (io_uring)",
             Server::Kinetio => "kinetio (io_uring) + hyper h2",
             Server::KinetioEpoll => "kinetio (epoll) + hyper h2",
             Server::TonicTokio => "tokio + tonic transport::Server",
             Server::HyperTokio => "tokio + hyper h2",
         }
+    }
+}
+
+/// A kinetio runtime builder; `SPIN_US` overrides how long an idle core
+/// polls before sleeping (`SPIN_US=0` for CPU figures free of polling).
+fn kinetio_builder() -> kinetio::Builder {
+    let b = kinetio::Builder::new();
+    match std::env::var("SPIN_US").ok().and_then(|v| v.parse().ok()) {
+        Some(us) => b.spin(Duration::from_micros(us)),
+        None => b,
     }
 }
 
@@ -107,12 +158,29 @@ fn serve(kind: Server, listener: std::net::TcpListener, stop: Arc<AtomicBool>) -
     let c0 = cpu_time(RUSAGE_THREAD);
     let a0 = allocs();
     match kind {
+        Server::Tachyon => {
+            let rt = kinetio_builder().build().unwrap();
+            rt.block_on(async move {
+                let shutdown = tachyon::Shutdown::new();
+                let server = kinetio::spawn(tachyon::serve_on(
+                    kinetio::net::TcpListener::from(listener),
+                    tachyon::grpc::Routes::new().add_service(tachyon_greeter::Greeter),
+                    tachyon::Config::default(),
+                    Some(shutdown.clone()),
+                ));
+                while !stop.load(Ordering::Relaxed) {
+                    kinetio::time::sleep(Duration::from_millis(20)).await;
+                }
+                shutdown.shutdown();
+                let _ = server.await;
+            });
+        }
         Server::Kinetio | Server::KinetioEpoll => {
             let driver = match kind {
                 Server::KinetioEpoll => kinetio::DriverKind::Epoll,
                 _ => kinetio::DriverKind::IoUring,
             };
-            let rt = kinetio::Builder::new().driver(driver).build().unwrap();
+            let rt = kinetio_builder().driver(driver).build().unwrap();
             rt.block_on(async move {
                 let l = kinetio::net::TcpListener::from(listener);
                 let accept = kinetio::spawn(async move {
@@ -321,6 +389,7 @@ pub fn bench_grpc(quick: bool) {
     );
     println!("|---|---:|---:|---:|---:|---:|---:|");
     for kind in [
+        Server::Tachyon,
         Server::Kinetio,
         Server::KinetioEpoll,
         Server::TonicTokio,

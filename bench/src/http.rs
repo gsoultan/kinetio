@@ -142,6 +142,47 @@ pub fn serve(kind: &str, workers: usize) {
                 .unwrap();
             });
         }
+        "tachyon" => {
+            // tachyon's HTTP/1.1 server on the same per-core listeners,
+            // through `serve_on`, its building block for a kinetio runtime
+            // managed by the caller.
+            let listeners: Vec<_> = listeners
+                .into_iter()
+                .map(std::sync::Mutex::new)
+                .map(Some)
+                .collect();
+            let listeners = std::sync::Mutex::new(listeners);
+            std::thread::spawn(move || {
+                let mut b = kinetio::Builder::new().workers(workers);
+                if let Some(us) = std::env::var("SPIN_US").ok().and_then(|v| v.parse().ok()) {
+                    b = b.spin(Duration::from_micros(us));
+                }
+                b.run(|i| {
+                    let l = listeners.lock().unwrap()[i]
+                        .take()
+                        .unwrap()
+                        .into_inner()
+                        .unwrap();
+                    async move {
+                        let app = tachyon::Router::new().route(
+                            "/",
+                            tachyon::routing::get(async |_req: tachyon::Request<'_>| {
+                                count(&CORE_REQS);
+                                "Hello, World!"
+                            }),
+                        );
+                        tachyon::serve_on(
+                            kinetio::net::TcpListener::from(l),
+                            app,
+                            tachyon::Config::default(),
+                            None,
+                        )
+                        .await
+                    }
+                })
+                .unwrap();
+            });
+        }
         "tokio" => {
             std::thread::spawn(move || {
                 let rt = if workers == 1 {
@@ -306,6 +347,7 @@ pub fn bench_http(quick: bool) {
             ("hyper-kinetio", "hyper on kinetio"),
             ("hyper-kinetio-ring", "hyper on kinetio (RingStream)"),
             ("hyper-kinetio-raw", "kinetio without hyper"),
+            ("hyper-tachyon", "tachyon on kinetio"),
             ("hyper-tokio", "hyper on tokio"),
             ("hyper-monoio", "hyper on monoio"),
         ] {
