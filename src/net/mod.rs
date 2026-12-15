@@ -6,6 +6,7 @@ mod udp;
 #[cfg(unix)]
 mod unix;
 
+pub(crate) use tcp::RecvCore;
 pub use tcp::{Incoming, RecvStream, TcpListener, TcpStream};
 pub use udp::UdpSocket;
 #[cfg(unix)]

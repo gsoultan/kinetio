@@ -13,22 +13,50 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 
-use super::load::{run_one, Proto, HTTP_BODY};
+use super::load::{run_one, Proto, HTTP_BODY, HTTP_REQ};
 use super::reuseport_listener;
 
 async fn hello(_: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
     Ok(Response::new(Full::new(Bytes::from_static(HTTP_BODY))))
 }
 
+/// With `STATS=1` the kinetio servers count connections and requests per
+/// core and print them to stderr when they stop, to show how evenly the
+/// kernel spread the connections over the listeners.
+static STATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CORE_CONNS: [std::sync::atomic::AtomicU64; 256] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static CORE_REQS: [std::sync::atomic::AtomicU64; 256] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+
+fn count(counters: &[std::sync::atomic::AtomicU64; 256]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if STATS.load(Relaxed) {
+        counters[kinetio::current_core() % 256].fetch_add(1, Relaxed);
+    }
+}
+
+async fn hello_counted(r: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+    count(&CORE_REQS);
+    hello(r).await
+}
+
 /// Child process: serve hyper on `workers` cores until stdin closes.
 pub fn serve(kind: &str, workers: usize) {
-    let first = reuseport_listener("127.0.0.1:0".parse().unwrap());
+    // `BIND=0.0.0.0:8080` serves on a fixed address, for a load generator
+    // on another machine (see docs/BENCHMARKS.md).
+    let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:0".into());
+    let first = reuseport_listener(bind.parse().expect("BIND must be ip:port"));
     let addr = first.local_addr().unwrap();
     let mut listeners = vec![first];
     for _ in 1..workers {
         listeners.push(reuseport_listener(addr));
     }
     let cpus = kinetio::sys::allowed_cpus();
+    STATS.store(
+        std::env::var_os("STATS").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     match kind {
         "kinetio" => {
             let listeners: Vec<_> = listeners
@@ -56,11 +84,55 @@ pub fn serve(kind: &str, workers: usize) {
                                 continue;
                             };
                             let _ = s.set_nodelay(true);
+                            count(&CORE_CONNS);
                             kinetio::spawn(async move {
                                 let _ = http1::Builder::new()
                                     .serve_connection(
                                         kinetio::io::PollStream::new(s),
-                                        service_fn(hello),
+                                        service_fn(hello_counted),
+                                    )
+                                    .await;
+                            });
+                        }
+                    }
+                })
+                .unwrap();
+            });
+        }
+        "kinetio-ring" => {
+            let listeners: Vec<_> = listeners
+                .into_iter()
+                .map(std::sync::Mutex::new)
+                .map(Some)
+                .collect();
+            let listeners = std::sync::Mutex::new(listeners);
+            std::thread::spawn(move || {
+                let mut b = kinetio::Builder::new()
+                    .workers(workers)
+                    .buffer_ring(1024, 4096);
+                // `SPIN_US` overrides how long idle cores poll (for tuning).
+                if let Some(us) = std::env::var("SPIN_US").ok().and_then(|v| v.parse().ok()) {
+                    b = b.spin(Duration::from_micros(us));
+                }
+                b.run(|i| {
+                    let l = listeners.lock().unwrap()[i]
+                        .take()
+                        .unwrap()
+                        .into_inner()
+                        .unwrap();
+                    async move {
+                        let l = kinetio::net::TcpListener::from(l);
+                        loop {
+                            let Ok((s, _)) = l.accept().await else {
+                                continue;
+                            };
+                            let _ = s.set_nodelay(true);
+                            count(&CORE_CONNS);
+                            kinetio::spawn(async move {
+                                let _ = http1::Builder::new()
+                                    .serve_connection(
+                                        kinetio::io::RingStream::new(s).unwrap(),
+                                        service_fn(hello_counted),
                                     )
                                     .await;
                             });
@@ -120,6 +192,44 @@ pub fn serve(kind: &str, workers: usize) {
                 });
             });
         }
+        "kinetio-raw" => {
+            let listeners: Vec<_> = listeners
+                .into_iter()
+                .map(std::sync::Mutex::new)
+                .map(Some)
+                .collect();
+            let listeners = std::sync::Mutex::new(listeners);
+            std::thread::spawn(move || {
+                kinetio::Builder::new().workers(workers).buffer_ring(1024, 4096).run(|i| {
+                    let l = listeners.lock().unwrap()[i].take().unwrap().into_inner().unwrap();
+                    async move {
+                        let l = kinetio::net::TcpListener::from(l);
+                        loop {
+                            let Ok((s, _)) = l.accept().await else { continue };
+                            let _ = s.set_nodelay(true);
+                            kinetio::spawn(async move {
+                                const REQ_LEN: usize = HTTP_REQ.len();
+                                const RESP: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 13\r\ndate: Tue, 15 Dec 2026 06:00:00 GMT\r\n\r\nHello, World!";
+                                let mut rs = s.recv_stream().unwrap();
+                                // Not an HTTP parser: the load generator sends one
+                                // fixed request at a time, so count its bytes.
+                                let mut pending = 0;
+                                while let Some(Ok(b)) = rs.next().await {
+                                    pending += b.len();
+                                    drop(b);
+                                    while pending >= REQ_LEN {
+                                        pending -= REQ_LEN;
+                                        if s.write_all(RESP).await.0.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }).unwrap();
+            });
+        }
         "monoio" => {
             // One pinned thread per core, each with its own runtime and
             // SO_REUSEPORT listener, served through Monoio's poll-io
@@ -162,6 +272,16 @@ pub fn serve(kind: &str, workers: usize) {
     std::io::stdout().flush().unwrap();
     let mut sink = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut sink);
+    if STATS.load(std::sync::atomic::Ordering::Relaxed) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for i in 0..workers {
+            eprintln!(
+                "{kind} core {i}: {} connections, {} requests",
+                CORE_CONNS[i].load(Relaxed),
+                CORE_REQS[i].load(Relaxed)
+            );
+        }
+    }
     // The server threads never return; leaving ends the process.
     std::process::exit(0);
 }
@@ -172,6 +292,8 @@ pub fn bench_http(quick: bool) {
         .ok()
         .and_then(|w| w.parse().ok())
         .unwrap_or(1);
+    // `ONLY=kinetio-ring` runs a single row.
+    let only = std::env::var("ONLY").ok();
     let conns_list: Vec<usize> = match std::env::var("CONNS") {
         Ok(c) => c.split(',').map(|c| c.parse().unwrap()).collect(),
         Err(_) => vec![64, 1000],
@@ -182,9 +304,14 @@ pub fn bench_http(quick: bool) {
         println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
         for (rt, name) in [
             ("hyper-kinetio", "hyper on kinetio"),
+            ("hyper-kinetio-ring", "hyper on kinetio (RingStream)"),
+            ("hyper-kinetio-raw", "kinetio without hyper"),
             ("hyper-tokio", "hyper on tokio"),
             ("hyper-monoio", "hyper on monoio"),
         ] {
+            if only.as_deref().is_some_and(|o| !rt.ends_with(o)) {
+                continue;
+            }
             let r = run_one(rt, workers, conns, dur, Proto::Http);
             println!(
                 "| {name} | {:.0} | {:.0} µs | {:.0} µs | {:.2} µs | {:.0}% | {:.1} KiB | {:.1} MiB | {} |",

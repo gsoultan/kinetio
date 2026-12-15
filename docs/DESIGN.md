@@ -211,6 +211,19 @@ per call holds the closure, result and waker.
      waiting, and senders wait for room in a queue touched only when the
      ring is full. Both work across cores.
 3. **Phase 3: ecosystem.**
+   * Batched ecosystem I/O. Done: `io::RingStream` has `PollStream`'s
+     interface but goes through the io_uring queue. Reads come from the
+     core's buffer ring through one multishot receive per connection, and
+     are copied into the caller's slice. Writes are copied into one of two
+     per-connection buffers that swap roles, and go out as one send
+     request with `MSG_WAITALL`, which the kernel finishes by itself, so
+     `flush` does not wait for it and a response costs its task no second
+     wake-up (an error surfaces on the next write). Every connection that became ready in a
+     loop turn is served by the same `io_uring_enter`, where `PollStream`
+     makes a `recv` and a `send` call per request. The price is the two
+     write buffers per connection and one copy each way. Where a receive's
+     data starts in a shared (incrementally consumed) buffer is worked out
+     when the completion is reaped, because tasks run in any order.
    * Ecosystem I/O. Done: `io::PollStream` gives any kinetio stream socket
      `poll_read`/`poll_write` on borrowed slices. It calls `recv`/`send`
      directly and, only when the socket is not ready, waits on an io_uring

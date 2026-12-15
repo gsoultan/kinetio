@@ -498,11 +498,18 @@ pub const FILE_SKIP_SET_EVENT_ON_HANDLE: u8 = 2;
 /// `std::os::windows::fs::OpenOptionsExt::custom_flags`.
 pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
-/// Close a socket or any other handle. Sockets must go through
-/// `closesocket`; anything else answers `WSAENOTSOCK` and is closed as a
-/// handle.
+/// Close a socket or any other handle. A handle known to be a file is
+/// closed with `CloseHandle`. Anything else goes to `closesocket` first
+/// (sockets must), which refuses a non-socket with `WSAENOTSOCK`, and is
+/// then closed as a handle.
 pub fn close(fd: i32) {
-    handles::forget(fd);
+    if handles::forget(fd) & handles::FILE != 0 {
+        close_handle(handle(fd));
+        return;
+    }
+    // `closesocket` crashes rather than fail if Winsock was never started
+    // (a program that only opened files).
+    wsa_init();
     // SAFETY: `fd` is a handle the caller owns; a non-socket is refused
     // without being touched and then closed with `CloseHandle`.
     unsafe {
@@ -579,6 +586,8 @@ pub mod handles {
     pub const ASYNC: u8 = 2;
     /// A file opened for synchronous I/O: operations run on the caller.
     pub const SYNC: u8 = 3;
+    /// Flag beside the mode: the handle is a file, not a socket.
+    pub const FILE: u8 = 0x10;
 
     const CHUNK: usize = 4096;
     const CHUNKS: usize = 1024;
@@ -616,8 +625,9 @@ pub mod handles {
         Some(unsafe { &*p.add(o) })
     }
 
+    /// The handle's mode, without the [`FILE`] flag.
     pub fn get(fd: i32) -> u8 {
-        entry(fd, false).map_or(UNKNOWN, |e| e.load(Relaxed))
+        entry(fd, false).map_or(UNKNOWN, |e| e.load(Relaxed)) & !FILE
     }
 
     pub fn set(fd: i32, mode: u8) {
@@ -626,10 +636,10 @@ pub mod handles {
         }
     }
 
-    pub fn forget(fd: i32) {
-        if let Some(e) = entry(fd, false) {
-            e.store(UNKNOWN, Relaxed);
-        }
+    /// Clear the entry (the handle is closed or given away) and return
+    /// what it held, flag included.
+    pub fn forget(fd: i32) -> u8 {
+        entry(fd, false).map_or(UNKNOWN, |e| e.swap(UNKNOWN, Relaxed))
     }
 }
 
@@ -643,7 +653,7 @@ pub fn attach(fd: i32, port: HANDLE, socket: bool) -> u8 {
     }
     let h = handle(fd);
     if !socket && is_synchronous(h) {
-        handles::set(fd, handles::SYNC);
+        handles::set(fd, handles::SYNC | handles::FILE);
         return handles::SYNC;
     }
     if socket {
@@ -662,7 +672,7 @@ pub fn attach(fd: i32, port: HANDLE, socket: bool) -> u8 {
     } else {
         handles::ASYNC
     };
-    handles::set(fd, mode);
+    handles::set(fd, if socket { mode } else { mode | handles::FILE });
     mode
 }
 
@@ -891,6 +901,9 @@ pub const IPPROTO_IPV6: usize = 41;
 pub const TCP_NODELAY: usize = 1;
 pub const IPV6_V6ONLY: usize = 27;
 pub const MSG_NOSIGNAL: u32 = 0;
+/// Only io_uring acts on it for sends (it keeps sending until all is
+/// taken); a partial send is resent by the caller anyway, so it is not set.
+pub const MSG_WAITALL: u32 = 0;
 pub const MSG_DONTWAIT: u32 = 0;
 pub const SHUT_RD: usize = 0;
 pub const SHUT_WR: usize = 1;

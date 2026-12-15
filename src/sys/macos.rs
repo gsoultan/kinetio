@@ -427,6 +427,9 @@ pub const IPV6_V6ONLY: usize = 27;
 /// `SO_NOSIGPIPE` set instead.
 pub const MSG_NOSIGNAL: u32 = 0;
 pub const MSG_DONTWAIT: u32 = 0x80;
+/// Only io_uring acts on it for sends (it keeps sending until all is
+/// taken); a partial send is resent by the caller anyway, so it is not set.
+pub const MSG_WAITALL: u32 = 0;
 pub const MSG_PEEK: u32 = 0x2;
 pub const SHUT_RD: usize = 0;
 pub const SHUT_WR: usize = 1;
