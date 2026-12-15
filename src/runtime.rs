@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::buf::FixedPool;
 use crate::driver::{Driver, DriverKind};
@@ -98,6 +98,10 @@ pub(crate) struct Core {
     spawned: Cell<u64>,
     freed: Cell<u64>,
     hooks: Hooks,
+    /// Longest time to poll for work before sleeping, in ns; 0 disables.
+    spin_max: u32,
+    /// Running estimate of how long this core stays idle, in ns.
+    idle_gap_ns: Cell<u32>,
 }
 
 thread_local! {
@@ -239,6 +243,9 @@ impl Core {
             spawned: Cell::new(0),
             freed: Cell::new(0),
             hooks: builder.hooks.clone(),
+            spin_max: builder.spin.as_nanos().min(u32::MAX as u128) as u32,
+            // Start at the limit: no polling until a short gap is seen.
+            idle_gap_ns: Cell::new(builder.spin.as_nanos().min(u32::MAX as u128) as u32),
         }))
     }
 
@@ -359,18 +366,97 @@ impl Core {
             self.shared.sleeping.store(false, Relaxed);
             self.driver.borrow_mut().poll()
         } else {
-            if let Some(h) = &self.hooks.park {
-                h();
+            let spun = self.spin_max != 0 && self.spin(timeout);
+            if spun {
+                self.shared.sleeping.store(false, Relaxed);
+                Ok(())
+            } else {
+                if let Some(h) = &self.hooks.park {
+                    h();
+                }
+                let t0 = (self.spin_max != 0).then(Instant::now);
+                // (When we spun first, the gap is the spin plus this sleep;
+                // counting only the sleep is close enough and keeps a busy
+                // core polling.)
+                let r = self.driver.borrow_mut().park(timeout);
+                self.shared.sleeping.store(false, Relaxed);
+                if let Some(t0) = t0 {
+                    self.note_idle(t0.elapsed());
+                }
+                if let Some(h) = &self.hooks.unpark {
+                    h();
+                }
+                r
             }
-            let r = self.driver.borrow_mut().park(timeout);
-            self.shared.sleeping.store(false, Relaxed);
-            if let Some(h) = &self.hooks.unpark {
-                h();
-            }
-            r
         };
         r.unwrap_or_else(|e| panic!("io_uring error: {e}"));
         self.fire_timers();
+    }
+
+    /// Before sleeping, poll for work for about as long as this core's
+    /// recent idle gaps, if they were short. Returns whether work arrived.
+    ///
+    /// Waking a sleeping thread costs the waker a few microseconds (an
+    /// inter-processor interrupt, and a VM exit on virtual machines), which
+    /// under a steady stream of requests is more than the work itself.
+    /// When gaps are longer than the limit this does nothing, so an idle
+    /// or lightly loaded core still sleeps at once and burns no CPU.
+    fn spin(&self, timeout: Option<Duration>) -> bool {
+        let gap = self.idle_gap_ns.get();
+        if gap >= self.spin_max {
+            return false;
+        }
+        let mut budget = self.spin_max;
+        if let Some(t) = timeout {
+            budget = budget.min(t.as_nanos().min(u32::MAX as u128) as u32);
+        }
+        let t0 = Instant::now();
+        loop {
+            for _ in 0..16 {
+                // Cheap when idle: with io_uring this reads two ring
+                // counters and a flag, and enters the kernel only if it has
+                // task work or completions for us.
+                let r = self.driver.borrow_mut().poll_now();
+                r.unwrap_or_else(|e| panic!("io_uring error: {e}"));
+                if !self.queue.is_empty()
+                    || !self.shared.remote.is_empty()
+                    || self.shared.main_woken.load(Acquire)
+                    || self.injector.len() > 0
+                {
+                    self.note_idle(t0.elapsed());
+                    return true;
+                }
+                std::hint::spin_loop();
+            }
+            let spent = t0.elapsed();
+            if spent.as_nanos() >= budget as u128 {
+                // Nothing came; we are about to sleep. A waker may have
+                // cleared `sleeping` while we polled (`unpark` does, e.g.
+                // for an injected task another core then took), and then
+                // later wakers would not write the eventfd. Set it again and
+                // look once more, as the plain park path does.
+                self.shared.sleeping.store(true, SeqCst);
+                if !self.queue.is_empty()
+                    || !self.shared.remote.is_empty()
+                    || self.shared.main_woken.load(SeqCst)
+                    || self.injector.len() > 0
+                {
+                    return true;
+                }
+                // The sleep that follows adds the rest of the gap to the
+                // estimate.
+                return false;
+            }
+        }
+    }
+
+    /// Fold one idle spell into the running estimate of idle gaps.
+    #[inline]
+    fn note_idle(&self, d: Duration) {
+        let ns = d.as_nanos().min(u32::MAX as u128) as u32;
+        let old = self.idle_gap_ns.get();
+        self.idle_gap_ns
+            .set(((old as u64 * 3 + ns as u64) / 4) as u32);
     }
 
     fn block_on<F: Future>(&self, future: F) -> F::Output {
@@ -505,6 +591,7 @@ pub struct Builder {
     buffer_ring: Option<(usize, usize)>,
     cpus: Option<Vec<usize>>,
     hooks: Hooks,
+    spin: Duration,
 }
 
 impl Default for Builder {
@@ -529,7 +616,19 @@ impl Builder {
             buffer_ring: None,
             cpus: None,
             hooks: Hooks::default(),
+            spin: Duration::from_micros(50),
         }
+    }
+
+    /// How long an idle core may poll for new work before it sleeps in the
+    /// kernel. Defaults to 50 µs. The core only polls when its recent idle
+    /// gaps were shorter than this, and for about twice their length, so a
+    /// quiet core sleeps at once; under a steady stream of requests this
+    /// saves the cost of waking it for each one. `Duration::ZERO` turns it
+    /// off, for the lowest CPU use at the price of throughput.
+    pub fn spin(mut self, max: Duration) -> Self {
+        self.spin = max;
+        self
     }
 
     /// Run the cores of [`Builder::run`] on these CPUs, one core per CPU in
