@@ -132,6 +132,30 @@ kinetio::Builder::new().run(|core| async move {
 })?;
 ```
 
+### UDP on several cores
+
+`UdpSocket::bind_reuseport` gives every core its own socket on one port,
+like `TcpListener::bind_reuseport`; the kernel then picks a socket by
+hashing the sender. `net::UdpGroup` goes further: it binds one socket per
+core and attaches a small BPF program that hands each datagram to the
+socket of the core running on the CPU that received it, so a datagram
+stays on one CPU from the NIC's interrupt to the reply.
+
+```rust
+let builder = kinetio::Builder::new();
+let group = kinetio::net::UdpGroup::bind("0.0.0.0:9000", &builder.core_cpus())?;
+builder.run(|core| {
+    let socket = group.take(core).unwrap();
+    async move { /* recv_from / send_to on this core's socket */ }
+})?;
+```
+
+With clients on the server's CPUs (as with a NIC that spreads its queues
+over them), a 4-core UDP echo serves about 1.0–1.1M requests/s with a
+`UdpGroup` against 0.23–0.27M with hashed `SO_REUSEPORT` sockets, and
+0.24–0.25M for Tokio
+([numbers](docs/BENCHMARKS.md#udp-on-one-port-shared-by-several-cores)).
+
 ## Status
 
 Phase 1 of the [design](docs/DESIGN.md): executor, io_uring driver, timers,

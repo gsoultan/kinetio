@@ -39,6 +39,7 @@ mod grpc;
 mod http;
 mod iofeat;
 mod load;
+mod udpmulti;
 mod uneven;
 
 // ---------------------------------------------------------------------------
@@ -1291,6 +1292,9 @@ fn main() {
     }
     if matches!(which, "udp" | "all") {
         bench_udp(quick);
+    }
+    if matches!(which, "udpmulti" | "all") {
+        udpmulti::bench_udp_multi(quick);
     }
     if matches!(which, "chan" | "all") {
         chan::bench_chan(quick);
