@@ -13,7 +13,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 
-use super::load::{run_one, Proto, HTTP_BODY};
+use super::load::{run_one, Proto, HTTP_BODY, HTTP_REQ};
 use super::reuseport_listener;
 
 async fn hello(_: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
@@ -60,6 +60,48 @@ pub fn serve(kind: &str, workers: usize) {
                                 let _ = http1::Builder::new()
                                     .serve_connection(
                                         kinetio::io::PollStream::new(s),
+                                        service_fn(hello),
+                                    )
+                                    .await;
+                            });
+                        }
+                    }
+                })
+                .unwrap();
+            });
+        }
+        "kinetio-ring" => {
+            let listeners: Vec<_> = listeners
+                .into_iter()
+                .map(std::sync::Mutex::new)
+                .map(Some)
+                .collect();
+            let listeners = std::sync::Mutex::new(listeners);
+            std::thread::spawn(move || {
+                let mut b = kinetio::Builder::new()
+                    .workers(workers)
+                    .buffer_ring(1024, 4096);
+                // `SPIN_US` overrides how long idle cores poll (for tuning).
+                if let Some(us) = std::env::var("SPIN_US").ok().and_then(|v| v.parse().ok()) {
+                    b = b.spin(Duration::from_micros(us));
+                }
+                b.run(|i| {
+                    let l = listeners.lock().unwrap()[i]
+                        .take()
+                        .unwrap()
+                        .into_inner()
+                        .unwrap();
+                    async move {
+                        let l = kinetio::net::TcpListener::from(l);
+                        loop {
+                            let Ok((s, _)) = l.accept().await else {
+                                continue;
+                            };
+                            let _ = s.set_nodelay(true);
+                            kinetio::spawn(async move {
+                                let _ = http1::Builder::new()
+                                    .serve_connection(
+                                        kinetio::io::RingStream::new(s).unwrap(),
                                         service_fn(hello),
                                     )
                                     .await;
@@ -118,6 +160,44 @@ pub fn serve(kind: &str, workers: usize) {
                         let _ = t.await;
                     }
                 });
+            });
+        }
+        "kinetio-raw" => {
+            let listeners: Vec<_> = listeners
+                .into_iter()
+                .map(std::sync::Mutex::new)
+                .map(Some)
+                .collect();
+            let listeners = std::sync::Mutex::new(listeners);
+            std::thread::spawn(move || {
+                kinetio::Builder::new().workers(workers).buffer_ring(1024, 4096).run(|i| {
+                    let l = listeners.lock().unwrap()[i].take().unwrap().into_inner().unwrap();
+                    async move {
+                        let l = kinetio::net::TcpListener::from(l);
+                        loop {
+                            let Ok((s, _)) = l.accept().await else { continue };
+                            let _ = s.set_nodelay(true);
+                            kinetio::spawn(async move {
+                                const REQ_LEN: usize = HTTP_REQ.len();
+                                const RESP: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 13\r\ndate: Tue, 15 Dec 2026 06:00:00 GMT\r\n\r\nHello, World!";
+                                let mut rs = s.recv_stream().unwrap();
+                                // Not an HTTP parser: the load generator sends one
+                                // fixed request at a time, so count its bytes.
+                                let mut pending = 0;
+                                while let Some(Ok(b)) = rs.next().await {
+                                    pending += b.len();
+                                    drop(b);
+                                    while pending >= REQ_LEN {
+                                        pending -= REQ_LEN;
+                                        if s.write_all(RESP).await.0.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }).unwrap();
             });
         }
         "monoio" => {
@@ -182,6 +262,8 @@ pub fn bench_http(quick: bool) {
         println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
         for (rt, name) in [
             ("hyper-kinetio", "hyper on kinetio"),
+            ("hyper-kinetio-ring", "hyper on kinetio (RingStream)"),
+            ("hyper-kinetio-raw", "kinetio without hyper"),
             ("hyper-tokio", "hyper on tokio"),
             ("hyper-monoio", "hyper on monoio"),
         ] {

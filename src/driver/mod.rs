@@ -396,7 +396,19 @@ impl Driver {
                 };
                 match &mut slot.state {
                     SlotState::Multi { waker, queue, done } => {
-                        queue.push_back((cqe.res, cqe.flags, NO_OFF));
+                        // Work out where the data starts now, in completion
+                        // order: with incremental buffers several receives
+                        // share one buffer, and their tasks may run in any
+                        // order.
+                        let placed = match pool {
+                            Some(p) if cqe.flags & IORING_CQE_F_BUFFER != 0 => p.place(
+                                (cqe.flags >> IORING_CQE_BUFFER_SHIFT) as u16,
+                                cqe.res.max(0) as u32,
+                                cqe.flags & IORING_CQE_F_BUF_MORE != 0,
+                            ),
+                            _ => NO_OFF,
+                        };
+                        queue.push_back((cqe.res, cqe.flags, placed));
                         if cqe.flags & IORING_CQE_F_MORE == 0 {
                             *done = true;
                         }
@@ -406,7 +418,7 @@ impl Driver {
                         return;
                     }
                     SlotState::MultiOrphan => {
-                        release_item(pool, slot.result_is_fd, cqe.res, cqe.flags);
+                        release_item(pool, slot.result_is_fd, cqe.res, cqe.flags, NO_OFF);
                         if cqe.flags & IORING_CQE_F_MORE == 0 {
                             slot.state = SlotState::Free { next: *free };
                             *free = ud as u32;
@@ -632,7 +644,7 @@ impl Driver {
 
 /// Release whatever a result that nobody will read holds: an accepted fd,
 /// or a provided buffer.
-fn release_item(pool: Option<&BufPool>, result_is_fd: bool, res: i32, flags: u32) {
+fn release_item(pool: Option<&BufPool>, result_is_fd: bool, res: i32, flags: u32, placed: u32) {
     if res >= 0 && result_is_fd {
         sys::close(res);
     }
@@ -642,7 +654,7 @@ fn release_item(pool: Option<&BufPool>, result_is_fd: bool, res: i32, flags: u32
             // Account for it in CQE order, so the kernel's incremental
             // offsets stay in step with ours; the data itself is dropped.
             let more = flags & IORING_CQE_F_BUF_MORE != 0;
-            p.consume(bid, res.max(0) as u32, more, NO_OFF);
+            p.consume(bid, res.max(0) as u32, more, placed);
             p.release(bid);
         }
     }
@@ -731,8 +743,8 @@ impl Drop for MultiOp {
             else {
                 unreachable!("multishot slot in invalid state")
             };
-            for (res, flags, _) in queue {
-                release_item(pool.as_deref(), fd, res, flags);
+            for (res, flags, placed) in queue {
+                release_item(pool.as_deref(), fd, res, flags, placed);
             }
             if done {
                 d.free_slot(idx);

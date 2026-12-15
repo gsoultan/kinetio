@@ -44,6 +44,9 @@ pub(crate) struct BufPool {
     incremental: bool,
     /// User-space mode: the buffer receives are currently packed into.
     cur: Cell<u16>,
+    /// Kernel mode: buffers the kernel has used up and we have not given
+    /// back yet.
+    out: Cell<u32>,
 }
 
 #[derive(Default)]
@@ -107,6 +110,7 @@ impl BufPool {
             bufs: (0..count).map(|_| BufState::default()).collect(),
             incremental,
             cur: Cell::new(NO_BUF),
+            out: Cell::new(0),
         };
         if registered {
             for bid in 0..count as u16 {
@@ -215,25 +219,56 @@ impl BufPool {
         self.incremental
     }
 
-    /// Record a receive of `len` bytes into buffer `bid` and return where
-    /// its data starts: `placed` if the driver chose the spot itself
-    /// (user-space packing), otherwise worked out from the kernel's
-    /// incremental consumption. `more`: the buffer takes further receives.
-    /// The caller now holds a reference, dropped with [`release`].
-    ///
-    /// [`release`]: Self::release
+    /// Kernel mode: where a receive of `len` bytes into buffer `bid`
+    /// starts. Must be called once per completion that carries a buffer, in
+    /// completion order: with incremental consumption the kernel appends
+    /// each receive to the buffer, and this keeps the matching count.
+    /// `more`: the kernel will put further receives into the buffer.
     #[inline]
-    pub(crate) fn consume(&self, bid: u16, len: u32, more: bool, placed: u32) -> u32 {
-        let b = &self.bufs[bid as usize];
-        let start = if placed != crate::driver::NO_OFF {
-            placed
-        } else if self.incremental && self.ring.is_some() {
+    pub(crate) fn place(&self, bid: u16, len: u32, more: bool) -> u32 {
+        if self.ring.is_none() {
+            return 0;
+        }
+        if !more {
+            self.out.set(self.out.get() + 1);
+        }
+        if self.incremental {
+            let b = &self.bufs[bid as usize];
             let start = b.off.get();
             b.off.set(start + len);
             start
         } else {
             0
+        }
+    }
+
+    /// Whether no buffer is free: in kernel mode as far as the completions
+    /// seen so far tell.
+    pub(crate) fn exhausted(&self) -> bool {
+        if self.ring.is_some() {
+            return self.out.get() as usize >= self.bufs.len();
+        }
+        let cur = self.cur.get();
+        let room = cur != NO_BUF
+            && self.size as u32 - self.bufs[cur as usize].off.get() >= self.min_room();
+        !room && self.free.borrow().is_empty()
+    }
+
+    /// Record a receive of `len` bytes into buffer `bid` and return where
+    /// its data starts: `placed` if it was worked out already (by
+    /// [`place`](Self::place) or user-space packing), otherwise now.
+    /// `more`: the buffer takes further receives. The caller now holds a
+    /// reference, dropped with [`release`].
+    ///
+    /// [`release`]: Self::release
+    #[inline]
+    pub(crate) fn consume(&self, bid: u16, len: u32, more: bool, placed: u32) -> u32 {
+        let start = if placed != crate::driver::NO_OFF {
+            placed
+        } else {
+            self.place(bid, len, more)
         };
+        let b = &self.bufs[bid as usize];
         b.refs.set(b.refs.get() + 1);
         if !more {
             b.done.set(true);
@@ -261,6 +296,7 @@ impl BufPool {
         b.refs.set(0);
         b.done.set(false);
         if self.ring.is_some() {
+            self.out.set(self.out.get().saturating_sub(1));
             self.push_ring(bid);
             self.publish();
         } else {
