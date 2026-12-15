@@ -101,6 +101,36 @@ readiness every 16 ticks. The backend allocates nothing per operation: the
 waiter lists run through the existing slot slab, and the fd table grows
 only when a higher fd number appears.
 
+On macOS the same backend runs on kqueue (`EV_CLEAR` read and write
+filters, registered once per fd), with an `EVFILT_USER` event on the core's
+kqueue as the wakeup. macOS has no stable system call interface, so
+`src/sys/macos.rs` declares the few `libSystem` functions it needs with
+`extern "C"`; Linux keeps its raw system calls.
+
+`iocp.rs` is the Windows backend, built on I/O completion ports, which like
+io_uring report finished operations rather than readiness. Each SQE becomes
+an overlapped call whose `OVERLAPPED` lives in the operation's slot:
+`WSARecv`/`WSASend`, `WSARecvFrom`/`WSASendTo`, `AcceptEx`, `ConnectEx`, and
+`ReadFile`/`WriteFile` at an offset. Handles are tied to the port with
+`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`, so an operation that can finish at
+once completes inline, with no packet. A dropped operation is cancelled with
+`CancelIoEx`, and its slot and buffer are released only when the cancelled
+packet arrives, as on io_uring. `POLL_ADD` (used by `io::PollStream`) and
+the wait before a receive into the buffer pool are AFD polls, the request
+Winsock's own `select` makes, completed through the same port. A handle can
+be tied to only one port, so packets for an operation another core started
+on it are posted on to that core's port. A core parks in
+`GetQueuedCompletionStatusEx` (up to 256 completions per call) and is woken
+with `PostQueuedCompletionStatus`; a short park timeout is a
+high-resolution waitable timer tied to the port with
+`NtAssociateWaitCompletionPacket`, as Go's runtime does. Everything is declared by hand in
+`src/sys/windows.rs` with `raw-dylib` linking, so there are no dependencies
+and no import libraries.
+
+Windows 11 also has IoRing, an io_uring-like submission queue. It covers
+only file reads and writes (no sockets), so it would not help a network
+runtime; it may be worth adding later for `kinetio::fs`.
+
 ### Buffers (`src/buf.rs`)
 
 `IoBuf`/`IoBufMut` describe memory with a stable address (`Vec<u8>`,
@@ -249,8 +279,24 @@ per call holds the closure, result and waker.
 
 ## Known limits
 
-* Linux only, x86_64 or aarch64. io_uring needs 5.11+
-  (`IORING_FEAT_EXT_ARG`); otherwise the epoll backend is used.
+* Linux (x86_64 or aarch64), macOS and Windows. io_uring needs Linux 5.11+
+  (`IORING_FEAT_EXT_ARG`); otherwise the epoll backend is used. macOS uses
+  kqueue and Windows uses I/O completion ports, with no other choice.
+* Unix sockets (`UnixStream`, `UnixListener`, `UnixDatagram`) and the
+  Unix-only metadata fields (`mode`, `uid`, `ino`, ...) do not exist on
+  Windows. `TcpListener::bind_reuseport` returns `Unsupported` on Windows,
+  which cannot spread one port's connections over several sockets: accept
+  on one core and hand connections to others with `spawn_on`.
+* macOS does not let a program pin a thread to a CPU, so `Builder::pin_cores`
+  has no effect there and `topology` reports no current CPU.
+* On Windows a parked core waits up to 100 ms on a high-resolution
+  waitable timer (Windows 10 1803 and later), whose expiry is posted to the
+  completion port, so short timers fire on time instead of on the next
+  15.6 ms system tick. Longer waits, and older Windows, use the port's own
+  timeout and are rounded up to that tick.
+* Registered buffers (`FixedBuf`), multishot accept and receive, and
+  zero-copy send are io_uring features; elsewhere they fall back to the
+  plain operations with the same results.
 * On the epoll backend each fd's registration is cached per core. An fd
   taken out with `into_raw_fd` and closed elsewhere can leave a stale entry
   if its number is reused on that core.

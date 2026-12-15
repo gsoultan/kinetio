@@ -10,9 +10,9 @@
 //!   core, so hyper (and axum, through `hyper-util`) can serve on kinetio.
 
 #[cfg(any(feature = "tokio-io", feature = "hyper"))]
-use std::io;
+use crate::sys::AsRawSource;
 #[cfg(any(feature = "tokio-io", feature = "hyper"))]
-use std::os::fd::AsRawFd;
+use std::io;
 #[cfg(any(feature = "tokio-io", feature = "hyper"))]
 use std::pin::Pin;
 #[cfg(any(feature = "tokio-io", feature = "hyper"))]
@@ -22,7 +22,7 @@ use std::task::{Context, Poll};
 use crate::io::{PollStream, RingStream};
 
 #[cfg(feature = "tokio-io")]
-impl<S: AsRawFd> tokio::io::AsyncRead for PollStream<S> {
+impl<S: AsRawSource> tokio::io::AsyncRead for PollStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -41,7 +41,7 @@ impl<S: AsRawFd> tokio::io::AsyncRead for PollStream<S> {
 }
 
 #[cfg(feature = "tokio-io")]
-impl<S: AsRawFd> tokio::io::AsyncWrite for PollStream<S> {
+impl<S: AsRawSource> tokio::io::AsyncWrite for PollStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -72,7 +72,7 @@ impl<S: AsRawFd> tokio::io::AsyncWrite for PollStream<S> {
 }
 
 #[cfg(feature = "hyper")]
-impl<S: AsRawFd> hyper::rt::Read for PollStream<S> {
+impl<S: AsRawSource> hyper::rt::Read for PollStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -89,7 +89,7 @@ impl<S: AsRawFd> hyper::rt::Read for PollStream<S> {
 }
 
 #[cfg(feature = "hyper")]
-impl<S: AsRawFd> hyper::rt::Write for PollStream<S> {
+impl<S: AsRawSource> hyper::rt::Write for PollStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -120,7 +120,7 @@ impl<S: AsRawFd> hyper::rt::Write for PollStream<S> {
 }
 
 #[cfg(feature = "tokio-io")]
-impl<S: AsRawFd> tokio::io::AsyncRead for RingStream<S> {
+impl<S: AsRawSource> tokio::io::AsyncRead for RingStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -139,7 +139,7 @@ impl<S: AsRawFd> tokio::io::AsyncRead for RingStream<S> {
 }
 
 #[cfg(feature = "tokio-io")]
-impl<S: AsRawFd> tokio::io::AsyncWrite for RingStream<S> {
+impl<S: AsRawSource> tokio::io::AsyncWrite for RingStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -170,7 +170,7 @@ impl<S: AsRawFd> tokio::io::AsyncWrite for RingStream<S> {
 }
 
 #[cfg(feature = "hyper")]
-impl<S: AsRawFd> hyper::rt::Read for RingStream<S> {
+impl<S: AsRawSource> hyper::rt::Read for RingStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -187,7 +187,7 @@ impl<S: AsRawFd> hyper::rt::Read for RingStream<S> {
 }
 
 #[cfg(feature = "hyper")]
-impl<S: AsRawFd> hyper::rt::Write for RingStream<S> {
+impl<S: AsRawSource> hyper::rt::Write for RingStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

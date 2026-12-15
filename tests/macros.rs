@@ -14,7 +14,7 @@ async fn multi_core_test() {
 
 #[kinetio::test]
 async fn result_return() -> std::io::Result<()> {
-    let (a, b) = kinetio::net::UnixStream::pair()?;
-    drop((a, b));
+    let s = kinetio::net::UdpSocket::bind("127.0.0.1:0")?;
+    drop(s);
     Ok(())
 }
