@@ -22,10 +22,15 @@ use crate::atomic_waker::AtomicWaker;
 
 /// The value is stored.
 const VALUE: usize = 1;
-/// The sender is gone (after sending or without sending).
+/// The sender is done touching the block (after sending or without
+/// sending). Set last, so the receiver frees the block only once the sender
+/// cannot use it any more.
 const TX_GONE: usize = 2;
 /// The receiver is gone.
 const RX_GONE: usize = 4;
+/// The sender was dropped without sending: no value will come. Set before
+/// the sender wakes the receiver, while the sender still uses the block.
+const CLOSED: usize = 8;
 
 struct Inner<T> {
     state: AtomicUsize,
@@ -83,20 +88,25 @@ impl<T> Sender<T> {
             return Err(value);
         }
         unsafe { (*inner.value.get()).write(value) };
-        let prev = inner.state.fetch_or(VALUE | TX_GONE, AcqRel);
+        let prev = inner.state.fetch_or(VALUE, AcqRel);
         let ptr = self.inner;
         std::mem::forget(self);
         if prev & RX_GONE != 0 {
-            // The receiver left while we wrote: take the value back.
+            // The receiver left while we wrote: take the value back. It is
+            // gone, so nothing else touches the block.
             unsafe {
                 let v = (*inner.value.get()).assume_init_read();
-                // Clear VALUE so release does not drop it a second time.
                 inner.state.fetch_and(!VALUE, Relaxed);
-                release(ptr, prev & !VALUE, TX_GONE);
+                let prev = inner.state.fetch_or(TX_GONE, AcqRel);
+                release(ptr, prev, TX_GONE);
                 return Err(v);
             }
         }
+        // Wake first: until TX_GONE is set the receiver will not free the
+        // block, even if it takes the value and is dropped meanwhile.
         inner.waker.wake();
+        let prev = inner.state.fetch_or(TX_GONE, AcqRel);
+        unsafe { release(ptr, prev, TX_GONE) };
         Ok(())
     }
 
@@ -109,10 +119,12 @@ impl<T> Sender<T> {
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
         let inner = unsafe { self.inner.as_ref() };
-        let prev = inner.state.fetch_or(TX_GONE, AcqRel);
+        let prev = inner.state.fetch_or(CLOSED, AcqRel);
         if prev & RX_GONE == 0 {
             inner.waker.wake();
         }
+        // Only now may the receiver free the block.
+        let prev = inner.state.fetch_or(TX_GONE, AcqRel);
         unsafe { release(self.inner, prev, TX_GONE) };
     }
 }
@@ -147,7 +159,7 @@ impl<T> Receiver<T> {
             inner.state.fetch_and(!VALUE, Relaxed);
             return Ok(Some(unsafe { (*inner.value.get()).assume_init_read() }));
         }
-        if state & TX_GONE != 0 {
+        if state & CLOSED != 0 {
             return Err(RecvError);
         }
         Ok(None)

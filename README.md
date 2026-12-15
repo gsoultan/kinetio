@@ -132,6 +132,10 @@ Phase 3 adds the ecosystem: hyper and axum run on kinetio through
 `kinetio::stats()`, thread and park hooks, and `kinetio::topology` (NUMA
 nodes, `Builder::cpus`) help with monitoring and placement.
 
+Every change is tested on x86_64 and aarch64, on both drivers, with
+randomised cross-thread stress tests, and under AddressSanitizer and
+ThreadSanitizer (see [docs/DESIGN.md](docs/DESIGN.md#testing-and-correctness)).
+
 Requires Linux 5.11+ for io_uring (x86_64 or aarch64). Where io_uring is
 missing or blocked (older kernels, Docker's default seccomp profile) the
 runtime falls back to epoll automatically. Pick one explicitly with

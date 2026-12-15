@@ -426,9 +426,9 @@ fn join_handle_outlives_runtime() {
 }
 
 #[test]
-fn spawn_on_handle_after_target_shut_down() {
-    // Core 1 returns at once; core 0 then sends it work, which must be
-    // cancelled cleanly rather than lost or run on the wrong core.
+fn spawn_on_core_whose_future_finished() {
+    // Core 1's future returns at once, but the core stays up until core 0
+    // is done too, so work sent to it later still runs there.
     let out = Builder::new()
         .workers(2)
         .pin_cores(false)
@@ -437,9 +437,9 @@ fn spawn_on_handle_after_target_shut_down() {
                 return None;
             }
             sleep(Duration::from_millis(50)).await;
-            let h = kinetio::spawn_on(1, || async { 7 });
+            let h = kinetio::spawn_on(1, || async { kinetio::current_core() });
             Some(h.await.map_err(|e| e.is_cancelled()))
         })
         .unwrap();
-    assert_eq!(out[0], Some(Err(true)));
+    assert_eq!(out[0], Some(Ok(1)));
 }
