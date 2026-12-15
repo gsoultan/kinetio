@@ -601,6 +601,40 @@ of the others.
 Telling these apart needs a machine with more cores, a real network card
 and the load generator on a second machine.
 
+### On a 15-core machine
+
+The same benchmark on an Apple M5 Pro (5 performance and 10 efficiency
+cores), in a Linux 6.18 VM that sees 15 CPUs, on 2026-12-15 at commit
+263e241. The server gets `n` cores and the load generator the other
+`15 − n`. Medians of 5 runs; every run had 0 errors, and runs differed by a
+few percent.
+
+| server cores | connections | kinetio RingStream | kinetio PollStream | tokio | monoio |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 64 | **453,763** | 372,220 | 376,056 | 350,271 |
+| 1 | 1000 | **428,065** | 238,045 | 343,211 | 331,295 |
+| 2 | 64 | **397,357** | 373,071 | 308,028 | 343,671 |
+| 2 | 1000 | **500,159** | 302,893 | 330,277 | 439,850 |
+| 4 | 64 | **428,165** | 399,888 | 357,923 | 413,128 |
+| 4 | 1000 | **660,754** | 435,845 | 425,203 | 562,444 |
+| 7 | 64 | **1,084,326** | 1,031,028 | 475,330 | 793,624 |
+| 7 | 1000 | **1,954,386** | 1,853,762 | 756,900 | 1,748,415 |
+
+`RingStream` leads in every row: 1.2–2.6x Tokio's requests and 1.04–1.37x
+Monoio's. At 1000 connections on 2 cores its p99 is 2.4 ms against Tokio's
+18.5 ms. Before `flush` stopped waiting for the send's completion (which
+woke each task a second time per response), Monoio led by 9–15% at 1000
+connections on 2 and 4 cores; that change alone gave `RingStream` 27–43%
+there.
+
+Compare within a core count only. The VM does not say which of its CPUs are
+performance cores and which are efficiency cores, and throughput is flat
+from 1 to 4 server cores and then jumps at 7, which is the placement of
+threads on the two kinds of core and not the runtimes. kinetio's own API
+without hyper reaches 1.50 million requests/s at 64 connections on 7 cores
+against 1.08 million through hyper, so on many cores with few connections
+hyper is now the larger cost.
+
 ### Running it on real hardware
 
 On the server, with the load generator on a second machine on the same
