@@ -431,7 +431,7 @@ impl Driver {
             }
             SlotState::MultiOrphan => {
                 let fd = slot.result_is_fd;
-                super::release_item(pool.as_deref(), fd, res, flags);
+                super::release_item(pool.as_deref(), fd, res, flags, off);
                 self.free_slot(idx);
                 return;
             }
@@ -444,7 +444,7 @@ impl Driver {
                 }
             }
             SlotState::Orphan { .. } => {
-                super::release_item(pool.as_deref(), slot.result_is_fd, res, flags);
+                super::release_item(pool.as_deref(), slot.result_is_fd, res, flags, off);
                 self.free_slot(idx);
             }
             other => slot.state = other,
