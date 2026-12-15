@@ -617,9 +617,11 @@ fn socket_setup(fd: i32, flags: usize) -> io::Result<i32> {
         if flags & SOCK_CLOEXEC != 0 {
             set_cloexec(fd)?;
         }
-        if flags & SOCK_NONBLOCK != 0 {
-            set_nonblocking(fd)?;
-        }
+        // Always non-blocking, whatever was asked: the kqueue backend and
+        // `io::PollStream` must never wait in a call, and on macOS
+        // `MSG_DONTWAIT` is not a reliable substitute for a non-blocking
+        // socket.
+        set_nonblocking(fd)?;
         // Unix datagram and stream sockets support it as well as TCP.
         setsockopt_int(fd, SOL_SOCKET, SO_NOSIGPIPE, 1)
     })();
