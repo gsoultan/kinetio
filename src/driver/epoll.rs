@@ -411,6 +411,22 @@ impl Driver {
                         }
                         r
                     }
+                    // A zero-length receive waits for data, as on io_uring.
+                    // macOS would return 0 at once, which reads as end of
+                    // stream, so peek at one byte to see whether any is
+                    // there (or the stream has ended).
+                    IORING_OP_RECV if s.len == 0 => {
+                        let mut byte = 0u8;
+                        match sys::raw_recv(
+                            fd,
+                            &mut byte,
+                            1,
+                            s.op_flags | sys::MSG_DONTWAIT | sys::MSG_PEEK,
+                        ) {
+                            r if r >= 0 => 0,
+                            r => r,
+                        }
+                    }
                     IORING_OP_RECV => sys::raw_recv(
                         fd,
                         s.addr as *mut u8,

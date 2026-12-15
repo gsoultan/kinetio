@@ -35,6 +35,10 @@ use crate::BufResult;
 #[derive(Debug)]
 pub struct File {
     fd: i32,
+    /// Opened in append mode: every write goes to the end, whatever
+    /// position it names (as Linux does for `O_APPEND`; macOS would honour
+    /// the position).
+    append: bool,
 }
 
 impl Drop for File {
@@ -168,6 +172,7 @@ impl OpenOptions {
         let (c, _) = op.await;
         Ok(File {
             fd: c.result()? as i32,
+            append: self.append,
         })
     }
 
@@ -196,6 +201,7 @@ impl OpenOptions {
             .open(path)?;
         Ok(File {
             fd: file.into_raw_handle() as isize as i32,
+            append: self.append,
         })
     }
 }
@@ -260,6 +266,8 @@ impl File {
 
     async fn write_from<B: IoBuf>(&self, buf: B, from: usize, pos: u64) -> BufResult<usize, B> {
         let fd = self.fd;
+        // -1: at the current position, which append mode keeps at the end.
+        let pos = if self.append { u64::MAX } else { pos };
         let op = Op::submit(buf, |buf, _| {
             // SAFETY: callers pass `from <= bytes_init`, so the pointer stays within (or one
             // past) the buffer.
@@ -352,7 +360,7 @@ impl AsRawFd for File {
 #[cfg(unix)]
 impl FromRawFd for File {
     unsafe fn from_raw_fd(fd: RawFd) -> Self {
-        File { fd }
+        File { fd, append: false }
     }
 }
 
@@ -368,6 +376,7 @@ impl From<std::fs::File> for File {
     fn from(f: std::fs::File) -> Self {
         File {
             fd: f.into_raw_fd(),
+            append: false,
         }
     }
 }
@@ -387,6 +396,7 @@ impl FromRawHandle for File {
     unsafe fn from_raw_handle(handle: RawHandle) -> Self {
         File {
             fd: handle as isize as i32,
+            append: false,
         }
     }
 }
@@ -405,6 +415,7 @@ impl From<std::fs::File> for File {
     fn from(f: std::fs::File) -> Self {
         File {
             fd: f.into_raw_handle() as isize as i32,
+            append: false,
         }
     }
 }

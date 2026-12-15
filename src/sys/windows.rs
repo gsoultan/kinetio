@@ -230,6 +230,20 @@ extern "system" {
         system: *mut usize,
     ) -> BOOL;
     fn GetCurrentProcessorNumber() -> u32;
+    fn CreateWaitableTimerExW(
+        attrs: *const c_void,
+        name: *const u16,
+        flags: u32,
+        access: u32,
+    ) -> HANDLE;
+    fn SetWaitableTimer(
+        timer: HANDLE,
+        due: *const i64,
+        period: i32,
+        routine: *const c_void,
+        arg: *const c_void,
+        resume: BOOL,
+    ) -> BOOL;
     fn GetNumaProcessorNode(processor: u8, node: *mut u8) -> BOOL;
     fn GetThreadTimes(
         thread: HANDLE,
@@ -383,6 +397,22 @@ extern "system" {
         iosb: *mut IO_STATUS_BLOCK,
     ) -> NTSTATUS;
     fn RtlNtStatusToDosError(status: NTSTATUS) -> u32;
+    fn NtCreateWaitCompletionPacket(
+        handle: *mut HANDLE,
+        access: u32,
+        attrs: *const OBJECT_ATTRIBUTES,
+    ) -> NTSTATUS;
+    fn NtAssociateWaitCompletionPacket(
+        packet: HANDLE,
+        port: HANDLE,
+        target: HANDLE,
+        key: *mut c_void,
+        apc_context: *mut c_void,
+        status: NTSTATUS,
+        information: usize,
+        already_signaled: *mut u8,
+    ) -> NTSTATUS;
+    fn NtCancelWaitCompletionPacket(packet: HANDLE, remove_signaled: u8) -> NTSTATUS;
     fn NtQueryInformationFile(
         handle: HANDLE,
         iosb: *mut IO_STATUS_BLOCK,
@@ -1237,4 +1267,90 @@ pub fn connect_ex(fd: i32) -> io::Result<ConnectExFn> {
     }
     // SAFETY: `f` is the non-null `ConnectEx` pointer Winsock returned.
     Ok(unsafe { std::mem::transmute::<usize, ConnectExFn>(f) })
+}
+
+// ---------------------------------------------------------------------------
+// High-resolution park timeouts
+// ---------------------------------------------------------------------------
+
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x2;
+const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+const GENERIC_ALL: u32 = 0x1000_0000;
+
+/// A timeout for `GetQueuedCompletionStatusEx` finer than the system timer
+/// tick (15.6 ms by default): a high-resolution waitable timer whose
+/// expiry is delivered to the completion port as a wakeup packet (key
+/// [`WAKE_KEY`], no `OVERLAPPED`), so the port can be waited on with no
+/// timeout of its own. Needs Windows 10 1803 or later; `new` returns `None`
+/// before that and the caller falls back to the port's own timeout.
+pub struct HiResTimer {
+    timer: HANDLE,
+    packet: HANDLE,
+}
+
+impl HiResTimer {
+    pub fn new() -> Option<HiResTimer> {
+        // SAFETY: plain object creation with no attributes or names.
+        unsafe {
+            let timer = CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            );
+            if timer.is_null() {
+                return None;
+            }
+            let mut packet: HANDLE = std::ptr::null_mut();
+            if NtCreateWaitCompletionPacket(&mut packet, GENERIC_ALL, std::ptr::null()) < 0 {
+                CloseHandle(timer);
+                return None;
+            }
+            Some(HiResTimer { timer, packet })
+        }
+    }
+
+    /// Post a wakeup to `port` after `after`. Returns false if that could
+    /// not be arranged.
+    pub fn arm(&self, port: HANDLE, after: std::time::Duration) -> bool {
+        // Negative: relative, in 100 ns units. At least one unit.
+        let due = -((after.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64);
+        // SAFETY: both handles are ours and live; `due` is a live local.
+        unsafe {
+            if SetWaitableTimer(self.timer, &due, 0, std::ptr::null(), std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            let mut signaled = 0u8;
+            NtAssociateWaitCompletionPacket(
+                self.packet,
+                port,
+                self.timer,
+                WAKE_KEY as *mut c_void,
+                std::ptr::null_mut(),
+                0,
+                0,
+                &mut signaled,
+            ) >= 0
+        }
+    }
+
+    /// Withdraw the wakeup, whether it is still waiting or already queued
+    /// on the port, so the next `arm` starts clean.
+    pub fn disarm(&self) {
+        // SAFETY: the packet handle is ours and live.
+        unsafe {
+            NtCancelWaitCompletionPacket(self.packet, 1);
+        }
+    }
+}
+
+impl Drop for HiResTimer {
+    fn drop(&mut self) {
+        self.disarm();
+        // SAFETY: both handles are ours and closed once.
+        unsafe {
+            CloseHandle(self.packet);
+            CloseHandle(self.timer);
+        }
+    }
 }
