@@ -7,20 +7,48 @@
 //!
 //! Submissions are only queued here; the executor flushes them in one
 //! `io_uring_enter` per scheduler tick, or when it goes to sleep.
+//!
+//! Where io_uring is unavailable (old kernels, or sandboxes such as Docker's
+//! default seccomp profile that block it) the same operations run on an
+//! epoll backend instead: see [`epoll`]. Operations are still described as
+//! SQEs, so the rest of the runtime does not know which backend it is on.
 
+pub(crate) mod epoll;
 pub(crate) mod ring;
 
 use std::any::Any;
 use std::cell::UnsafeCell;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use crate::buf_ring::{BufPool, BGID};
 use crate::sys::{self, uring::*, SockAddrBuf};
+use epoll::Epoll;
 use ring::Ring;
+
+/// Which kernel interface a core uses for I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DriverKind {
+    /// io_uring when the kernel allows it, epoll otherwise. The environment
+    /// variable `KINETIO_DRIVER` (`io_uring` or `epoll`) overrides this.
+    #[default]
+    Auto,
+    /// io_uring only; building a runtime fails without it.
+    IoUring,
+    /// epoll, even where io_uring is available.
+    Epoll,
+}
+
+enum Backend {
+    Uring(Ring),
+    Epoll(Epoll),
+}
 
 const CHUNK: usize = 1024;
 /// CQEs with this user_data carry nothing we wait for.
@@ -28,6 +56,8 @@ const UD_IGNORE: u64 = u64::MAX;
 /// The internal eventfd read used for cross-thread wakeups.
 const UD_EVENTFD: u64 = u64::MAX - 1;
 const NONE: u32 = u32::MAX;
+/// A multishot result whose data offset the buffer pool works out itself.
+pub(crate) const NO_OFF: u32 = u32::MAX;
 
 enum SlotState {
     Free {
@@ -45,20 +75,67 @@ enum SlotState {
     Orphan {
         _keep: Option<Box<dyn Any>>,
     },
+    /// A multishot request: every CQE is queued until the owner reads it.
+    Multi {
+        waker: Option<Waker>,
+        /// `(res, flags, data offset)`; the offset is [`NO_OFF`] unless the
+        /// driver placed the data itself (epoll's emulated buffers).
+        queue: VecDeque<(i32, u32, u32)>,
+        done: bool,
+    },
+    /// A multishot request whose owner went away. Results that carry
+    /// resources (fds, buffers) are released as they arrive; the slot is
+    /// freed by the final CQE.
+    MultiOrphan,
 }
 
 pub(crate) struct Slot {
     state: SlotState,
-    /// Scratch memory with a stable address for the kernel to read or write.
-    pub(crate) addr: UnsafeCell<SockAddrBuf>,
-    pub(crate) addrlen: UnsafeCell<u32>,
+    /// Memory with a stable address for the kernel to read or write
+    /// (socket addresses for accept and connect). Created the first time a
+    /// slot needs it and kept across reuse, so slots that never accept or
+    /// connect stay small and steady state allocates nothing.
+    scratch: Option<Box<Scratch>>,
     /// The op returns a new fd (accept). If it completes after its future
     /// was dropped, close that fd instead of leaking it.
     pub(crate) result_is_fd: bool,
+    /// epoll backend: the operation to (re)attempt when the fd is ready.
+    sqe: io_uring_sqe,
+    /// epoll backend: a non-blocking connect is in progress.
+    connecting: bool,
+    /// epoll backend: next slot waiting on the same fd and direction.
+    next_waiter: u32,
+}
+
+pub(crate) struct Scratch {
+    pub(crate) addr: UnsafeCell<SockAddrBuf>,
+    pub(crate) addrlen: UnsafeCell<u32>,
+    /// For `sendmsg`/`recvmsg`: the header and its one iovec.
+    pub(crate) msg: UnsafeCell<crate::sys::msghdr>,
+    pub(crate) iov: UnsafeCell<crate::sys::iovec>,
+}
+
+impl Slot {
+    /// This slot's scratch memory, created on first use.
+    pub(crate) fn scratch(&mut self) -> &Scratch {
+        self.scratch.get_or_insert_with(|| {
+            Box::new(Scratch {
+                addr: UnsafeCell::new(SockAddrBuf::zeroed()),
+                addrlen: UnsafeCell::new(0),
+                msg: UnsafeCell::new(crate::sys::msghdr::zeroed()),
+                iov: UnsafeCell::new(crate::sys::iovec {
+                    iov_base: std::ptr::null_mut(),
+                    iov_len: 0,
+                }),
+            })
+        })
+    }
 }
 
 pub(crate) struct Driver {
-    ring: Ring,
+    backend: Backend,
+    /// Provided buffers. Declared after `backend` so the ring closes first.
+    pool: Option<Rc<BufPool>>,
     chunks: Vec<Box<[Slot]>>,
     free: u32,
     in_flight: usize,
@@ -72,10 +149,23 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
-    pub(crate) fn new(entries: u32, eventfd: i32) -> io::Result<Driver> {
-        let ring = Ring::new(entries)?;
+    pub(crate) fn new(entries: u32, eventfd: i32, kind: DriverKind) -> io::Result<Driver> {
+        let kind = match (kind, std::env::var("KINETIO_DRIVER").as_deref()) {
+            (DriverKind::Auto, Ok("epoll")) => DriverKind::Epoll,
+            (DriverKind::Auto, Ok("io_uring" | "iouring" | "uring")) => DriverKind::IoUring,
+            (k, _) => k,
+        };
+        let backend = match kind {
+            DriverKind::IoUring => Backend::Uring(Ring::new(entries)?),
+            DriverKind::Epoll => Backend::Epoll(Epoll::new(eventfd)?),
+            DriverKind::Auto => match Ring::new(entries) {
+                Ok(r) => Backend::Uring(r),
+                Err(_) => Backend::Epoll(Epoll::new(eventfd)?),
+            },
+        };
         let mut d = Driver {
-            ring,
+            backend,
+            pool: None,
             chunks: Vec::with_capacity(64),
             free: NONE,
             in_flight: 0,
@@ -105,9 +195,11 @@ impl Driver {
                         self.free
                     },
                 },
-                addr: UnsafeCell::new(SockAddrBuf::zeroed()),
-                addrlen: UnsafeCell::new(0),
+                scratch: None,
                 result_is_fd: false,
+                sqe: io_uring_sqe::new(0, -1),
+                connecting: false,
+                next_waiter: NONE,
             })
             .collect();
         self.chunks.push(chunk);
@@ -137,6 +229,7 @@ impl Driver {
         };
         slot.state = SlotState::Pending { waker: None };
         slot.result_is_fd = false;
+        slot.connecting = false;
         self.free = next;
         self.in_flight += 1;
         idx
@@ -150,40 +243,86 @@ impl Driver {
         self.in_flight -= 1;
     }
 
-    /// Queue an SQE, flushing the ring first if it is full.
+    /// Queue an SQE, flushing the ring first if it is full. On the epoll
+    /// backend the operation is attempted right away instead.
     #[inline]
     pub(crate) fn push(&mut self, sqe: &io_uring_sqe) {
-        while !self.ring.push(sqe) {
-            self.flush_full();
+        match &mut self.backend {
+            Backend::Uring(ring) => {
+                if !ring.push(sqe) {
+                    self.flush_full(sqe);
+                }
+            }
+            Backend::Epoll(_) => self.epoll_submit(sqe),
         }
     }
 
     #[cold]
-    fn flush_full(&mut self) {
-        if let Err(e) = self.ring.submit() {
-            panic!("io_uring submit failed: {e}");
+    fn flush_full(&mut self, sqe: &io_uring_sqe) {
+        loop {
+            let Backend::Uring(ring) = &mut self.backend else {
+                unreachable!()
+            };
+            if let Err(e) = ring.submit() {
+                panic!("io_uring submit failed: {e}");
+            }
+            self.reap();
+            let Backend::Uring(ring) = &mut self.backend else {
+                unreachable!()
+            };
+            if ring.push(sqe) {
+                return;
+            }
         }
-        self.reap();
+    }
+
+    /// Submit what is queued right now (used for cancellations).
+    fn submit_now(&mut self) {
+        if let Backend::Uring(ring) = &mut self.backend {
+            let _ = ring.submit();
+        }
     }
 
     /// Flush submissions and collect completions without blocking.
     #[inline]
     pub(crate) fn poll(&mut self) -> io::Result<()> {
-        self.ring.submit()?;
-        self.reap();
+        match &mut self.backend {
+            Backend::Uring(ring) => {
+                ring.submit()?;
+                self.reap();
+            }
+            Backend::Epoll(ep) => {
+                if ep.should_poll() {
+                    self.epoll_wait(Some(Duration::ZERO))?;
+                }
+            }
+        }
         Ok(())
     }
 
     /// Flush submissions and sleep until an event or the timeout.
     pub(crate) fn park(&mut self, timeout: Option<Duration>) -> io::Result<()> {
-        self.arm_eventfd();
-        if timeout == Some(Duration::ZERO) || self.ring.has_completions() {
-            self.ring.submit()?;
-        } else {
-            self.parks += 1;
-            self.ring.submit_and_wait(timeout)?;
+        match &mut self.backend {
+            Backend::Uring(_) => {
+                self.arm_eventfd();
+                let Backend::Uring(ring) = &mut self.backend else {
+                    unreachable!()
+                };
+                if timeout == Some(Duration::ZERO) || ring.has_completions() {
+                    ring.submit()?;
+                } else {
+                    self.parks += 1;
+                    ring.submit_and_wait(timeout)?;
+                }
+                self.reap();
+            }
+            Backend::Epoll(_) => {
+                if timeout != Some(Duration::ZERO) {
+                    self.parks += 1;
+                }
+                self.epoll_wait(timeout)?;
+            }
         }
-        self.reap();
         Ok(())
     }
 
@@ -201,14 +340,18 @@ impl Driver {
 
     /// Drain the completion ring, waking the tasks that wait on each op.
     pub(crate) fn reap(&mut self) -> usize {
+        let Backend::Uring(ring) = &mut self.backend else {
+            return 0;
+        };
         // Split borrows: the closure needs the slab, the loop needs the ring.
         let chunks = &mut self.chunks;
         let free = &mut self.free;
         let in_flight = &mut self.in_flight;
+        let pool = self.pool.as_deref();
         let mut eventfd_fired = false;
         let mut total = 0;
         loop {
-            let n = self.ring.reap(|cqe| {
+            let n = ring.reap(|cqe| {
                 let ud = cqe.user_data;
                 if ud >= UD_EVENTFD {
                     if ud == UD_EVENTFD {
@@ -222,6 +365,28 @@ impl Driver {
                         .get_unchecked_mut(i / CHUNK)
                         .get_unchecked_mut(i % CHUNK)
                 };
+                match &mut slot.state {
+                    SlotState::Multi { waker, queue, done } => {
+                        queue.push_back((cqe.res, cqe.flags, NO_OFF));
+                        if cqe.flags & IORING_CQE_F_MORE == 0 {
+                            *done = true;
+                        }
+                        if let Some(w) = waker.take() {
+                            w.wake();
+                        }
+                        return;
+                    }
+                    SlotState::MultiOrphan => {
+                        release_item(pool, slot.result_is_fd, cqe.res, cqe.flags);
+                        if cqe.flags & IORING_CQE_F_MORE == 0 {
+                            slot.state = SlotState::Free { next: *free };
+                            *free = ud as u32;
+                            *in_flight -= 1;
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
                 match std::mem::replace(
                     &mut slot.state,
                     SlotState::Done {
@@ -264,25 +429,67 @@ impl Driver {
     }
 
     pub(crate) fn ring_fd(&self) -> i32 {
-        self.ring.fd()
+        match &self.backend {
+            Backend::Uring(r) => r.fd(),
+            Backend::Epoll(_) => -1,
+        }
+    }
+
+    /// Whether `IORING_OP_POLL_ADD` reports the socket's current state.
+    /// io_uring's does; the epoll emulation reports edges seen since the
+    /// last `EAGAIN`, so callers there must not skip that `EAGAIN`.
+    #[inline]
+    pub(crate) fn level_poll(&self) -> bool {
+        matches!(self.backend, Backend::Uring(_))
+    }
+
+    pub(crate) fn kind_name(&self) -> &'static str {
+        match &self.backend {
+            Backend::Uring(_) => "io_uring",
+            Backend::Epoll(_) => "epoll",
+        }
     }
 
     pub(crate) fn uses_defer_taskrun(&self) -> bool {
-        self.ring.uses_defer_taskrun()
+        match &self.backend {
+            Backend::Uring(r) => r.uses_defer_taskrun(),
+            Backend::Epoll(_) => false,
+        }
     }
 
     pub(crate) unsafe fn register_buffers(&self, iovecs: &[iovec]) -> io::Result<()> {
-        self.ring.register_buffers(iovecs)
+        match &self.backend {
+            Backend::Uring(r) => r.register_buffers(iovecs),
+            Backend::Epoll(_) => Err(io::ErrorKind::Unsupported.into()),
+        }
     }
 
     /// Cancel everything in flight and wait for the kernel to let go of it.
     pub(crate) fn shutdown(&mut self) {
+        if let Backend::Epoll(_) = self.backend {
+            // Nothing is in the kernel's hands: just fail the waiters.
+            for idx in 0..(self.chunks.len() * CHUNK) as u32 {
+                if matches!(
+                    self.slot(idx).state,
+                    SlotState::Pending { .. }
+                        | SlotState::Orphan { .. }
+                        | SlotState::Multi { done: false, .. }
+                        | SlotState::MultiOrphan
+                ) {
+                    self.epoll_cancel(idx);
+                }
+            }
+            return;
+        }
         let mut cancels = Vec::new();
         for (c, chunk) in self.chunks.iter().enumerate() {
             for (i, slot) in chunk.iter().enumerate() {
                 if matches!(
                     slot.state,
-                    SlotState::Pending { .. } | SlotState::Orphan { .. }
+                    SlotState::Pending { .. }
+                        | SlotState::Orphan { .. }
+                        | SlotState::Multi { done: false, .. }
+                        | SlotState::MultiOrphan
                 ) {
                     cancels.push((c * CHUNK + i) as u64);
                 }
@@ -302,13 +509,18 @@ impl Driver {
             let pending = self.chunks.iter().flat_map(|c| c.iter()).any(|s| {
                 matches!(
                     s.state,
-                    SlotState::Pending { .. } | SlotState::Orphan { .. }
+                    SlotState::Pending { .. }
+                        | SlotState::Orphan { .. }
+                        | SlotState::Multi { done: false, .. }
+                        | SlotState::MultiOrphan
                 )
             });
             if (!pending && !self.eventfd_armed) || std::time::Instant::now() >= deadline {
                 break;
             }
-            let _ = self.ring.submit_and_wait(Some(Duration::from_millis(10)));
+            if let Backend::Uring(ring) = &mut self.backend {
+                let _ = ring.submit_and_wait(Some(Duration::from_millis(10)));
+            }
             self.reap();
         }
         if self
@@ -327,6 +539,151 @@ impl Driver {
                 }
             }
         }
+    }
+}
+
+impl Driver {
+    /// Set up the core's provided-buffer pool.
+    pub(crate) fn setup_pool(&mut self, count: usize, size: usize) -> io::Result<()> {
+        let backend = &self.backend;
+        let pool = BufPool::new(count, size, |addr, entries| match backend {
+            // Prefer incremental consumption (6.12+): small messages then
+            // share a buffer instead of taking one each.
+            Backend::Uring(r) => unsafe {
+                r.register_buf_ring(addr, entries, BGID, IOU_PBUF_RING_INC)
+                    .map(|_| true)
+                    .or_else(|_| r.register_buf_ring(addr, entries, BGID, 0).map(|_| false))
+            },
+            Backend::Epoll(_) => Err(io::ErrorKind::Unsupported.into()),
+        })?;
+        self.pool = Some(pool);
+        Ok(())
+    }
+
+    pub(crate) fn pool(&self) -> Option<&Rc<BufPool>> {
+        self.pool.as_ref()
+    }
+
+    pub(crate) fn is_uring(&self) -> bool {
+        matches!(self.backend, Backend::Uring(_))
+    }
+}
+
+/// Release whatever a result that nobody will read holds: an accepted fd,
+/// or a provided buffer.
+fn release_item(pool: Option<&BufPool>, result_is_fd: bool, res: i32, flags: u32) {
+    if res >= 0 && result_is_fd {
+        sys::close(res);
+    }
+    if flags & IORING_CQE_F_BUFFER != 0 {
+        if let Some(p) = pool {
+            let bid = (flags >> IORING_CQE_BUFFER_SHIFT) as u16;
+            // Account for it in CQE order, so the kernel's incremental
+            // offsets stay in step with ours; the data itself is dropped.
+            let more = flags & IORING_CQE_F_BUF_MORE != 0;
+            p.consume(bid, res.max(0) as u32, more, NO_OFF);
+            p.release(bid);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MultiOp: a multishot request
+// ---------------------------------------------------------------------------
+
+/// A multishot request (accept or receive). Yields each CQE's `(res,
+/// flags)` in order; ends after the CQE without `IORING_CQE_F_MORE`.
+pub(crate) struct MultiOp {
+    idx: u32,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl MultiOp {
+    pub(crate) fn submit(
+        result_is_fd: bool,
+        build: impl FnOnce(&mut Slot) -> io_uring_sqe,
+    ) -> MultiOp {
+        crate::runtime::with_driver(|d| {
+            let idx = d.alloc_slot();
+            let slot = d.slot(idx);
+            slot.result_is_fd = result_is_fd;
+            // Allocated on the first result (one allocation per request,
+            // not per message), sized for the usual one or two queued.
+            let queue = VecDeque::new();
+            slot.state = SlotState::Multi {
+                waker: None,
+                queue,
+                done: false,
+            };
+            let mut sqe = build(slot);
+            sqe.user_data = idx as u64;
+            d.push(&sqe);
+            MultiOp {
+                idx,
+                _not_send: PhantomData,
+            }
+        })
+    }
+
+    /// The next result, `None` once the request has ended.
+    pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<(i32, u32, u32)>> {
+        if self.idx == NONE {
+            return Poll::Ready(None);
+        }
+        let idx = self.idx;
+        let r = crate::runtime::with_driver(|d| match &mut d.slot(idx).state {
+            SlotState::Multi { waker, queue, done } => {
+                if let Some(item) = queue.pop_front() {
+                    Poll::Ready(Some(item))
+                } else if *done {
+                    d.free_slot(idx);
+                    Poll::Ready(None)
+                } else {
+                    match waker {
+                        Some(w) if w.will_wake(cx.waker()) => {}
+                        _ => *waker = Some(cx.waker().clone()),
+                    }
+                    Poll::Pending
+                }
+            }
+            _ => unreachable!("multishot slot in invalid state"),
+        });
+        if let Poll::Ready(None) = r {
+            self.idx = NONE;
+        }
+        r
+    }
+}
+
+impl Drop for MultiOp {
+    fn drop(&mut self) {
+        if self.idx == NONE {
+            return;
+        }
+        let idx = self.idx;
+        crate::runtime::try_with_driver(|d| {
+            let pool = d.pool.clone();
+            let slot = d.slot(idx);
+            let fd = slot.result_is_fd;
+            let SlotState::Multi { queue, done, .. } =
+                std::mem::replace(&mut slot.state, SlotState::MultiOrphan)
+            else {
+                unreachable!("multishot slot in invalid state")
+            };
+            for (res, flags, _) in queue {
+                release_item(pool.as_deref(), fd, res, flags);
+            }
+            if done {
+                d.free_slot(idx);
+            } else {
+                let mut sqe = io_uring_sqe::new(IORING_OP_ASYNC_CANCEL, -1);
+                sqe.addr = idx as u64;
+                sqe.user_data = UD_IGNORE;
+                sqe.flags = IOSQE_CQE_SKIP_SUCCESS;
+                d.push(&sqe);
+                d.submit_now();
+            }
+        });
     }
 }
 
@@ -382,9 +739,16 @@ impl<T: 'static> Op<T> {
     }
 
     /// Address of this op's slot scratch space. Slots never move.
+    /// The slot's scratch memory. It stays valid until a later submission
+    /// reuses the slot, so it can be read right after the op completes.
+    pub(crate) fn scratch_ptr(&self) -> *const Scratch {
+        let idx = self.idx;
+        crate::runtime::with_driver(|d| d.slot(idx).scratch() as *const Scratch)
+    }
+
     pub(crate) fn scratch_addr(&self) -> *const SockAddrBuf {
         let idx = self.idx;
-        crate::runtime::with_driver(|d| d.slot(idx).addr.get() as *const SockAddrBuf)
+        crate::runtime::with_driver(|d| d.slot(idx).scratch().addr.get() as *const SockAddrBuf)
     }
 }
 
@@ -455,7 +819,7 @@ impl<T: 'static> Drop for Op<T> {
                     // with a new request on the same socket, the kernel can
                     // leave the new request waiting forever (accept on 6.x).
                     // Cancellation is the cold path, so one syscall is fine.
-                    let _ = d.ring.submit();
+                    d.submit_now();
                 }
             }
         });

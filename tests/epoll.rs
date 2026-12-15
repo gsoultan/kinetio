@@ -1,0 +1,181 @@
+//! The epoll backend, selected explicitly so these run even where io_uring
+//! works. (CI also runs the whole suite with `KINETIO_DRIVER=epoll`.)
+
+use std::time::{Duration, Instant};
+
+use kinetio::net::{TcpListener, TcpStream};
+use kinetio::time::{sleep, timeout};
+use kinetio::{spawn, Builder, DriverKind, Runtime};
+
+fn rt() -> Runtime {
+    let rt = Builder::new().driver(DriverKind::Epoll).build().unwrap();
+    assert_eq!(rt.stats().driver, "epoll");
+    assert_eq!(rt.stats().ring_fd, -1);
+    rt
+}
+
+#[test]
+fn bulk_transfer_waits_for_writable() {
+    // 16 MiB is far beyond the socket buffers, so writes hit EAGAIN and must
+    // be resumed by EPOLLOUT while the reader drains.
+    const TOTAL: usize = 16 << 20;
+    let rt = rt();
+    rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let chunk: Vec<u8> = (0..TOTAL).map(|i| i as u8).collect();
+            let (r, _) = s.write_all(chunk).await;
+            r.unwrap();
+        });
+        let c = TcpStream::connect(addr).await.unwrap();
+        let mut got = 0usize;
+        let mut buf = Vec::with_capacity(64 << 10);
+        loop {
+            let (r, b) = c.read(buf).await;
+            let n = r.unwrap();
+            if n == 0 {
+                break;
+            }
+            for (i, &byte) in b.iter().enumerate() {
+                assert_eq!(byte, (got + i) as u8);
+            }
+            got += n;
+            buf = b;
+            buf.clear();
+            if got % (1 << 20) < n {
+                // Let the writer fill the buffer and block now and then.
+                sleep(Duration::from_millis(1)).await;
+            }
+        }
+        assert_eq!(got, TOTAL);
+        writer.await.unwrap();
+    });
+    assert_eq!(rt.stats().io_in_flight, 0);
+}
+
+#[test]
+fn many_connections_echo() {
+    let rt = rt();
+    rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        spawn(async move {
+            loop {
+                let Ok((s, _)) = listener.accept().await else {
+                    return;
+                };
+                spawn(async move {
+                    let mut buf = Vec::with_capacity(256);
+                    loop {
+                        let (r, b) = s.read(buf).await;
+                        if r.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let (r, b) = s.write_all(b).await;
+                        if r.is_err() {
+                            return;
+                        }
+                        buf = b;
+                        buf.clear();
+                    }
+                });
+            }
+        });
+        let clients: Vec<_> = (0..64u32)
+            .map(|id| {
+                spawn(async move {
+                    let c = TcpStream::connect(addr).await.unwrap();
+                    for i in 0..50u32 {
+                        let msg = format!("{id}:{i}").into_bytes();
+                        let (r, msg) = c.write_all(msg).await;
+                        r.unwrap();
+                        let mut got = Vec::with_capacity(32);
+                        while got.len() < msg.len() {
+                            let (r, g) = c.read(got).await;
+                            assert!(r.unwrap() > 0);
+                            got = g;
+                        }
+                        assert_eq!(got, msg);
+                    }
+                })
+            })
+            .collect();
+        for c in clients {
+            c.await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn cancelled_ops_unlink_cleanly() {
+    let rt = rt();
+    rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        for _ in 0..20 {
+            assert!(timeout(Duration::from_millis(1), listener.accept())
+                .await
+                .is_err());
+        }
+        let addr = listener.local_addr().unwrap();
+        let c = spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (s, _) = listener.accept().await.unwrap();
+        let client = c.await.unwrap();
+        for _ in 0..20 {
+            assert!(
+                timeout(Duration::from_millis(1), s.read(Vec::with_capacity(8)))
+                    .await
+                    .is_err()
+            );
+        }
+        let (r, _) = client.write_all(b"ok".to_vec()).await;
+        r.unwrap();
+        let (r, b) = s.read(Vec::with_capacity(8)).await;
+        assert_eq!(r.unwrap(), 2);
+        assert_eq!(b, b"ok");
+    });
+    assert_eq!(rt.stats().io_in_flight, 0);
+}
+
+#[test]
+fn connect_refused() {
+    let rt = rt();
+    rt.block_on(async {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let err = TcpStream::connect(addr).await.err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+    });
+}
+
+#[test]
+fn idle_sleeps_and_wakes_from_other_threads() {
+    let rt = rt();
+    let cpu0 = kinetio::sys::cpu_time(kinetio::sys::RUSAGE_THREAD);
+    rt.block_on(sleep(Duration::from_millis(100)));
+    let used = kinetio::sys::cpu_time(kinetio::sys::RUSAGE_THREAD) - cpu0;
+    assert!(
+        used < Duration::from_millis(20),
+        "idle epoll core used {used:?}"
+    );
+    rt.block_on(async {
+        let start = Instant::now();
+        kinetio::spawn_blocking(|| std::thread::sleep(Duration::from_millis(20))).await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+    });
+}
+
+#[test]
+fn multi_core_on_epoll() {
+    let out = Builder::new()
+        .driver(DriverKind::Epoll)
+        .workers(2)
+        .run(|core| async move {
+            sleep(Duration::from_millis(5)).await;
+            core
+        })
+        .unwrap();
+    assert_eq!(out, vec![0, 1]);
+}

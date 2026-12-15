@@ -1,0 +1,15 @@
+[package]
+name = "kinetio-macros"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "#[kinetio::main] and #[kinetio::test], written without syn or quote."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/gsoultan/kinetio"
+
+[lib]
+proc-macro = true
+
+# No dependencies: the attribute only rewrites the token stream of an
+# `async fn`, which `proc_macro` alone can do.
+[dependencies]

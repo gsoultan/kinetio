@@ -23,7 +23,7 @@ staying dependency-free, allocation-free on hot paths, and idle-quiet.
             │ remote queue (lock-free MPSC) ◄──── other cores, │
             │                                     blocking pool│
             │ task list (intrusive, for shutdown)              │
-            │ timer heap + entry slab                          │
+            │ timing wheel + entry slab                        │
             │ io_uring ring ── op slab (chunked, stable slots) │
             │ eventfd (armed read on the ring, for wakeups)    │
             └──────────────────────────────────────────────────┘
@@ -76,6 +76,21 @@ closed. Cancels are submitted immediately rather than batched: on Linux 6.x a
 cancel sharing a batch with a new accept on the same listener can leave the
 new accept stuck (`src/driver/ring.rs` has a regression test).
 
+`epoll.rs` is the fallback backend. Operations are still built as SQEs, so
+nothing above the driver changes. Each SQE runs immediately as a
+non-blocking syscall (`recv`/`send` with `MSG_DONTWAIT`, `accept4` with
+`SOCK_NONBLOCK`, non-blocking `connect`). If it would block, its slot is
+linked onto the fd's read or write waiter list. Each fd is added to the
+epoll set once, edge-triggered for both directions, so steady-state I/O
+makes no `epoll_ctl` calls. When epoll reports an fd ready, its waiters
+retry in order until one would block again. Cancellation unlinks the slot
+and completes it with `ECANCELED`. The wakeup eventfd sits in the epoll set
+level-triggered, and parking is a single `epoll_pwait2` (falling back to
+`epoll_pwait`) with the next timer deadline. A busy core checks for
+readiness every 16 ticks. The backend allocates nothing per operation: the
+waiter lists run through the existing slot slab, and the fd table grows
+only when a higher fd number appears.
+
 ### Buffers (`src/buf.rs`)
 
 `IoBuf`/`IoBufMut` describe memory with a stable address (`Vec<u8>`,
@@ -85,10 +100,16 @@ registered with `IORING_REGISTER_BUFFERS` and used with `READ_FIXED` /
 
 ### Timers (`src/time.rs`)
 
-A per-core binary heap of `(deadline, slot, generation)` plus a slab of
-entries. Cancelling bumps the generation; stale heap items are skipped. No
-kernel timer is armed per sleep; only the earliest deadline is passed to the
-park call.
+A per-core hierarchical timing wheel: 6 levels of 64 slots, 1 ms per slot
+at the bottom and 64 times coarser per level, about 2 years in all.
+Entries sit in a recycled slab and link into their slot's list by index;
+each level has a 64-bit mask of occupied slots, so arming, cancelling and
+finding the next deadline are O(1). A cancelled timer (a `timeout` whose
+work finished first) is unlinked at once, so nothing piles up. Deadlines
+round up to the next millisecond, as in Tokio. A sleep compares its
+deadline with the time of the core's last timer pass instead of reading
+the clock again. No kernel timer is armed per sleep; only the next
+deadline is passed to the park call.
 
 ### Blocking pool (`src/blocking.rs`)
 
@@ -101,23 +122,105 @@ per call holds the closure, result and waker.
    timers, TCP, registered buffers, blocking pool, multi-core launcher with
    `spawn_on`, zero-allocation tests, benchmarks against Tokio and Monoio.
 2. **Phase 2: throughput and portability.**
-   * Opt-in work stealing / task migration between cores for uneven load.
+   * Opt-in spreading of uneven load across cores. Done: `spawn_balanced`
+     puts an unstarted task on a runtime-wide intrusive queue; a core takes
+     a fair share (at most 32, in one lock) whenever its own queue runs
+     dry, and every 32 scheduler passes while busy. Pushing wakes one
+     sleeping core. A task becomes the taking core's own on first poll and
+     never moves again, so its future may hold `!Send` state and nothing
+     on the hot path pays for cross-core synchronisation. The last core to
+     shut down cancels whatever was never taken.
    * epoll fallback driver for kernels or sandboxes without io_uring
-     (Docker's default seccomp profile blocks it).
+     (Docker's default seccomp profile blocks it). Done.
+   * Multi-core echo benchmark against Tokio multi-thread and Monoio
+     per core. Done.
    * Multishot accept and multishot receive with provided buffer rings.
-   * Hierarchical timing wheel for very large timer counts.
-   * UDP, Unix sockets, files, `sendmsg`/`recvmsg`, zero-copy send.
-   * Channels (oneshot, mpsc) built on the same intrusive design.
+     Done: `TcpListener::incoming`, `TcpStream::recv_stream` and
+     `Builder::buffer_ring` (`src/buf_ring.rs`). A multishot request keeps
+     its CQEs in its slot until the owner reads them; dropping it cancels
+     the request and releases any fds or buffers that arrive afterwards.
+     Small receives are packed into one buffer: on kernel 6.12+ the ring
+     is registered with `IOU_PBUF_RING_INC` and the kernel advances within
+     a buffer; elsewhere the pool tracks the fill offset itself. On epoll
+     the driver emulates buffer selection, filling the current pool buffer
+     only for the `recv` itself. A buffer returns to the pool when every
+     message in it has been dropped. An empty pool is backpressure:
+     receivers wait for a buffer instead of failing.
+   * Hierarchical timing wheel for very large timer counts. Done (see
+     Timers above).
+   * UDP, Unix sockets and files. Done: `net::UdpSocket` (`send_to` and
+     `recv_from` through `sendmsg`/`recvmsg`, plus connected `send` and
+     `recv`), `net::UnixListener` and `net::UnixStream`, and `fs::File`
+     with positioned `read_at`/`write_at`, `sync_all` and `sync_data`. The
+     message header lives in the op slot's scratch memory, so it stays put
+     while the kernel uses it. On epoll, regular files are always ready, so
+     file operations run directly on the core.
+   * Still to do: zero-copy send (`SEND_ZC`), Unix datagrams, `statx`.
+   * Channels. Done: `sync::oneshot` (one recycled block, no allocation
+     after warmup) and `sync::mpsc`, a bounded ring of sequence-numbered
+     slots. Senders claim a slot with one compare-and-swap; the single
+     receiver needs none. A send wakes the receiver only when it is
+     waiting, and senders wait for room in a queue touched only when the
+     ring is full. Both work across cores.
 3. **Phase 3: ecosystem.**
-   * Tokio-compatible `AsyncRead`/`AsyncWrite` adapters (behind a feature)
-     so hyper, axum and tonic can run on kinetio.
-   * `#[kinetio::main]` / `#[kinetio::test]` (needs a proc-macro crate).
-   * Metrics, tracing hooks, CPU and NUMA topology helpers.
+   * Ecosystem I/O. Done: `io::PollStream` gives any kinetio stream socket
+     `poll_read`/`poll_write` on borrowed slices. It calls `recv`/`send`
+     directly and, only when the socket is not ready, waits on an io_uring
+     poll request (or the epoll driver's equivalent). It keeps no buffers,
+     so a connection costs only what the library above it holds. After a
+     short read it waits for readiness instead of making a `recv` that
+     would fail; this is limited to io_uring, whose poll reports the
+     socket's live state. The `tokio-io` feature implements
+     `tokio::io::AsyncRead`/`AsyncWrite` and the `hyper` feature
+     `hyper::rt::Read`/`Write` plus `compat::HyperExecutor`, so hyper and
+     axum run unchanged (`examples/hyper_hello.rs`, `examples/axum_hello.rs`).
+     Both features are off by default.
+   * Done: `#[kinetio::main]` and `#[kinetio::test]`, with an optional
+     `workers = N`. The `kinetio-macros` crate rewrites the token stream
+     with `proc_macro` alone, without `syn` or `quote`. It is on by default
+     through the `macros` feature.
+   * Done: observability. `kinetio::stats()` reads the current core's
+     counters (tasks, spawns, armed timers, I/O in flight, completions,
+     parks). `Builder::on_thread_start`/`on_thread_stop` and
+     `on_park`/`on_unpark` hook into each core's life for logging, tracing
+     spans or metrics export. A core without hooks pays one branch.
+   * Done: topology. `topology::numa_nodes()`, `node_of_cpu`, `current_cpu`
+     and `current_node` read `/sys` and `getcpu`, and `Builder::cpus(list)`
+     places cores on chosen CPUs, for example one runtime per NUMA node.
+   * Still to do: tonic example, HTTP/2 benchmark.
+
+## Testing and correctness
+
+* `tests/stress.rs` runs randomised cross-thread races: wakes by value, by
+  reference and through clones from other cores; aborts and dropped or
+  awaited `JoinHandle`s; balanced spawns; oneshots and mpsc channels whose
+  ends are sent, dropped or awaited on different cores; timers that must
+  never fire early; and a panic on one core. Every future counts its
+  drops, so a leak or a double drop fails the test, and a watchdog turns a
+  hang into a failure. `STRESS_ROUNDS=N` runs longer.
+* CI runs the tests on x86_64 and aarch64, on both drivers, and runs them
+  again under AddressSanitizer and ThreadSanitizer (nightly).
+* Bugs these found and fixed: an mpsc channel of capacity 1 could lose
+  values (the ring now has at least 2 slots); a oneshot sender woke the
+  receiver after the receiver could already free the channel, a
+  use-after-free (the sender now marks itself gone only after the wake);
+  and in `Builder::run` a core whose own future had finished shut down and
+  cancelled work other cores sent it (cores now stay up until every
+  core's future is done).
+* Known and deliberate: a runtime dropped while one of its tasks is still
+  referenced (a `JoinHandle` or waker kept elsewhere) keeps its small
+  shared state alive, because tasks point at it without a reference
+  count. `ci/lsan.supp` records this for the leak checker.
+* Miri cannot run kinetio's tests, since every one of them makes raw
+  syscalls through inline assembly.
 
 ## Known limits
 
-* Linux 5.11+ on x86_64 or aarch64 only (needs `IORING_FEAT_EXT_ARG`).
-* No epoll fallback yet: io_uring must be allowed.
+* Linux only, x86_64 or aarch64. io_uring needs 5.11+
+  (`IORING_FEAT_EXT_ARG`); otherwise the epoll backend is used.
+* On the epoll backend each fd's registration is cached per core. An fd
+  taken out with `into_raw_fd` and closed elsewhere can leave a stale entry
+  if its number is reused on that core.
 * A task blocked in synchronous code still stalls its core; use
   `spawn_blocking` for that.
 * `spawn_blocking` and cross-core `spawn_on` are not allocation-free

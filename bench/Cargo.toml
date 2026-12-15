@@ -6,8 +6,11 @@ publish = false
 description = "Comparison benchmarks. The runtimes compared against are dependencies of this crate only; kinetio itself has none."
 
 [dependencies]
-kinetio = { path = ".." }
-tokio = { version = "1", features = ["rt", "net", "time", "io-util", "macros"] }
+kinetio = { path = "..", features = ["hyper"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "io-util", "macros", "sync"] }
 monoio = { version = "0.2", default-features = false, features = ["iouring", "macros", "bytes"] }
 
 [profile.release]

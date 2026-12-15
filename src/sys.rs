@@ -30,10 +30,28 @@ mod nr {
     pub const GETRUSAGE: usize = 98;
     pub const SCHED_SETAFFINITY: usize = 203;
     pub const SCHED_GETAFFINITY: usize = 204;
+    pub const GETCPU: usize = 309;
     pub const EVENTFD2: usize = 290;
     pub const IO_URING_SETUP: usize = 425;
     pub const IO_URING_ENTER: usize = 426;
     pub const IO_URING_REGISTER: usize = 427;
+    pub const FCNTL: usize = 72;
+    pub const SENDTO: usize = 44;
+    pub const RECVFROM: usize = 45;
+    pub const ACCEPT4: usize = 288;
+    pub const SENDMSG: usize = 46;
+    pub const RECVMSG: usize = 47;
+    pub const PREAD64: usize = 17;
+    pub const PWRITE64: usize = 18;
+    pub const OPENAT: usize = 257;
+    pub const FSYNC: usize = 74;
+    pub const FDATASYNC: usize = 75;
+    pub const SOCKETPAIR: usize = 53;
+    pub const SHUTDOWN: usize = 48;
+    pub const EPOLL_CREATE1: usize = 291;
+    pub const EPOLL_CTL: usize = 233;
+    pub const EPOLL_PWAIT: usize = 281;
+    pub const EPOLL_PWAIT2: usize = 441;
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -54,10 +72,28 @@ mod nr {
     pub const GETRUSAGE: usize = 165;
     pub const SCHED_SETAFFINITY: usize = 122;
     pub const SCHED_GETAFFINITY: usize = 123;
+    pub const GETCPU: usize = 168;
     pub const EVENTFD2: usize = 19;
     pub const IO_URING_SETUP: usize = 425;
     pub const IO_URING_ENTER: usize = 426;
     pub const IO_URING_REGISTER: usize = 427;
+    pub const FCNTL: usize = 25;
+    pub const SENDTO: usize = 206;
+    pub const RECVFROM: usize = 207;
+    pub const ACCEPT4: usize = 242;
+    pub const SENDMSG: usize = 211;
+    pub const RECVMSG: usize = 212;
+    pub const PREAD64: usize = 67;
+    pub const PWRITE64: usize = 68;
+    pub const OPENAT: usize = 56;
+    pub const FSYNC: usize = 82;
+    pub const FDATASYNC: usize = 83;
+    pub const SOCKETPAIR: usize = 199;
+    pub const SHUTDOWN: usize = 210;
+    pub const EPOLL_CREATE1: usize = 20;
+    pub const EPOLL_CTL: usize = 21;
+    pub const EPOLL_PWAIT: usize = 22;
+    pub const EPOLL_PWAIT2: usize = 441;
 }
 
 #[cfg(not(all(
@@ -160,6 +196,13 @@ pub const ETIME: i32 = 62;
 pub const ECANCELED: i32 = 125;
 pub const ENOSYS: i32 = 38;
 pub const EPERM: i32 = 1;
+pub const EBADF: i32 = 9;
+pub const EEXIST: i32 = 17;
+pub const ENOENT: i32 = 2;
+pub const EINPROGRESS: i32 = 115;
+pub const EALREADY: i32 = 114;
+pub const ENOBUFS: i32 = 105;
+pub const ESPIPE: i32 = 29;
 
 // ---------------------------------------------------------------------------
 // Generic file and memory syscalls
@@ -229,6 +272,23 @@ pub fn pin_to_cpu(cpu: usize) -> io::Result<()> {
         )
         .map(|_| ())
     }
+}
+
+/// The CPU and NUMA node the calling thread is running on right now.
+pub fn getcpu() -> io::Result<(usize, usize)> {
+    let (mut cpu, mut node) = (0u32, 0u32);
+    unsafe {
+        syscall(
+            nr::GETCPU,
+            &mut cpu as *mut u32 as usize,
+            &mut node as *mut u32 as usize,
+            0,
+            0,
+            0,
+            0,
+        )?;
+    }
+    Ok((cpu as usize, node as usize))
 }
 
 /// The CPUs this process may run on.
@@ -302,7 +362,9 @@ pub fn cpu_time(who: i32) -> std::time::Duration {
 // Sockets
 // ---------------------------------------------------------------------------
 
+pub const AF_UNIX: u16 = 1;
 pub const AF_INET: u16 = 2;
+pub const SOCK_DGRAM: usize = 2;
 pub const AF_INET6: u16 = 10;
 pub const SOCK_STREAM: usize = 1;
 pub const SOCK_CLOEXEC: usize = 0o2000000;
@@ -403,6 +465,147 @@ impl SockAddrBuf {
         }
     }
 }
+
+impl SockAddrBuf {
+    /// Encode a Unix socket path. Returns the buffer and the address length.
+    pub fn from_path(path: &std::path::Path) -> io::Result<(Self, u32)> {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        // sun_path is 108 bytes and needs a terminating NUL.
+        if bytes.len() >= 108 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Unix socket path longer than 107 bytes",
+            ));
+        }
+        let mut buf = Self::zeroed();
+        buf.bytes[..2].copy_from_slice(&AF_UNIX.to_ne_bytes());
+        buf.bytes[2..2 + bytes.len()].copy_from_slice(bytes);
+        Ok((buf, (2 + bytes.len() + 1) as u32))
+    }
+
+    /// The path of a Unix socket address of length `len`, if it has one.
+    pub fn unix_path(&self, len: u32) -> Option<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let len = (len as usize).min(self.bytes.len());
+        if len <= 2 || u16::from_ne_bytes([self.bytes[0], self.bytes[1]]) != AF_UNIX {
+            return None;
+        }
+        let raw = &self.bytes[2..len];
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        if end == 0 {
+            return None;
+        }
+        Some(std::ffi::OsStr::from_bytes(&raw[..end]).into())
+    }
+}
+
+/// `struct iovec`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct iovec {
+    pub iov_base: *mut u8,
+    pub iov_len: usize,
+}
+
+/// `struct msghdr`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct msghdr {
+    pub msg_name: *mut u8,
+    pub msg_namelen: u32,
+    pub msg_iov: *mut iovec,
+    pub msg_iovlen: usize,
+    pub msg_control: *mut u8,
+    pub msg_controllen: usize,
+    pub msg_flags: i32,
+}
+
+impl msghdr {
+    pub const fn zeroed() -> Self {
+        msghdr {
+            msg_name: std::ptr::null_mut(),
+            msg_namelen: 0,
+            msg_iov: std::ptr::null_mut(),
+            msg_iovlen: 0,
+            msg_control: std::ptr::null_mut(),
+            msg_controllen: 0,
+            msg_flags: 0,
+        }
+    }
+}
+
+pub fn bind_raw(fd: i32, addr: &SockAddrBuf, len: u32) -> io::Result<()> {
+    unsafe {
+        syscall(
+            nr::BIND,
+            fd as usize,
+            addr.bytes.as_ptr() as usize,
+            len as usize,
+            0,
+            0,
+            0,
+        )
+        .map(|_| ())
+    }
+}
+
+/// The raw local or peer address of a socket and its length.
+pub fn sockname_raw(peer: bool, fd: i32) -> io::Result<(SockAddrBuf, u32)> {
+    let mut buf = SockAddrBuf::zeroed();
+    let mut len: u32 = buf.bytes.len() as u32;
+    let n = if peer {
+        nr::GETPEERNAME
+    } else {
+        nr::GETSOCKNAME
+    };
+    unsafe {
+        syscall(
+            n,
+            fd as usize,
+            buf.bytes.as_mut_ptr() as usize,
+            &mut len as *mut u32 as usize,
+            0,
+            0,
+            0,
+        )?;
+    }
+    Ok((buf, len))
+}
+
+pub fn socketpair(family: u16, ty: usize) -> io::Result<(i32, i32)> {
+    let mut fds = [0i32; 2];
+    unsafe {
+        syscall(
+            nr::SOCKETPAIR,
+            family as usize,
+            ty | SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr() as usize,
+            0,
+            0,
+        )?;
+    }
+    Ok((fds[0], fds[1]))
+}
+
+pub const SHUT_RD: usize = 0;
+pub const SHUT_WR: usize = 1;
+pub const SHUT_RDWR: usize = 2;
+
+pub fn shutdown(fd: i32, how: usize) -> io::Result<()> {
+    unsafe { syscall(nr::SHUTDOWN, fd as usize, how, 0, 0, 0, 0).map(|_| ()) }
+}
+
+pub const AT_FDCWD: i32 = -100;
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_CREAT: u32 = 0o100;
+pub const O_EXCL: u32 = 0o200;
+pub const O_TRUNC: u32 = 0o1000;
+pub const O_APPEND: u32 = 0o2000;
+pub const O_CLOEXEC: u32 = 0o2000000;
 
 pub fn socket(family: u16, ty: usize) -> io::Result<i32> {
     unsafe {
@@ -519,11 +722,41 @@ pub mod uring {
 
     pub const IORING_REGISTER_BUFFERS: u32 = 0;
     pub const IORING_REGISTER_RING_FDS: u32 = 20;
+    pub const IORING_REGISTER_PBUF_RING: u32 = 22;
+    pub const IORING_UNREGISTER_PBUF_RING: u32 = 23;
 
     pub const IOSQE_ASYNC: u8 = 1 << 4;
+    pub const IOSQE_BUFFER_SELECT: u8 = 1 << 5;
     pub const IOSQE_CQE_SKIP_SUCCESS: u8 = 1 << 6;
 
+    /// `sqe.ioprio` for send/recv: arm the poll before trying (5.19+).
+    pub const IORING_RECVSEND_POLL_FIRST: u16 = 1 << 0;
+
+    /// `sqe.ioprio` for `IORING_OP_ACCEPT`: keep accepting (5.19+).
+    pub const IORING_ACCEPT_MULTISHOT: u16 = 1 << 0;
+    /// `sqe.ioprio` for `IORING_OP_RECV`: keep receiving (6.0+).
+    pub const IORING_RECV_MULTISHOT: u16 = 1 << 1;
+
+    /// The CQE carries a provided-buffer id in its upper 16 flag bits.
+    pub const IORING_CQE_F_BUFFER: u32 = 1 << 0;
+    /// More CQEs will follow for this request.
+    pub const IORING_CQE_F_MORE: u32 = 1 << 1;
+    pub const IORING_CQE_BUFFER_SHIFT: u32 = 16;
+    /// The provided buffer is only partly used; more data will follow in it.
+    pub const IORING_CQE_F_BUF_MORE: u32 = 1 << 4;
+    /// Buffer ring flag: consume buffers incrementally (6.12+).
+    pub const IOU_PBUF_RING_INC: u16 = 2;
+
     pub const IORING_OP_NOP: u8 = 0;
+    pub const IORING_OP_FSYNC: u8 = 3;
+    pub const IORING_OP_POLL_ADD: u8 = 6;
+    pub const POLLIN: u32 = 0x001;
+    pub const POLLOUT: u32 = 0x004;
+    pub const IORING_OP_SENDMSG: u8 = 9;
+    pub const IORING_OP_RECVMSG: u8 = 10;
+    pub const IORING_OP_OPENAT: u8 = 18;
+    /// `fsync` flag: data only (`fdatasync`).
+    pub const IORING_FSYNC_DATASYNC: u32 = 1;
     pub const IORING_OP_READ_FIXED: u8 = 4;
     pub const IORING_OP_WRITE_FIXED: u8 = 5;
     pub const IORING_OP_TIMEOUT: u8 = 11;
@@ -657,6 +890,28 @@ pub mod uring {
         pub iov_len: usize,
     }
 
+    /// One entry of a provided-buffer ring. The ring's tail lives in the
+    /// `resv` field of entry 0.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct io_uring_buf {
+        pub addr: u64,
+        pub len: u32,
+        pub bid: u16,
+        pub resv: u16,
+    }
+
+    #[repr(C)]
+    pub struct io_uring_buf_reg {
+        pub ring_addr: u64,
+        pub ring_entries: u32,
+        pub bgid: u16,
+        pub flags: u16,
+        pub resv: [u64; 3],
+    }
+
+    const _: () = assert!(std::mem::size_of::<io_uring_buf>() == 16);
+    const _: () = assert!(std::mem::size_of::<io_uring_buf_reg>() == 40);
     const _: () = assert!(std::mem::size_of::<io_uring_sqe>() == 64);
     const _: () = assert!(std::mem::size_of::<io_uring_cqe>() == 16);
     const _: () = assert!(std::mem::size_of::<io_uring_params>() == 120);
@@ -712,4 +967,246 @@ pub mod uring {
             0,
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// Readiness-based I/O (the epoll fallback driver)
+// ---------------------------------------------------------------------------
+
+pub const O_NONBLOCK: usize = 0o4000;
+const F_GETFL: usize = 3;
+const F_SETFL: usize = 4;
+pub const SOCK_NONBLOCK: usize = 0o4000;
+pub const MSG_DONTWAIT: u32 = 0x40;
+
+pub fn set_nonblocking(fd: i32) -> io::Result<()> {
+    unsafe {
+        let flags = syscall(nr::FCNTL, fd as usize, F_GETFL, 0, 0, 0, 0)?;
+        if flags & O_NONBLOCK == 0 {
+            syscall(nr::FCNTL, fd as usize, F_SETFL, flags | O_NONBLOCK, 0, 0, 0)?;
+        }
+    }
+    Ok(())
+}
+
+/// Raw result of a syscall: the value, or `-errno`.
+#[inline(always)]
+pub unsafe fn raw_recv(fd: i32, buf: *mut u8, len: usize, flags: u32) -> isize {
+    raw6(
+        nr::RECVFROM,
+        fd as usize,
+        buf as usize,
+        len,
+        flags as usize,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_send(fd: i32, buf: *const u8, len: usize, flags: u32) -> isize {
+    raw6(
+        nr::SENDTO,
+        fd as usize,
+        buf as usize,
+        len,
+        flags as usize,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_read(fd: i32, buf: *mut u8, len: usize) -> isize {
+    raw6(nr::READ, fd as usize, buf as usize, len, 0, 0, 0)
+}
+
+#[inline(always)]
+pub unsafe fn raw_write(fd: i32, buf: *const u8, len: usize) -> isize {
+    raw6(nr::WRITE, fd as usize, buf as usize, len, 0, 0, 0)
+}
+
+#[inline(always)]
+pub unsafe fn raw_sendmsg(fd: i32, msg: *const msghdr, flags: u32) -> isize {
+    raw6(
+        nr::SENDMSG,
+        fd as usize,
+        msg as usize,
+        flags as usize,
+        0,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_recvmsg(fd: i32, msg: *mut msghdr, flags: u32) -> isize {
+    raw6(
+        nr::RECVMSG,
+        fd as usize,
+        msg as usize,
+        flags as usize,
+        0,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_pread(fd: i32, buf: *mut u8, len: usize, off: u64) -> isize {
+    raw6(
+        nr::PREAD64,
+        fd as usize,
+        buf as usize,
+        len,
+        off as usize,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_pwrite(fd: i32, buf: *const u8, len: usize, off: u64) -> isize {
+    raw6(
+        nr::PWRITE64,
+        fd as usize,
+        buf as usize,
+        len,
+        off as usize,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_openat(dirfd: i32, path: *const u8, flags: u32, mode: u32) -> isize {
+    raw6(
+        nr::OPENAT,
+        dirfd as isize as usize,
+        path as usize,
+        flags as usize,
+        mode as usize,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_fsync(fd: i32, datasync: bool) -> isize {
+    let n = if datasync { nr::FDATASYNC } else { nr::FSYNC };
+    raw6(n, fd as usize, 0, 0, 0, 0, 0)
+}
+
+#[inline(always)]
+pub unsafe fn raw_accept4(fd: i32, addr: *mut u8, addrlen: *mut u32, flags: u32) -> isize {
+    raw6(
+        nr::ACCEPT4,
+        fd as usize,
+        addr as usize,
+        addrlen as usize,
+        flags as usize,
+        0,
+        0,
+    )
+}
+
+#[inline(always)]
+pub unsafe fn raw_connect(fd: i32, addr: *const u8, len: u32) -> isize {
+    raw6(
+        nr::CONNECT,
+        fd as usize,
+        addr as usize,
+        len as usize,
+        0,
+        0,
+        0,
+    )
+}
+
+pub const EPOLLIN: u32 = 0x001;
+pub const EPOLLOUT: u32 = 0x004;
+pub const EPOLLERR: u32 = 0x008;
+pub const EPOLLHUP: u32 = 0x010;
+pub const EPOLLRDHUP: u32 = 0x2000;
+pub const EPOLLET: u32 = 1 << 31;
+pub const EPOLL_CTL_ADD: usize = 1;
+pub const EPOLL_CTL_DEL: usize = 2;
+pub const EPOLL_CTL_MOD: usize = 3;
+pub const EPOLL_CLOEXEC: usize = 0o2000000;
+
+/// `struct epoll_event`: packed on x86_64, naturally aligned elsewhere.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub struct epoll_event {
+    pub events: u32,
+    pub data: u64,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct epoll_event {
+    pub events: u32,
+    pub data: u64,
+}
+
+pub fn epoll_create() -> io::Result<i32> {
+    unsafe { syscall(nr::EPOLL_CREATE1, EPOLL_CLOEXEC, 0, 0, 0, 0, 0).map(|fd| fd as i32) }
+}
+
+pub fn epoll_ctl(epfd: i32, op: usize, fd: i32, events: u32) -> io::Result<()> {
+    let ev = epoll_event {
+        events,
+        data: fd as u64,
+    };
+    unsafe {
+        syscall(
+            nr::EPOLL_CTL,
+            epfd as usize,
+            op,
+            fd as usize,
+            &ev as *const _ as usize,
+            0,
+            0,
+        )
+        .map(|_| ())
+    }
+}
+
+/// Wait for events. `timeout` of `None` blocks; nanosecond precision when
+/// the kernel has `epoll_pwait2` (5.11+), milliseconds (rounded up) otherwise.
+pub fn epoll_wait(
+    epfd: i32,
+    events: &mut [epoll_event],
+    timeout: Option<std::time::Duration>,
+    have_pwait2: &mut bool,
+) -> io::Result<usize> {
+    let ptr = events.as_mut_ptr() as usize;
+    let max = events.len();
+    if *have_pwait2 {
+        let ts;
+        let tsp = match timeout {
+            Some(d) => {
+                ts = uring::kernel_timespec {
+                    tv_sec: d.as_secs() as i64,
+                    tv_nsec: d.subsec_nanos() as i64,
+                };
+                &ts as *const _ as usize
+            }
+            None => 0,
+        };
+        match unsafe { syscall(nr::EPOLL_PWAIT2, epfd as usize, ptr, max, tsp, 0, 8) } {
+            Err(e) if e.raw_os_error() == Some(ENOSYS) => *have_pwait2 = false,
+            r => return r,
+        }
+    }
+    let ms: isize = match timeout {
+        None => -1,
+        Some(d) => {
+            let ms = d.as_nanos().div_ceil(1_000_000);
+            ms.min(i32::MAX as u128) as isize
+        }
+    };
+    unsafe { syscall(nr::EPOLL_PWAIT, epfd as usize, ptr, max, ms as usize, 0, 8) }
 }
