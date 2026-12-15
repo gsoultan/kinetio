@@ -204,3 +204,55 @@ fn mpsc_tiny_ring_stress_across_cores() {
         assert_eq!(sum, 3 * (PER * (PER - 1) / 2));
     }
 }
+
+#[test]
+fn mpsc_repolled_sender_does_not_starve_others() {
+    // A sender future polled again while still waiting must not queue a
+    // second wake-up for itself, or the receiver's wakes can all go to it
+    // and a real waiter never hears about the room.
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let (tx, mut rx) = kinetio::sync::mpsc::channel::<u32>(2);
+    tx.try_send(1).unwrap();
+    tx.try_send(2).unwrap();
+
+    let a_wakes = Arc::new(Count(AtomicUsize::new(0)));
+    let a_waker = Waker::from(a_wakes.clone());
+    let mut a = Box::pin(tx.send(10));
+    for _ in 0..3 {
+        assert!(a
+            .as_mut()
+            .poll(&mut Context::from_waker(&a_waker))
+            .is_pending());
+    }
+
+    let b_wakes = Arc::new(Count(AtomicUsize::new(0)));
+    let b_waker = Waker::from(b_wakes.clone());
+    let mut b = Box::pin(tx.send(20));
+    assert!(b
+        .as_mut()
+        .poll(&mut Context::from_waker(&b_waker))
+        .is_pending());
+
+    // A gives up; its place in line must go with it.
+    drop(a);
+    assert_eq!(rx.try_recv(), Ok(Some(1)));
+    assert_eq!(b_wakes.0.load(Ordering::SeqCst), 1, "B was not woken");
+    assert_eq!(
+        b.as_mut().poll(&mut Context::from_waker(&b_waker)),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(rx.try_recv(), Ok(Some(2)));
+    assert_eq!(rx.try_recv(), Ok(Some(20)));
+    assert_eq!(a_wakes.0.load(Ordering::SeqCst), 0);
+}
