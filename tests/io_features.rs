@@ -1,13 +1,17 @@
 //! Zero-copy send, Unix datagram sockets and file metadata, on both drivers.
 
 use kinetio::net::{TcpListener, TcpStream};
-use kinetio::{spawn, Builder, DriverKind, Runtime};
+use kinetio::{spawn, Builder, Runtime};
 
+mod common;
+
+/// The default runtime, and on Linux the epoll one as well.
 fn runtimes() -> Vec<Runtime> {
-    vec![
-        Builder::new().build().unwrap(),
-        Builder::new().driver(DriverKind::Epoll).build().unwrap(),
-    ]
+    let mut v = vec![Builder::new().build().unwrap()];
+    if common::drivers().len() > 1 {
+        v.push(Builder::new().driver(common::fallback().0).build().unwrap());
+    }
+    v
 }
 
 #[test]

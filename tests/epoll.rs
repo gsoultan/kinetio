@@ -1,15 +1,20 @@
-//! The epoll backend, selected explicitly so these run even where io_uring
-//! works. (CI also runs the whole suite with `KINETIO_DRIVER=epoll`.)
+//! The readiness backend, selected explicitly so these run even where
+//! io_uring works: epoll on Linux, kqueue on macOS. On Windows they run on
+//! the I/O completion port backend. (CI also runs the whole suite with
+//! `KINETIO_DRIVER=epoll` on Linux.)
+
+mod common;
 
 use std::time::{Duration, Instant};
 
 use kinetio::net::{TcpListener, TcpStream};
 use kinetio::time::{sleep, timeout};
-use kinetio::{spawn, Builder, DriverKind, Runtime};
+use kinetio::{spawn, Builder, Runtime};
 
 fn rt() -> Runtime {
-    let rt = Builder::new().driver(DriverKind::Epoll).build().unwrap();
-    assert_eq!(rt.stats().driver, "epoll");
+    let (kind, name) = common::fallback();
+    let rt = Builder::new().driver(kind).build().unwrap();
+    assert_eq!(rt.stats().driver, name);
     assert_eq!(rt.stats().ring_fd, -1);
     rt
 }
@@ -170,7 +175,7 @@ fn idle_sleeps_and_wakes_from_other_threads() {
 #[test]
 fn multi_core_on_epoll() {
     let out = Builder::new()
-        .driver(DriverKind::Epoll)
+        .driver(common::fallback().0)
         .workers(2)
         .run(|core| async move {
             sleep(Duration::from_millis(5)).await;

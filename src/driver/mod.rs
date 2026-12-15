@@ -12,9 +12,24 @@
 //! default seccomp profile that block it) the same operations run on an
 //! epoll backend instead: see [`epoll`]. Operations are still described as
 //! SQEs, so the rest of the runtime does not know which backend it is on.
+//!
+//! The other platforms reuse that design. On macOS the readiness backend
+//! runs on kqueue instead of epoll. On Windows, [`iocp`] carries the SQEs
+//! out as overlapped Winsock and file operations on an I/O completion
+//! port, a completion model like io_uring's.
 
+#[cfg(not(target_os = "linux"))]
+mod absent;
+#[cfg(unix)]
 pub(crate) mod epoll;
+#[cfg(windows)]
+pub(crate) mod iocp;
+#[cfg(target_os = "linux")]
 pub(crate) mod ring;
+#[cfg(windows)]
+use absent::epoll;
+#[cfg(not(target_os = "linux"))]
+use absent::ring;
 
 use std::any::Any;
 use std::cell::UnsafeCell;
@@ -30,24 +45,74 @@ use std::time::Duration;
 use crate::buf_ring::{BufPool, BGID};
 use crate::sys::{self, uring::*, SockAddrBuf};
 use epoll::Epoll;
+#[cfg(windows)]
+use iocp::Iocp;
 use ring::Ring;
 
 /// Which kernel interface a core uses for I/O.
+///
+/// Only [`Auto`](DriverKind::Auto) exists on every platform; the other
+/// variants name the interfaces of one system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DriverKind {
-    /// io_uring when the kernel allows it, epoll otherwise. The environment
-    /// variable `KINETIO_DRIVER` (`io_uring` or `epoll`) overrides this.
+    /// The best interface the system offers. On Linux, io_uring when the
+    /// kernel allows it and epoll otherwise; the environment variable
+    /// `KINETIO_DRIVER` (`io_uring` or `epoll`) overrides this. kqueue on
+    /// macOS, I/O completion ports on Windows.
     #[default]
     Auto,
     /// io_uring only; building a runtime fails without it.
+    #[cfg(target_os = "linux")]
     IoUring,
     /// epoll, even where io_uring is available.
+    #[cfg(target_os = "linux")]
     Epoll,
+    /// kqueue (the only interface on macOS).
+    #[cfg(target_os = "macos")]
+    Kqueue,
+    /// I/O completion ports (the only interface on Windows).
+    #[cfg(windows)]
+    Iocp,
 }
 
 enum Backend {
+    /// io_uring (Linux only).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Uring(Ring),
+    /// Readiness: epoll on Linux, kqueue on macOS.
     Epoll(Epoll),
+    /// I/O completion ports (Windows only).
+    #[cfg(windows)]
+    Iocp(Iocp),
+}
+
+impl Backend {
+    #[cfg(target_os = "linux")]
+    fn new(entries: u32, eventfd: i32, kind: DriverKind) -> io::Result<Backend> {
+        let kind = match (kind, std::env::var("KINETIO_DRIVER").as_deref()) {
+            (DriverKind::Auto, Ok("epoll")) => DriverKind::Epoll,
+            (DriverKind::Auto, Ok("io_uring" | "iouring" | "uring")) => DriverKind::IoUring,
+            (k, _) => k,
+        };
+        Ok(match kind {
+            DriverKind::IoUring => Backend::Uring(Ring::new(entries)?),
+            DriverKind::Epoll => Backend::Epoll(Epoll::new(eventfd)?),
+            DriverKind::Auto => match Ring::new(entries) {
+                Ok(r) => Backend::Uring(r),
+                Err(_) => Backend::Epoll(Epoll::new(eventfd)?),
+            },
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn new(_entries: u32, kqueue: i32, _kind: DriverKind) -> io::Result<Backend> {
+        Ok(Backend::Epoll(Epoll::new(kqueue)?))
+    }
+
+    #[cfg(windows)]
+    fn new(_entries: u32, port: i32, _kind: DriverKind) -> io::Result<Backend> {
+        Ok(Backend::Iocp(Iocp::new(port)?))
+    }
 }
 
 const CHUNK: usize = 1024;
@@ -111,6 +176,10 @@ pub(crate) struct Slot {
     connecting: bool,
     /// epoll backend: next slot waiting on the same fd and direction.
     next_waiter: u32,
+    /// IOCP backend: the `OVERLAPPED` and the rest of what an overlapped
+    /// operation needs at a fixed address.
+    #[cfg(windows)]
+    pub(crate) win: iocp::WinSlot,
 }
 
 pub(crate) struct Scratch {
@@ -155,20 +224,11 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
+    /// A driver for one core. `eventfd` is the core's notifier (see
+    /// `sys::notifier`): an eventfd on Linux, the core's kqueue on macOS,
+    /// its completion port on Windows.
     pub(crate) fn new(entries: u32, eventfd: i32, kind: DriverKind) -> io::Result<Driver> {
-        let kind = match (kind, std::env::var("KINETIO_DRIVER").as_deref()) {
-            (DriverKind::Auto, Ok("epoll")) => DriverKind::Epoll,
-            (DriverKind::Auto, Ok("io_uring" | "iouring" | "uring")) => DriverKind::IoUring,
-            (k, _) => k,
-        };
-        let backend = match kind {
-            DriverKind::IoUring => Backend::Uring(Ring::new(entries)?),
-            DriverKind::Epoll => Backend::Epoll(Epoll::new(eventfd)?),
-            DriverKind::Auto => match Ring::new(entries) {
-                Ok(r) => Backend::Uring(r),
-                Err(_) => Backend::Epoll(Epoll::new(eventfd)?),
-            },
-        };
+        let backend = Backend::new(entries, eventfd, kind)?;
         let mut d = Driver {
             backend,
             pool: None,
@@ -191,6 +251,8 @@ impl Driver {
 
     #[cold]
     fn grow(&mut self) {
+        #[cfg(windows)]
+        let port = self.eventfd;
         let base = (self.chunks.len() * CHUNK) as u32;
         let chunk: Box<[Slot]> = (0..CHUNK as u32)
             .map(|i| Slot {
@@ -206,6 +268,8 @@ impl Driver {
                 sqe: io_uring_sqe::new(0, -1),
                 connecting: false,
                 next_waiter: NONE,
+                #[cfg(windows)]
+                win: iocp::WinSlot::new(base + i, port),
             })
             .collect();
         self.chunks.push(chunk);
@@ -267,6 +331,8 @@ impl Driver {
                 }
             }
             Backend::Epoll(_) => self.epoll_submit(sqe),
+            #[cfg(windows)]
+            Backend::Iocp(_) => self.iocp_submit(sqe),
         }
     }
 
@@ -309,6 +375,12 @@ impl Driver {
                     self.epoll_wait(Some(Duration::ZERO))?;
                 }
             }
+            #[cfg(windows)]
+            Backend::Iocp(port) => {
+                if port.should_poll() {
+                    self.iocp_wait(Some(Duration::ZERO))?;
+                }
+            }
         }
         Ok(())
     }
@@ -323,6 +395,8 @@ impl Driver {
                 self.reap();
             }
             Backend::Epoll(_) => self.epoll_wait(Some(Duration::ZERO))?,
+            #[cfg(windows)]
+            Backend::Iocp(_) => self.iocp_wait(Some(Duration::ZERO))?,
         }
         Ok(())
     }
@@ -348,6 +422,13 @@ impl Driver {
                     self.parks += 1;
                 }
                 self.epoll_wait(timeout)?;
+            }
+            #[cfg(windows)]
+            Backend::Iocp(_) => {
+                if timeout != Some(Duration::ZERO) {
+                    self.parks += 1;
+                }
+                self.iocp_wait(timeout)?;
             }
         }
         Ok(())
@@ -481,29 +562,35 @@ impl Driver {
     pub(crate) fn ring_fd(&self) -> i32 {
         match &self.backend {
             Backend::Uring(r) => r.fd(),
-            Backend::Epoll(_) => -1,
+            _ => -1,
         }
     }
 
     /// Whether `IORING_OP_POLL_ADD` reports the socket's current state.
-    /// io_uring's does; the epoll emulation reports edges seen since the
-    /// last `EAGAIN`, so callers there must not skip that `EAGAIN`.
+    /// io_uring's does, and so does the IOCP backend's (an AFD poll); the
+    /// epoll and kqueue emulation reports edges seen since the last
+    /// `EAGAIN`, so callers there must not skip that `EAGAIN`.
     #[inline]
     pub(crate) fn level_poll(&self) -> bool {
-        matches!(self.backend, Backend::Uring(_))
+        !matches!(self.backend, Backend::Epoll(_))
     }
 
     pub(crate) fn kind_name(&self) -> &'static str {
         match &self.backend {
             Backend::Uring(_) => "io_uring",
+            #[cfg(target_os = "linux")]
             Backend::Epoll(_) => "epoll",
+            #[cfg(not(target_os = "linux"))]
+            Backend::Epoll(_) => "kqueue",
+            #[cfg(windows)]
+            Backend::Iocp(_) => "iocp",
         }
     }
 
     pub(crate) fn uses_defer_taskrun(&self) -> bool {
         match &self.backend {
             Backend::Uring(r) => r.uses_defer_taskrun(),
-            Backend::Epoll(_) => false,
+            _ => false,
         }
     }
 
@@ -515,12 +602,17 @@ impl Driver {
     pub(crate) unsafe fn register_buffers(&self, iovecs: &[iovec]) -> io::Result<()> {
         match &self.backend {
             Backend::Uring(r) => r.register_buffers(iovecs),
-            Backend::Epoll(_) => Err(io::ErrorKind::Unsupported.into()),
+            _ => Err(io::ErrorKind::Unsupported.into()),
         }
     }
 
     /// Cancel everything in flight and wait for the kernel to let go of it.
     pub(crate) fn shutdown(&mut self) {
+        #[cfg(windows)]
+        if let Backend::Iocp(_) = self.backend {
+            self.iocp_shutdown();
+            return;
+        }
         if let Backend::Epoll(_) = self.backend {
             // Nothing is in the kernel's hands: just fail the waiters.
             for idx in 0..(self.chunks.len() * CHUNK) as u32 {
@@ -615,7 +707,7 @@ impl Driver {
                     .map(|_| true)
                     .or_else(|_| r.register_buf_ring(addr, entries, BGID, 0).map(|_| false))
             },
-            Backend::Epoll(_) => Err(io::ErrorKind::Unsupported.into()),
+            _ => Err(io::ErrorKind::Unsupported.into()),
         })?;
         self.pool = Some(pool);
         Ok(())

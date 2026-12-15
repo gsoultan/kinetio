@@ -180,7 +180,7 @@ impl<S: AsRawFd> PollStream<S> {
                 let mut msg = sys::msghdr::zeroed();
                 // IoSlice has the layout of `struct iovec`.
                 msg.msg_iov = bufs.as_ptr() as *mut sys::iovec;
-                msg.msg_iovlen = bufs.len().min(1024);
+                msg.msg_iovlen = bufs.len().min(1024) as _;
                 let r =
                     // SAFETY: `msg` is a live local whose iovec array is `bufs`, which outlives
                     // the call; `IoSlice` is guaranteed to have the layout of `struct iovec` on

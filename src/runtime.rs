@@ -36,13 +36,16 @@ pub(crate) struct Shared {
     sleeping: AtomicBool,
     /// The `block_on` future was woken.
     main_woken: AtomicBool,
+    /// What wakes the core from its sleep in the driver (`sys::notifier`):
+    /// an eventfd on Linux, the core's kqueue on macOS, its I/O completion
+    /// port on Windows.
     eventfd: i32,
     index: usize,
 }
 
 impl Shared {
     fn new(index: usize) -> io::Result<Arc<Shared>> {
-        let eventfd = sys::eventfd(sys::EFD_CLOEXEC)?;
+        let eventfd = sys::notifier()?;
         Ok(Arc::new(Shared {
             remote: RemoteQueue::new(),
             remote_spawned: AtomicU64::new(0),
@@ -58,19 +61,15 @@ impl Shared {
     #[inline]
     fn unpark(&self) {
         if self.sleeping.load(SeqCst) && self.sleeping.swap(false, SeqCst) {
-            let one: u64 = 1;
-            // SAFETY: `one` is a live 8-byte local, the size an eventfd write takes; `eventfd`
-            // stays open as long as `self`.
-            unsafe {
-                let _ = sys::write(self.eventfd, &one as *const u64 as *const u8, 8);
-            }
+            // `eventfd` stays open as long as `self`.
+            sys::notify(self.eventfd);
         }
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        sys::close(self.eventfd);
+        sys::close_notifier(self.eventfd);
     }
 }
 
