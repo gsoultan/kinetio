@@ -67,6 +67,12 @@ hyper; `compat::HyperExecutor` spawns hyper's background tasks. See
 `tokio-io` feature adds `tokio::io::AsyncRead`/`AsyncWrite` for other
 Tokio-based libraries.
 
+For servers with many connections, `io::RingStream` implements the same
+traits but sends all of a loop turn's reads and writes to the kernel in one
+`io_uring_enter` (build the runtime with `Builder::buffer_ring`). With hyper
+it serves 1.2–2.6x Tokio's requests and 1.04–1.37x Monoio's on 1 to 7 cores; see
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md#hyper-through-the-io_uring-queue-ringstream).
+
 ### gRPC with tonic
 
 tonic's generated services are tower services, so hyper's HTTP/2

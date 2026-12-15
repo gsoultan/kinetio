@@ -402,6 +402,7 @@ pub const IPPROTO_IPV6: usize = 41;
 pub const TCP_NODELAY: usize = 1;
 pub const IPV6_V6ONLY: usize = 26;
 pub const MSG_NOSIGNAL: u32 = 0x4000;
+pub const MSG_WAITALL: u32 = 0x100;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
