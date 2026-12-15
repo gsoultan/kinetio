@@ -2,17 +2,23 @@
 
 use kinetio::io::RingStream;
 use kinetio::net::{TcpListener, TcpStream};
-use kinetio::{spawn, Builder, DriverKind, Runtime};
+use kinetio::{spawn, Builder, Runtime};
 
+mod common;
+
+/// The default runtime, and on Linux the epoll one as well.
 fn runtimes() -> Vec<Runtime> {
-    vec![
-        Builder::new().buffer_ring(64, 4096).build().unwrap(),
-        Builder::new()
-            .buffer_ring(64, 4096)
-            .driver(DriverKind::Epoll)
-            .build()
-            .unwrap(),
-    ]
+    let mut v = vec![Builder::new().buffer_ring(64, 4096).build().unwrap()];
+    if common::drivers().len() > 1 {
+        v.push(
+            Builder::new()
+                .buffer_ring(64, 4096)
+                .driver(common::fallback().0)
+                .build()
+                .unwrap(),
+        );
+    }
+    v
 }
 
 /// Many connections in step, each checking that it gets its own bytes back.

@@ -10,11 +10,157 @@
 //! Like the io_uring backend this allocates nothing per operation: waiters
 //! are intrusive lists threaded through the driver's slot slab, and the fd
 //! table only grows when a higher fd number shows up.
+//!
+//! On macOS the same backend runs on kqueue: each fd gets edge-triggered
+//! (`EV_CLEAR`) read and write filters once, and the core sleeps in
+//! `kevent`. Only the small `os` module below differs between the two.
 
 use super::{Backend, Driver, SlotState, NONE, UD_EVENTFD};
-use crate::sys::{self, epoll_event, uring::*};
+use crate::sys::{self, uring::*};
+use os::Event;
 use std::io;
 use std::time::Duration;
+
+/// What one readiness event says.
+enum Ready {
+    /// The core's wakeup notifier fired.
+    Wake,
+    /// `fd` may be readable and/or writable now.
+    Fd { fd: i32, read: bool, write: bool },
+}
+
+/// epoll: one edge-triggered registration per fd for both directions, and
+/// the eventfd in the set, level-triggered, for wakeups.
+#[cfg(target_os = "linux")]
+mod os {
+    use super::Ready;
+    use crate::sys;
+    use std::io;
+    use std::time::Duration;
+
+    pub(super) type Event = sys::epoll_event;
+
+    pub(super) fn empty_event() -> Event {
+        Event::default()
+    }
+
+    /// The epoll instance, with the eventfd in it.
+    pub(super) fn create(eventfd: i32) -> io::Result<i32> {
+        let epfd = sys::epoll_create()?;
+        let setup = sys::set_nonblocking(eventfd)
+            .and_then(|_| sys::epoll_ctl(epfd, sys::EPOLL_CTL_ADD, eventfd, sys::EPOLLIN));
+        if let Err(e) = setup {
+            sys::close(epfd);
+            return Err(e);
+        }
+        Ok(epfd)
+    }
+
+    pub(super) fn destroy(epfd: i32) {
+        sys::close(epfd);
+    }
+
+    /// Watch `fd` in both directions, edge-triggered.
+    pub(super) fn register(epfd: i32, fd: i32) -> io::Result<()> {
+        let ev = sys::EPOLLIN | sys::EPOLLOUT | sys::EPOLLRDHUP | sys::EPOLLET;
+        match sys::epoll_ctl(epfd, sys::EPOLL_CTL_ADD, fd, ev) {
+            Err(err) if err.raw_os_error() == Some(sys::EEXIST) => {
+                sys::epoll_ctl(epfd, sys::EPOLL_CTL_MOD, fd, ev)
+            }
+            r => r,
+        }
+    }
+
+    pub(super) fn wait(
+        epfd: i32,
+        events: &mut [Event],
+        timeout: Option<Duration>,
+        have_pwait2: &mut bool,
+    ) -> io::Result<usize> {
+        sys::epoll_wait(epfd, events, timeout, have_pwait2)
+    }
+
+    pub(super) fn decode(ev: &Event, eventfd: i32) -> Ready {
+        let (events, fd) = (ev.events, ev.data as i32);
+        if fd == eventfd {
+            let mut buf = 0u64;
+            // SAFETY: `buf` is a live 8-byte local, the size an eventfd read needs.
+            unsafe { sys::raw_read(fd, &mut buf as *mut u64 as *mut u8, 8) };
+            return Ready::Wake;
+        }
+        Ready::Fd {
+            fd,
+            read: events & (sys::EPOLLIN | sys::EPOLLHUP | sys::EPOLLERR | sys::EPOLLRDHUP) != 0,
+            write: events & (sys::EPOLLOUT | sys::EPOLLHUP | sys::EPOLLERR) != 0,
+        }
+    }
+}
+
+/// kqueue: read and write filters per fd, both `EV_CLEAR` (edge-triggered).
+/// The kqueue is the core's notifier, which already carries the
+/// `EVFILT_USER` wakeup event, so it belongs to the runtime, not to us.
+#[cfg(target_os = "macos")]
+mod os {
+    use super::Ready;
+    use crate::sys::{self, kevent};
+    use std::io;
+    use std::time::Duration;
+
+    pub(super) type Event = kevent;
+
+    pub(super) fn empty_event() -> Event {
+        kevent::new(0, 0, 0, 0)
+    }
+
+    pub(super) fn create(kqueue: i32) -> io::Result<i32> {
+        Ok(kqueue)
+    }
+
+    pub(super) fn destroy(_kqueue: i32) {}
+
+    /// Watch `fd` in both directions, edge-triggered. Fails for files that
+    /// cannot be watched for writing (regular files); the read filter,
+    /// which kqueue does accept for them, is taken off again.
+    pub(super) fn register(kq: i32, fd: i32) -> io::Result<()> {
+        let flags = sys::EV_ADD | sys::EV_CLEAR;
+        let changes = [
+            kevent::new(fd as usize, sys::EVFILT_READ, flags, 0),
+            kevent::new(fd as usize, sys::EVFILT_WRITE, flags, 0),
+        ];
+        let r = sys::kevent_change(kq, &changes);
+        if r.is_err() {
+            let del = kevent::new(fd as usize, sys::EVFILT_READ, sys::EV_DELETE, 0);
+            let _ = sys::kevent_change(kq, &[del]);
+        }
+        r
+    }
+
+    pub(super) fn wait(
+        kq: i32,
+        events: &mut [Event],
+        timeout: Option<Duration>,
+        _unused: &mut bool,
+    ) -> io::Result<usize> {
+        sys::kevent_wait(kq, events, timeout)
+    }
+
+    pub(super) fn decode(ev: &Event, _kq: i32) -> Ready {
+        match ev.filter {
+            sys::EVFILT_READ => Ready::Fd {
+                fd: ev.ident as i32,
+                read: true,
+                write: ev.flags & sys::EV_ERROR != 0,
+            },
+            sys::EVFILT_WRITE => Ready::Fd {
+                fd: ev.ident as i32,
+                read: ev.flags & sys::EV_ERROR != 0,
+                write: true,
+            },
+            // EVFILT_USER: a wakeup. `EV_CLEAR` already re-armed it.
+            _ => Ready::Wake,
+        }
+    }
+}
 
 const EVENTS: usize = 256;
 /// When tasks keep the core busy, look for I/O every this many ticks.
@@ -59,25 +205,21 @@ const EMPTY: FdEntry = FdEntry {
 pub(crate) struct Epoll {
     epfd: i32,
     eventfd: i32,
-    events: Box<[epoll_event]>,
+    events: Box<[Event]>,
     fds: Vec<FdEntry>,
     have_pwait2: bool,
     ticks: u32,
 }
 
 impl Epoll {
+    /// `eventfd` is the core's notifier: an eventfd on Linux, which goes
+    /// into the epoll set, or on macOS the kqueue this backend uses.
     pub(crate) fn new(eventfd: i32) -> io::Result<Epoll> {
-        let epfd = sys::epoll_create()?;
-        let setup = sys::set_nonblocking(eventfd)
-            .and_then(|_| sys::epoll_ctl(epfd, sys::EPOLL_CTL_ADD, eventfd, sys::EPOLLIN));
-        if let Err(e) = setup {
-            sys::close(epfd);
-            return Err(e);
-        }
+        let epfd = os::create(eventfd)?;
         Ok(Epoll {
             epfd,
             eventfd,
-            events: vec![epoll_event::default(); EVENTS].into_boxed_slice(),
+            events: vec![os::empty_event(); EVENTS].into_boxed_slice(),
             fds: vec![EMPTY; 1024],
             have_pwait2: true,
             ticks: 0,
@@ -116,13 +258,7 @@ impl Epoll {
                 if s == FdState::Unknown {
                     let _ = sys::set_nonblocking(fd);
                 }
-                let ev = sys::EPOLLIN | sys::EPOLLOUT | sys::EPOLLRDHUP | sys::EPOLLET;
-                let r = match sys::epoll_ctl(epfd, sys::EPOLL_CTL_ADD, fd, ev) {
-                    Err(err) if err.raw_os_error() == Some(sys::EEXIST) => {
-                        sys::epoll_ctl(epfd, sys::EPOLL_CTL_MOD, fd, ev)
-                    }
-                    r => r,
-                };
+                let r = os::register(epfd, fd);
                 e.readable = true;
                 e.writable = true;
                 e.state = if r.is_ok() {
@@ -160,7 +296,7 @@ impl Epoll {
 
 impl Drop for Epoll {
     fn drop(&mut self) {
-        sys::close(self.epfd);
+        os::destroy(self.epfd);
     }
 }
 
@@ -274,6 +410,22 @@ impl Driver {
                             sqe.pad2 = off as u64;
                         }
                         r
+                    }
+                    // A zero-length receive waits for data, as on io_uring.
+                    // macOS would return 0 at once, which reads as end of
+                    // stream, so peek at one byte to see whether any is
+                    // there (or the stream has ended).
+                    IORING_OP_RECV if s.len == 0 => {
+                        let mut byte = 0u8;
+                        match sys::raw_recv(
+                            fd,
+                            &mut byte,
+                            1,
+                            s.op_flags | sys::MSG_DONTWAIT | sys::MSG_PEEK,
+                        ) {
+                            r if r >= 0 => 0,
+                            r => r,
+                        }
                     }
                     IORING_OP_RECV => sys::raw_recv(
                         fd,
@@ -552,31 +704,25 @@ impl Driver {
     pub(super) fn epoll_wait(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
         loop {
             let ep = self.ep();
-            let n = match sys::epoll_wait(ep.epfd, &mut ep.events, timeout, &mut ep.have_pwait2) {
+            let n = match os::wait(ep.epfd, &mut ep.events, timeout, &mut ep.have_pwait2) {
                 Ok(n) => n,
                 Err(e) if e.raw_os_error() == Some(sys::EINTR) => 0,
                 Err(e) => return Err(e),
             };
             for i in 0..n {
                 let ep = self.ep();
-                let ev = ep.events[i];
-                let (events, fd) = (ev.events, ev.data as i32);
-                if fd == ep.eventfd {
-                    let mut buf = 0u64;
-                    // SAFETY: `buf` is a live 8-byte local, the size an
-                    // eventfd read needs.
-                    unsafe { sys::raw_read(fd, &mut buf as *mut u64 as *mut u8, 8) };
+                let Ready::Fd { fd, read, write } = os::decode(&ep.events[i], ep.eventfd) else {
                     continue;
-                }
+                };
                 if (fd as usize) >= ep.fds.len() || ep.fds[fd as usize].state != FdState::Registered
                 {
                     continue;
                 }
-                if events & (sys::EPOLLIN | sys::EPOLLHUP | sys::EPOLLERR | sys::EPOLLRDHUP) != 0 {
+                if read {
                     self.ep().set_ready(fd, false, true);
                     self.epoll_retry(fd, false);
                 }
-                if events & (sys::EPOLLOUT | sys::EPOLLHUP | sys::EPOLLERR) != 0 {
+                if write {
                     self.ep().set_ready(fd, true, true);
                     self.epoll_retry(fd, true);
                 }
