@@ -57,6 +57,16 @@ remote queue (Dekker-style, SeqCst on both sides), and calls
 another thread pushes to the remote queue and writes the eventfd only if the
 core is asleep.
 
+Before sleeping, a core may poll for new work for up to `Builder::spin`
+(50 µs by default). Waking a sleeping thread costs whoever wakes it several
+microseconds (an inter-processor interrupt, plus a VM exit on virtual
+machines), which under a steady stream of small requests is more than the
+request itself. The core keeps a running estimate of its idle gaps and polls
+only while that estimate is under the limit, so an idle or lightly loaded
+core still sleeps at once and burns no CPU. Polling is cheap with io_uring:
+it reads the ring's counters and its task-work flag, and enters the kernel
+only when there is something to collect.
+
 `spawn_on(core, || future)` sends a `Send` closure to another core, which
 builds the (possibly `!Send`) future there.
 

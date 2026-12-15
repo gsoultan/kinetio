@@ -443,3 +443,46 @@ fn spawn_on_core_whose_future_finished() {
         .unwrap();
     assert_eq!(out[0], Some(Ok(1)));
 }
+
+#[test]
+fn spin_setting_keeps_cross_core_wakeups_working() {
+    // Values bounce between two cores through channels, with polling
+    // before sleep off and with a long limit: every wake-up must arrive.
+    use kinetio::sync::mpsc;
+    for spin in [Duration::ZERO, Duration::from_millis(1)] {
+        let (to_1, from_0) = mpsc::channel::<u32>(1);
+        let (to_0, from_1) = mpsc::channel::<u32>(1);
+        let ends = [
+            std::sync::Mutex::new(Some((to_1, from_1))),
+            std::sync::Mutex::new(Some((to_0, from_0))),
+        ];
+        let out = kinetio::Builder::new()
+            .workers(2)
+            .spin(spin)
+            .run(|core| {
+                let (tx, mut rx) = ends[core].lock().unwrap().take().unwrap();
+                async move {
+                    let mut last = 0;
+                    if core == 0 {
+                        tx.send(1).await.unwrap();
+                    }
+                    while let Some(v) = rx.recv().await {
+                        last = v;
+                        if v >= 2_000 {
+                            break;
+                        }
+                        // Sleep now and then so the other core parks.
+                        if v % 100 == 0 {
+                            kinetio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        if tx.send(v + 1).await.is_err() {
+                            break;
+                        }
+                    }
+                    last
+                }
+            })
+            .unwrap();
+        assert!(out.iter().any(|&v| v >= 2_000), "spin {spin:?}: {out:?}");
+    }
+}
