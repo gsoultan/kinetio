@@ -329,6 +329,69 @@ stack, which takes most of the time. kinetio on io_uring is 1.4x faster
 than Tokio and 1.1x faster than Monoio, and allocates nothing.
 
 
+### UDP on one port shared by several cores
+
+`kinetio-bench udpmulti`, run on 2026-12-15 on the same kind of 4-vCPU VM
+(Linux 6.18.44). Every server core owns a socket on the same port, except
+"one shared socket", the usual Tokio setup, where every worker receives
+from one socket. "SO_REUSEPORT per core" lets the kernel hash each sender
+to a socket (`UdpSocket::bind_reuseport`); "UdpGroup" steers each datagram
+to the socket of the CPU that received it (`net::UdpGroup`). Monoio runs on
+both kinds of socket, so the steering and the runtime can be told apart.
+64 blocking client threads each send a 64-byte datagram and wait for the
+echo. One receive loop per socket; two 5-second runs each, both shown.
+
+On loopback a datagram is received on the CPU that sent it, so the layout
+decides what steering can do:
+
+**Shared CPUs**: server on all 4 CPUs, clients spread over the same 4. This
+is the shape of a server whose NIC has one receive queue per CPU (RSS).
+
+| server | requests/s | p50 | p99 | server CPU/request |
+|---|---:|---:|---:|---:|
+| kinetio epoll (UdpGroup) | **1,055k / 1,111k** | 54 µs | 134–143 µs | **1.81–1.95 µs** |
+| kinetio io_uring (UdpGroup) | 980k / 1,009k | 60 µs | 133–147 µs | 2.22–2.32 µs |
+| monoio (UdpGroup) | 908k / 965k | 63–64 µs | 122–148 µs | 2.33–2.47 µs |
+| kinetio io_uring (SO_REUSEPORT per core) | 236k / 252k | 228–238 µs | 794–852 µs | 7.75–8.28 µs |
+| kinetio epoll (SO_REUSEPORT per core) | 226k / 268k | 189–214 µs | 903–1342 µs | 6.96–8.18 µs |
+| monoio (SO_REUSEPORT per core) | 226k / 232k | 247–248 µs | 831–1072 µs | 8.44–8.59 µs |
+| tokio multi_thread (SO_REUSEPORT per core) | 238k / 247k | 219–230 µs | 965–1048 µs | 7.62–7.72 µs |
+| tokio multi_thread (one shared socket) | 239k / 248k | 241–250 µs | 567–602 µs | 8.28–8.58 µs |
+
+Steering by CPU serves 4.0–4.5x the requests of the hash at a quarter of
+the latency and 3.5–4x less server CPU per request: with the hash, three
+datagrams in four land on another core's socket, so each one costs a
+cross-CPU wakeup and the reply runs on cold caches. kinetio with a
+`UdpGroup` serves about 4.2–4.5x what Tokio serves, either way Tokio is
+set up.
+
+**Split CPUs**: server on CPUs 0–1, clients on 2–3. No datagram is
+received on a server CPU, so `UdpGroup` falls back to the hash and every
+row measures the runtime alone. The two client CPUs are the bottleneck
+here.
+
+| server | requests/s | p50 | p99 | server CPU/request |
+|---|---:|---:|---:|---:|
+| kinetio epoll (UdpGroup, hash fallback) | 295k / 336k | 182–202 µs | 377–479 µs | 5.93–6.63 µs |
+| kinetio epoll (SO_REUSEPORT per core) | 286k / 292k | 212–218 µs | 407–454 µs | 6.76–6.93 µs |
+| kinetio io_uring (UdpGroup, hash fallback) | 243k / 249k | 239–256 µs | 481–493 µs | 7.90–8.15 µs |
+| kinetio io_uring (SO_REUSEPORT per core) | 266k / 291k | 212–229 µs | 404–483 µs | 6.84–7.44 µs |
+| monoio (UdpGroup, hash fallback) | 232k / 247k | 251–269 µs | 500–510 µs | 8.05–8.42 µs |
+| monoio (SO_REUSEPORT per core) | 256k / 257k | 228–238 µs | 477–525 µs | 7.73–7.80 µs |
+| tokio multi_thread (SO_REUSEPORT per core) | 273k / 314k | 189–216 µs | 476–566 µs | 6.23–7.21 µs |
+| tokio multi_thread (one shared socket) | 190k / 243k | 258–331 µs | 466–558 µs | 8.11–10.33 µs |
+
+Without steering the runtimes are within the noise of each other, and the
+one shared socket is the slowest setup. kinetio's epoll driver is ahead of
+its io_uring driver for one-datagram-at-a-time UDP: each receive that finds
+the socket empty is parked in io_uring's poll machinery and completed
+through task work, which costs more than epoll's readiness wakeup followed
+by a direct `recvmsg`. A multishot receive into the buffer ring would
+remove that re-arm, as it does for TCP (`recv_stream`).
+
+`TASKS=4` (four receive loops per socket) moves the steered rows to
+0.93–1.01M requests/s, within the noise of one loop.
+
 ## HTTP with hyper
 
 `kinetio-bench http --quick`: hyper 1.x HTTP/1.1 server answering
