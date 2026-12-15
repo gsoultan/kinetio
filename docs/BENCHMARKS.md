@@ -685,3 +685,69 @@ whole run, divided by the requests measured scaled to the run's length.
   overshoot.
 * **Echo on Windows** is even: one round trip costs about 27 µs of server
   CPU on both, almost all of it in the kernel's loopback TCP path.
+
+## tachyon on kinetio
+
+[tachyon](https://github.com/gsoultan/tachyon) is an HTTP/1.1, HTTP/2,
+HTTP/3 and gRPC framework written on kinetio without hyper, tonic or
+prost. The bench runs it from git, patched onto this checkout of kinetio,
+through `tachyon::serve_on` on the same per-core listeners as the other
+rows (`ONLY=tachyon` runs its row alone). Its handler goes through
+tachyon's router, so it does more per request than `kinetio without
+hyper`, which only counts request bytes.
+
+One run on a 4 vCPU cloud VM (Linux 6.18), load generator on the cores
+the server does not use, 10 seconds per row. This machine moves by about
+10% from run to run.
+
+### HTTP/1.1 keep-alive, `WORKERS=1 CONNS=64,512`
+
+| server | 64 conns req/s | CPU/request | 512 conns req/s | CPU/request |
+|---|---:|---:|---:|---:|
+| kinetio without hyper | 153,895 | 6.46 µs | 107,637 | 9.18 µs |
+| tachyon on kinetio | 147,968 | 6.69 µs | 85,272 | 11.62 µs |
+| hyper on kinetio | 115,997 | 8.61 µs | 93,467 | 10.67 µs |
+| hyper on kinetio (RingStream) | 109,877 | 9.05 µs | 129,740 | 7.61 µs |
+| hyper on tokio | 108,891 | 9.14 µs | 107,895 | 9.22 µs |
+| hyper on monoio | 110,529 | 9.01 µs | 106,245 | 9.38 µs |
+
+### HTTP/1.1 keep-alive, `WORKERS=2 CONNS=64,512`
+
+| server | 64 conns req/s | CPU/request | 512 conns req/s | CPU/request |
+|---|---:|---:|---:|---:|
+| kinetio without hyper | 328,275 | 6.04 µs | 349,574 | 5.67 µs |
+| tachyon on kinetio | 262,056 | 7.59 µs | 265,542 | 7.49 µs |
+| hyper on kinetio | 275,363 | 7.21 µs | 278,421 | 7.15 µs |
+| hyper on kinetio (RingStream) | 304,361 | 6.52 µs | 301,489 | 6.57 µs |
+| hyper on tokio | 176,027 | 10.91 µs | 195,247 | 10.06 µs |
+| hyper on monoio | 262,977 | 7.41 µs | 218,610 | 9.08 µs |
+
+### gRPC unary, `SPIN_US=0 grpc`
+
+`SPIN_US=0` stops idle kinetio cores from polling before they sleep. The
+tonic clients cannot load one server core fully here, so with polling on
+the kinetio rows count their polling as CPU per request.
+
+| server | requests/s | server CPU/request | server allocs/request |
+|---|---:|---:|---:|
+| tachyon on kinetio (io_uring) | 75,002 | 6.88 µs | 11.0 |
+| kinetio (io_uring) + hyper h2 | 72,980 | 8.28 µs | 17.0 |
+| kinetio (epoll) + hyper h2 | 68,941 | 8.78 µs | 17.0 |
+| tokio + tonic transport::Server | 72,013 | 10.35 µs | 34.0 |
+| tokio + hyper h2 | 74,187 | 8.82 µs | 18.0 |
+
+### What the numbers say
+
+* On one core with 64 connections tachyon comes within 5% of kinetio with
+  no HTTP layer at all, and serves about 30% more than hyper on any of
+  the three runtimes.
+* For gRPC tachyon uses a third less CPU per call than tonic on Tokio and
+  a third of its allocations. Throughput is set by the tonic clients, so
+  all rows serve about the same rate.
+* With many connections, or on two cores, hyper over `RingStream` is
+  ahead of tachyon. RingStream does not wait for one send to finish before
+  it takes the next request; tachyon does. Receiving through the shared
+  buffer ring (multishot) was tried in tachyon's HTTP/1.1 read path and
+  made no measurable difference, so the gap is most likely on the send
+  side. On two cores tachyon and hyper on kinetio are within this
+  machine's run-to-run noise.
