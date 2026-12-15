@@ -194,6 +194,24 @@ impl TcpStream {
         super::stream::write_all(self.fd.0, buf).await
     }
 
+    /// Write the initialised part of `buf` once without copying it into the
+    /// kernel (`IORING_OP_SEND_ZC`). The future resolves after the kernel has
+    /// released the buffer, so it is safe to reuse.
+    ///
+    /// Zero-copy pays off for large writes (tens of KiB and up); for small
+    /// ones the page pinning costs more than the copy it saves, so use
+    /// [`write`](Self::write). Falls back to a copying send on the epoll
+    /// driver and on kernels without zero-copy support.
+    pub async fn write_zc<B: IoBuf>(&self, buf: B) -> BufResult<usize, B> {
+        super::stream::write_zc_at(self.fd.0, buf, 0).await
+    }
+
+    /// Write all of the initialised part of `buf` with zero-copy sends. See
+    /// [`write_zc`](Self::write_zc).
+    pub async fn write_all_zc<B: IoBuf>(&self, buf: B) -> BufResult<(), B> {
+        super::stream::write_all_zc(self.fd.0, buf).await
+    }
+
     /// Shut down the read half, the write half, or both.
     pub fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
         super::stream::shutdown(self.fd.0, how)

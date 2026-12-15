@@ -399,3 +399,78 @@ What changed:
 At these costs, most of what is left per operation is one or two locked
 instructions (about 6 ns each here) and, for timers, the clock read in
 `sleep`.
+
+## Zero-copy send, Unix datagrams, file metadata and gRPC
+
+Run on 2026-12-15, same VM and toolchain; tonic 0.14, hyper 1.
+
+Reproduce with `cd bench && cargo run --release -- iofeat`, `-- bulk` and
+`-- grpc`.
+
+### fs::metadata (300000 calls, one at a time)
+
+| runtime | time/call | CPU/call | allocs/call |
+|---|---:|---:|---:|
+| kinetio (io_uring) | 323.6 ns | 310.9 ns | 0.00 |
+| kinetio (epoll) | 285.3 ns | 277.6 ns | 0.00 |
+| tokio (current_thread) | 3807.4 ns | 1569.3 ns | 2.00 |
+| monoio (io_uring) | 1828.3 ns | 919.4 ns | 2.00 |
+
+CPU is the runtime thread only. Tokio runs each call on its blocking pool,
+whose threads are not counted. kinetio is 12x faster than Tokio and 5.7x
+faster than Monoio because it runs `statx` inline: io_uring cannot run
+`statx` without blocking, so it always passes it to a kernel worker thread,
+and that hand-off costs about five times the call itself when the inode is
+cached (kinetio measured 1.7 µs through io_uring against 0.3 µs inline).
+The cost is that a lookup that misses the cache blocks the core; use
+`spawn_blocking` for paths on slow or network filesystems. Paths shorter
+than 512 bytes are NUL-terminated on the stack, so the call does not
+allocate.
+
+### Unix datagram ping-pong (500000 round trips, 64 bytes, socketpair)
+
+| runtime | time/round trip | CPU/round trip | allocs/round trip |
+|---|---:|---:|---:|
+| kinetio (io_uring) | 1506.1 ns | 1493.4 ns | 0.00 |
+| kinetio (epoll) | 2163.7 ns | 2151.7 ns | 0.00 |
+| tokio (current_thread) | 2572.4 ns | 2556.0 ns | 0.00 |
+| monoio (io_uring) | 1971.2 ns | 1952.4 ns | 4.00 |
+
+`UnixDatagram::recv_from` returns the sender as a `UnixAddr` stored inline,
+so it does not allocate either.
+
+### Bulk TCP send, 8 GiB in 256 KiB writes, sender on 1 pinned core
+
+| runtime | throughput | sender CPU/GiB |
+|---|---:|---:|
+| kinetio (io_uring, send) | 2.39 GiB/s | 405.1 ms |
+| kinetio (io_uring, send_zc) | 2.66 GiB/s | 280.0 ms |
+| kinetio (epoll, send) | 2.60 GiB/s | 379.6 ms |
+| tokio (current_thread) | 2.65 GiB/s | 368.8 ms |
+| monoio (io_uring) | 2.36 GiB/s | 419.5 ms |
+
+Throughput is set by the blocking reader thread copying out of the socket,
+so every runtime lands within noise of the others (runs vary by about 15%
+on this VM). The sender's CPU is what zero-copy changes: `write_all_zc`
+skips the copy into the kernel and uses 24–31% less CPU than any copying
+send. Over loopback the kernel still copies once on the receiving side; on
+a real NIC that copy goes away too. Zero-copy only pays off for large
+writes (tens of KiB and up).
+
+### gRPC unary SayHello (tonic, HTTP/2): 4 connections x 16 in flight, server on 1 pinned core
+
+| server | requests/s | p50 | p99 | server CPU/request | server allocs/request | errors |
+|---|---:|---:|---:|---:|---:|---:|
+| kinetio (io_uring) + hyper h2 | 98452 | 616 µs | 1392 µs | 6.32 µs | 16.8 | 0 |
+| kinetio (epoll) + hyper h2 | 92943 | 648 µs | 1516 µs | 6.26 µs | 17.1 | 0 |
+| tokio + tonic transport::Server | 85378 | 709 µs | 1604 µs | 7.80 µs | 34.1 | 0 |
+| tokio + hyper h2 | 91326 | 659 µs | 1507 µs | 7.35 µs | 18.0 | 0 |
+
+The same tonic service and codec in every row. The load is tonic clients
+on a Tokio runtime on the other 3 CPUs, and they are the bottleneck:
+requests/s moves by ±15% between runs for every server. Server CPU per
+request is the stable number: kinetio needs 19% less than tonic's own
+server and 14% less than hyper's HTTP/2 on Tokio, with half the
+allocations of `tonic::transport::Server`. The allocations left are
+hyper's, h2's and prost's, not the runtime's. Monoio has no HTTP/2 server
+integration to compare with.

@@ -7,10 +7,17 @@ description = "Comparison benchmarks. The runtimes compared against are dependen
 
 [dependencies]
 kinetio = { path = "..", features = ["hyper"] }
-hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "service", "server", "http2"] }
 http-body-util = "0.1"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "io-util", "macros", "sync"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "io-util", "macros", "sync", "fs"] }
+tonic = { version = "0.14", features = ["server", "channel", "codegen"] }
+tonic-prost = "0.14"
+prost = "0.14"
+http = "1"
+http-body = "1"
+tower-service = "0.3"
+tokio-stream = { version = "0.1", default-features = false }
 monoio = { version = "0.2", default-features = false, features = ["iouring", "macros", "bytes"] }
 
 [profile.release]

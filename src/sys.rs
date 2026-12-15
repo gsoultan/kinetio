@@ -44,6 +44,7 @@ mod nr {
     pub const PREAD64: usize = 17;
     pub const PWRITE64: usize = 18;
     pub const OPENAT: usize = 257;
+    pub const STATX: usize = 332;
     pub const FSYNC: usize = 74;
     pub const FDATASYNC: usize = 75;
     pub const SOCKETPAIR: usize = 53;
@@ -86,6 +87,7 @@ mod nr {
     pub const PREAD64: usize = 67;
     pub const PWRITE64: usize = 68;
     pub const OPENAT: usize = 56;
+    pub const STATX: usize = 291;
     pub const FSYNC: usize = 82;
     pub const FDATASYNC: usize = 83;
     pub const SOCKETPAIR: usize = 199;
@@ -192,6 +194,7 @@ pub const EAGAIN: i32 = 11;
 pub const ENOMEM: i32 = 12;
 pub const EBUSY: i32 = 16;
 pub const EINVAL: i32 = 22;
+pub const EOPNOTSUPP: i32 = 95;
 pub const ETIME: i32 = 62;
 pub const ECANCELED: i32 = 125;
 pub const ENOSYS: i32 = 38;
@@ -486,6 +489,11 @@ impl SockAddrBuf {
 
     /// The path of a Unix socket address of length `len`, if it has one.
     pub fn unix_path(&self, len: u32) -> Option<std::path::PathBuf> {
+        self.unix_path_ref(len).map(Into::into)
+    }
+
+    /// Like [`unix_path`](Self::unix_path), borrowing instead of allocating.
+    pub fn unix_path_ref(&self, len: u32) -> Option<&std::path::Path> {
         use std::os::unix::ffi::OsStrExt;
         let len = (len as usize).min(self.bytes.len());
         if len <= 2 || u16::from_ne_bytes([self.bytes[0], self.bytes[1]]) != AF_UNIX {
@@ -496,7 +504,9 @@ impl SockAddrBuf {
         if end == 0 {
             return None;
         }
-        Some(std::ffi::OsStr::from_bytes(&raw[..end]).into())
+        Some(std::path::Path::new(std::ffi::OsStr::from_bytes(
+            &raw[..end],
+        )))
     }
 }
 
@@ -598,6 +608,14 @@ pub fn shutdown(fd: i32, how: usize) -> io::Result<()> {
 }
 
 pub const AT_FDCWD: i32 = -100;
+/// Do not follow a final symlink.
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+/// An empty path means the `dirfd` itself.
+pub const AT_EMPTY_PATH: u32 = 0x1000;
+/// `statx` mask: everything `stat` returns.
+pub const STATX_BASIC_STATS: u32 = 0x7ff;
+/// `statx` mask: creation time.
+pub const STATX_BTIME: u32 = 0x800;
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;
@@ -730,6 +748,8 @@ pub mod uring {
     pub const IOSQE_CQE_SKIP_SUCCESS: u8 = 1 << 6;
 
     /// `sqe.ioprio` for send/recv: arm the poll before trying (5.19+).
+    /// `sqe.ioprio` for `IORING_OP_SEND_ZC`: `buf_index` names a registered buffer.
+    pub const IORING_RECVSEND_FIXED_BUF: u16 = 1 << 2;
     pub const IORING_RECVSEND_POLL_FIRST: u16 = 1 << 0;
 
     /// `sqe.ioprio` for `IORING_OP_ACCEPT`: keep accepting (5.19+).
@@ -742,6 +762,12 @@ pub mod uring {
     /// More CQEs will follow for this request.
     pub const IORING_CQE_F_MORE: u32 = 1 << 1;
     pub const IORING_CQE_BUFFER_SHIFT: u32 = 16;
+    /// A zero-copy notification: the kernel no longer reads the buffer.
+    pub const IORING_CQE_F_NOTIF: u32 = 1 << 3;
+    /// Zero-copy send (6.0+). Posts the result, then a notification.
+    pub const IORING_OP_SEND_ZC: u8 = 47;
+    /// `statx` (5.6+).
+    pub const IORING_OP_STATX: u8 = 21;
     /// The provided buffer is only partly used; more data will follow in it.
     pub const IORING_CQE_F_BUF_MORE: u32 = 1 << 4;
     /// Buffer ring flag: consume buffers incrementally (6.12+).
@@ -1087,6 +1113,20 @@ pub unsafe fn raw_openat(dirfd: i32, path: *const u8, flags: u32, mode: u32) -> 
         flags as usize,
         mode as usize,
         0,
+        0,
+    )
+}
+
+/// `statx(2)`. `buf` must point to 256 writable bytes.
+#[inline(always)]
+pub unsafe fn raw_statx(dirfd: i32, path: *const u8, flags: u32, mask: u32, buf: *mut u8) -> isize {
+    raw6(
+        nr::STATX,
+        dirfd as isize as usize,
+        path as usize,
+        flags as usize,
+        mask as usize,
+        buf as usize,
         0,
     )
 }

@@ -155,7 +155,15 @@ per call holds the closure, result and waker.
      message header lives in the op slot's scratch memory, so it stays put
      while the kernel uses it. On epoll, regular files are always ready, so
      file operations run directly on the core.
-   * Still to do: zero-copy send (`SEND_ZC`), Unix datagrams, `statx`.
+   * Zero-copy send, Unix datagrams and metadata. Done:
+     `TcpStream::write_zc` submits `IORING_OP_SEND_ZC`, which posts two
+     completions: the result (flagged `F_MORE`), then a notification once
+     the kernel stops reading the buffer. The slot waits in a `ZcWait`
+     state between the two, so the future, and the buffer it returns,
+     resolve only after the notification; a dropped send stays an orphan
+     until then. `net::UnixDatagram` reuses the UDP message machinery and
+     returns the sender as an inline `UnixAddr`. `fs::metadata` calls
+     `statx` inline (see Known limits for why).
    * Channels. Done: `sync::oneshot` (one recycled block, no allocation
      after warmup) and `sync::mpsc`, a bounded ring of sequence-numbered
      slots. Senders claim a slot with one compare-and-swap; the single
@@ -187,7 +195,9 @@ per call holds the closure, result and waker.
    * Done: topology. `topology::numa_nodes()`, `node_of_cpu`, `current_cpu`
      and `current_node` read `/sys` and `getcpu`, and `Builder::cpus(list)`
      places cores on chosen CPUs, for example one runtime per NUMA node.
-   * Still to do: tonic example, HTTP/2 benchmark.
+   * gRPC. Done: `examples/grpc_hello.rs` serves a tonic service through
+     hyper's HTTP/2 connection on kinetio, and `bench -- grpc` compares it
+     with `tonic::transport::Server` on Tokio.
 
 ## Testing and correctness
 
@@ -223,5 +233,13 @@ per call holds the closure, result and waker.
   if its number is reused on that core.
 * A task blocked in synchronous code still stalls its core; use
   `spawn_blocking` for that.
+* `fs::metadata` runs `statx` inline on the calling core, because io_uring
+  always hands `statx` to a worker thread at five times the cost of a
+  cached lookup. A lookup that misses the cache (a cold disk, NFS) blocks
+  the core until it returns; use `spawn_blocking` for such paths.
+* A zero-copy send (`write_zc`) completes only after the kernel's
+  notification that it no longer reads the buffer, so the buffer is safe to
+  reuse when it comes back. Kernels without `IORING_OP_SEND_ZC` (before
+  6.0) and the epoll backend fall back to a copying send.
 * `spawn_blocking` and cross-core `spawn_on` are not allocation-free
   (one allocation each).

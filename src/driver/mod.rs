@@ -87,6 +87,12 @@ enum SlotState {
     /// resources (fds, buffers) are released as they arrive; the slot is
     /// freed by the final CQE.
     MultiOrphan,
+    /// A zero-copy send has its result (`res`) but the kernel still reads
+    /// the buffer until the notification CQE arrives.
+    ZcWait {
+        res: i32,
+        waker: Option<Waker>,
+    },
 }
 
 pub(crate) struct Slot {
@@ -385,6 +391,28 @@ impl Driver {
                         }
                         return;
                     }
+                    SlotState::ZcWait { res, waker } => {
+                        // The notification: the kernel is done with the buffer.
+                        if cqe.flags & IORING_CQE_F_NOTIF != 0 {
+                            let res = *res;
+                            if let Some(w) = waker.take() {
+                                w.wake();
+                            }
+                            slot.state = SlotState::Done { res, flags: 0 };
+                        }
+                        return;
+                    }
+                    SlotState::Pending { waker } if cqe.flags & IORING_CQE_F_MORE != 0 => {
+                        // First half of a zero-copy send: keep waiting.
+                        let waker = waker.take();
+                        slot.state = SlotState::ZcWait {
+                            res: cqe.res,
+                            waker,
+                        };
+                        return;
+                    }
+                    // An orphaned zero-copy send: wait for the notification.
+                    SlotState::Orphan { .. } if cqe.flags & IORING_CQE_F_MORE != 0 => return,
                     _ => {}
                 }
                 match std::mem::replace(
@@ -475,6 +503,7 @@ impl Driver {
                         | SlotState::Orphan { .. }
                         | SlotState::Multi { done: false, .. }
                         | SlotState::MultiOrphan
+                        | SlotState::ZcWait { .. }
                 ) {
                     self.epoll_cancel(idx);
                 }
@@ -490,6 +519,7 @@ impl Driver {
                         | SlotState::Orphan { .. }
                         | SlotState::Multi { done: false, .. }
                         | SlotState::MultiOrphan
+                        | SlotState::ZcWait { .. }
                 ) {
                     cancels.push((c * CHUNK + i) as u64);
                 }
@@ -513,6 +543,7 @@ impl Driver {
                         | SlotState::Orphan { .. }
                         | SlotState::Multi { done: false, .. }
                         | SlotState::MultiOrphan
+                        | SlotState::ZcWait { .. }
                 )
             });
             if (!pending && !self.eventfd_armed) || std::time::Instant::now() >= deadline {
@@ -769,7 +800,7 @@ impl<T: 'static> Future for Op<T> {
                     d.free_slot(idx);
                     Some(c)
                 }
-                SlotState::Pending { waker } => {
+                SlotState::Pending { waker } | SlotState::ZcWait { waker, .. } => {
                     match waker {
                         Some(w) if w.will_wake(cx.waker()) => {}
                         _ => *waker = Some(cx.waker().clone()),
