@@ -22,7 +22,10 @@ async fn hello(_: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible
 
 /// Child process: serve hyper on `workers` cores until stdin closes.
 pub fn serve(kind: &str, workers: usize) {
-    let first = reuseport_listener("127.0.0.1:0".parse().unwrap());
+    // `BIND=0.0.0.0:8080` serves on a fixed address, for a load generator
+    // on another machine (see docs/BENCHMARKS.md).
+    let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:0".into());
+    let first = reuseport_listener(bind.parse().expect("BIND must be ip:port"));
     let addr = first.local_addr().unwrap();
     let mut listeners = vec![first];
     for _ in 1..workers {

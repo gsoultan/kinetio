@@ -600,3 +600,20 @@ of the others.
 
 Telling these apart needs a machine with more cores, a real network card
 and the load generator on a second machine.
+
+### Running it on real hardware
+
+On the server, with the load generator on a second machine on the same
+network (so the client's cores and the loopback wake-ups are out of the
+picture):
+
+```sh
+cd bench && cargo build --release
+# One of: hyper-kinetio-ring, hyper-kinetio, hyper-tokio, hyper-monoio.
+# The last argument is the number of server cores. Stops when stdin closes.
+sleep infinity | BIND=0.0.0.0:8080 ./target/release/kinetio-bench serve hyper-kinetio-ring "$(nproc)"
+```
+
+On the client, any HTTP/1.1 keep-alive load generator, for example
+`wrk -t16 -c1000 -d30s http://SERVER:8080/`. Run each server at least five
+times, alternating between them, and compare medians.
