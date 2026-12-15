@@ -10,20 +10,11 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use crate::buf_ring::{BufPool, Lent, RingBuf, BGID};
-use crate::driver::{close_fd, MultiOp, Op};
+use crate::driver::{MultiOp, Op};
 use crate::sys::{self, uring::*, SockAddrBuf};
 use crate::BufResult;
 
-/// An owned socket fd, closed through the ring when dropped.
-struct Fd(i32);
-
-impl Drop for Fd {
-    fn drop(&mut self) {
-        if self.0 >= 0 {
-            close_fd(self.0);
-        }
-    }
-}
+use super::Fd;
 
 fn new_socket(addr: &SocketAddr) -> io::Result<Fd> {
     let family = if addr.is_ipv4() {
@@ -35,6 +26,7 @@ fn new_socket(addr: &SocketAddr) -> io::Result<Fd> {
 }
 
 /// A TCP listening socket.
+#[derive(Debug)]
 pub struct TcpListener {
     fd: Fd,
 }
@@ -69,6 +61,8 @@ impl TcpListener {
         let fd = self.fd.0;
         let op = Op::submit((), |_, slot| {
             let scratch = slot.scratch();
+            // SAFETY: the scratch cells belong to this op's slot, which nothing else uses until
+            // the op completes.
             unsafe { *scratch.addrlen.get() = std::mem::size_of::<SockAddrBuf>() as u32 };
             let (addr, addrlen) = (scratch.addr.get(), scratch.addrlen.get());
             slot.result_is_fd = true;
@@ -86,6 +80,7 @@ impl TcpListener {
         Ok((stream, peer))
     }
 
+    /// The address the listener is bound to.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         sys::getsockname(self.fd.0)
     }
@@ -108,6 +103,9 @@ impl AddrReader {
     }
 
     fn read(&self) -> io::Result<SocketAddr> {
+        // SAFETY: `addr` points into the accept op's slot, which is never freed and is only
+        // overwritten by a later submission; `accept` reads it right after the op completes,
+        // with nothing submitted in between.
         unsafe { (*self.addr).to_std() }
     }
 }
@@ -142,6 +140,7 @@ impl From<std::net::TcpListener> for TcpListener {
 ///
 /// Reads and writes take buffers by value and return them with the result,
 /// because io_uring owns the memory until the operation completes.
+#[derive(Debug)]
 pub struct TcpStream {
     fd: Fd,
     /// The last read left the socket empty, so the next one will most
@@ -166,6 +165,8 @@ impl TcpStream {
         let op = Op::submit((), |_, slot| {
             let (buf, len) = SockAddrBuf::from_std(&addr);
             let addr = slot.scratch().addr.get();
+            // SAFETY: the scratch cell belongs to this op's slot, which nothing else uses until
+            // the op completes.
             unsafe { *addr = buf };
             let mut sqe = io_uring_sqe::new(IORING_OP_CONNECT, fd);
             sqe.addr = addr as u64;
@@ -209,14 +210,17 @@ impl TcpStream {
         )
     }
 
+    /// Whether Nagle's algorithm is disabled.
     pub fn nodelay(&self) -> io::Result<bool> {
         Ok(sys::getsockopt_int(self.fd.0, sys::IPPROTO_TCP, sys::TCP_NODELAY)? != 0)
     }
 
+    /// The address of the remote end.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         sys::getpeername(self.fd.0)
     }
 
+    /// The local address of the connection.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         sys::getsockname(self.fd.0)
     }
@@ -272,6 +276,15 @@ pub struct Incoming<'a> {
     op: Option<MultiOp>,
     multishot: bool,
     delivered: u64,
+}
+
+impl std::fmt::Debug for Incoming<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Incoming")
+            .field("listener", self.listener)
+            .field("multishot", &self.multishot)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Incoming<'_> {
@@ -360,6 +373,16 @@ pub struct RecvStream<'a> {
     uring: bool,
     delivered: u64,
     eof: bool,
+}
+
+impl std::fmt::Debug for RecvStream<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecvStream")
+            .field("stream", self.stream)
+            .field("multishot", &self.multishot)
+            .field("eof", &self.eof)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RecvStream<'_> {
