@@ -70,7 +70,7 @@ Tokio-based libraries.
 For servers with many connections, `io::RingStream` implements the same
 traits but sends all of a loop turn's reads and writes to the kernel in one
 `io_uring_enter` (build the runtime with `Builder::buffer_ring`). With hyper
-on 2 cores it serves 1.5–2.1x Tokio's requests; see
+it serves 1.2–2.6x Tokio's requests and 1.04–1.37x Monoio's on 1 to 7 cores; see
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#hyper-through-the-io_uring-queue-ringstream).
 
 ### gRPC with tonic
