@@ -19,7 +19,13 @@ http-body = "1"
 tower-service = "0.3"
 tokio-stream = { version = "0.1", default-features = false }
 monoio-compat = { version = "0.2", features = ["hyper"] }
+# tachyon is the HTTP framework built on kinetio; the patch below makes it
+# run on this checkout of kinetio rather than the one it pins.
+tachyon = { git = "https://github.com/gsoultan/tachyon" }
 monoio = { version = "0.2", default-features = false, features = ["iouring", "macros", "bytes"] }
+
+[patch."https://github.com/gsoultan/kinetio"]
+kinetio = { path = ".." }
 
 [profile.release]
 lto = "fat"
