@@ -115,7 +115,7 @@ pub(crate) enum Proto {
     Http,
 }
 
-const HTTP_REQ: &[u8] = b"GET / HTTP/1.1\r\nHost: bench\r\n\r\n";
+pub(crate) const HTTP_REQ: &[u8] = b"GET / HTTP/1.1\r\nHost: bench\r\n\r\n";
 pub(crate) const HTTP_BODY: &[u8] = b"Hello, World!";
 const REPLY_MAX: usize = 512;
 

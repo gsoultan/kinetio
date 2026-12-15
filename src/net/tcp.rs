@@ -362,21 +362,9 @@ impl TcpStream {
     ///
     /// Fails if the runtime was built without a buffer pool.
     pub fn recv_stream(&self) -> io::Result<RecvStream<'_>> {
-        let pool = crate::runtime::with_driver(|d| d.pool().cloned()).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "no buffer pool: build the runtime with Builder::buffer_ring",
-            )
-        })?;
         Ok(RecvStream {
             stream: self,
-            uring: crate::runtime::with_driver(|d| d.is_uring()),
-            multishot: pool.kernel_mode(),
-            pool,
-            op: None,
-            user_op: None,
-            delivered: 0,
-            eof: false,
+            core: RecvCore::new()?,
         })
     }
 }
@@ -384,21 +372,15 @@ impl TcpStream {
 /// Data received by [`TcpStream::recv_stream`].
 pub struct RecvStream<'a> {
     stream: &'a TcpStream,
-    pool: Rc<BufPool>,
-    op: Option<MultiOp>,
-    user_op: Option<Op<Lent>>,
-    multishot: bool,
-    uring: bool,
-    delivered: u64,
-    eof: bool,
+    core: RecvCore,
 }
 
 impl std::fmt::Debug for RecvStream<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RecvStream")
             .field("stream", self.stream)
-            .field("multishot", &self.multishot)
-            .field("eof", &self.eof)
+            .field("multishot", &self.core.multishot)
+            .field("eof", &self.core.eof)
             .finish_non_exhaustive()
     }
 }
@@ -411,7 +393,48 @@ impl RecvStream<'_> {
 
     /// Poll for the next chunk of data; `None` at end of stream.
     pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<RingBuf>>> {
-        let fd = self.stream.fd.0;
+        self.core.poll_next(cx, self.stream.fd.0)
+    }
+}
+
+/// The receive side shared by [`RecvStream`] and
+/// [`RingStream`](crate::io::RingStream): buffers from the core's pool,
+/// multishot where the kernel has it.
+pub(crate) struct RecvCore {
+    pool: Rc<BufPool>,
+    op: Option<MultiOp>,
+    user_op: Option<Op<Lent>>,
+    multishot: bool,
+    uring: bool,
+    delivered: u64,
+    eof: bool,
+}
+
+impl RecvCore {
+    pub(crate) fn new() -> io::Result<RecvCore> {
+        let pool = crate::runtime::with_driver(|d| d.pool().cloned()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no buffer pool: build the runtime with Builder::buffer_ring",
+            )
+        })?;
+        Ok(RecvCore {
+            uring: crate::runtime::with_driver(|d| d.is_uring()),
+            multishot: pool.kernel_mode(),
+            pool,
+            op: None,
+            user_op: None,
+            delivered: 0,
+            eof: false,
+        })
+    }
+
+    /// Poll for the next chunk of data from `fd`; `None` at end of stream.
+    pub(crate) fn poll_next(
+        &mut self,
+        cx: &mut Context<'_>,
+        fd: i32,
+    ) -> Poll<Option<io::Result<RingBuf>>> {
         loop {
             if self.eof {
                 return Poll::Ready(None);
@@ -472,6 +495,11 @@ impl RecvStream<'_> {
                         // error: re-arm once a buffer comes back. The data
                         // waits in the socket meanwhile.
                         self.op = None;
+                        if !self.pool.exhausted() {
+                            // Buffers came back while this result was on
+                            // its way: nobody would wake us, so try again.
+                            continue;
+                        }
                         self.pool.wait_for_buffer(cx.waker());
                         return Poll::Pending;
                     }

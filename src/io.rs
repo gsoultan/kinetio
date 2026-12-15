@@ -21,7 +21,9 @@ use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 
+use crate::buf_ring::RingBuf;
 use crate::driver::Op;
+use crate::net::RecvCore;
 use crate::sys::{self, uring::*};
 
 /// A stream socket with poll-style `read`/`write`. Build one with
@@ -232,3 +234,222 @@ impl<S: AsRawFd> PollStream<S> {
 }
 
 impl<S: AsRawFd> Unpin for PollStream<S> {}
+
+/// Above this many unsent bytes, [`RingStream`] writes wait for the kernel
+/// to catch up instead of buffering more.
+const RING_HIGH_WATER: usize = 256 * 1024;
+
+/// A stream socket with poll-style `read`/`write` whose I/O goes through
+/// the io_uring queue instead of one system call per operation.
+///
+/// Reads come from the core's buffer pool (see
+/// [`Builder::buffer_ring`](crate::Builder::buffer_ring)): with io_uring one
+/// multishot receive stays armed for the connection, so a request costs no
+/// receive call at all. Writes are copied into a per-connection buffer
+/// that is reused, and handed to the kernel as one send request. Requests
+/// from every connection that became ready in the same turn of the event
+/// loop reach the kernel in a single `io_uring_enter`, where
+/// [`PollStream`] makes two system calls per request.
+///
+/// Prefer `RingStream` for servers with many connections; prefer
+/// [`PollStream`] where memory per connection matters most (it keeps no
+/// buffers) or the runtime has no buffer pool. `flush` waits until the
+/// kernel took everything written so far.
+pub struct RingStream<S: AsRawFd> {
+    recv: RecvCore,
+    /// A received chunk not fully handed out yet, and how much of it was.
+    cur: Option<RingBuf>,
+    cur_off: usize,
+    /// Written but not yet handed to the kernel.
+    wbuf: Vec<u8>,
+    /// The send in flight and how much of its buffer earlier sends took.
+    sending: Option<Op<Vec<u8>>>,
+    sent: usize,
+    /// The other of the two write buffers, kept for reuse.
+    spare: Vec<u8>,
+    // Last, so every request above is cancelled before the socket closes.
+    inner: S,
+}
+
+impl<S: AsRawFd + std::fmt::Debug> std::fmt::Debug for RingStream<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RingStream")
+            .field("inner", &self.inner)
+            .field("unsent", &self.wbuf.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: AsRawFd> RingStream<S> {
+    /// Wrap a connected stream socket. Fails if the runtime was built
+    /// without [`Builder::buffer_ring`](crate::Builder::buffer_ring).
+    pub fn new(inner: S) -> io::Result<Self> {
+        Ok(RingStream {
+            recv: RecvCore::new()?,
+            cur: None,
+            cur_off: 0,
+            wbuf: Vec::new(),
+            sending: None,
+            sent: 0,
+            spare: Vec::new(),
+            inner,
+        })
+    }
+
+    /// The wrapped socket.
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
+    /// Read into `dst`. `Ok(0)` means end of stream (or an empty `dst`).
+    pub fn poll_read(&mut self, cx: &mut Context<'_>, dst: &mut [u8]) -> Poll<io::Result<usize>> {
+        let len = dst.len();
+        // SAFETY: an initialised slice is a valid uninitialised one too, and the reader only
+        // writes to it.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut MaybeUninit<u8>, len)
+        };
+        self.poll_read_uninit(cx, dst)
+    }
+
+    /// Read into possibly uninitialised memory. The first `n` bytes of
+    /// `dst` are initialised when `Ok(n)` returns.
+    pub fn poll_read_uninit(
+        &mut self,
+        cx: &mut Context<'_>,
+        dst: &mut [MaybeUninit<u8>],
+    ) -> Poll<io::Result<usize>> {
+        if dst.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.cur.is_none() {
+            match ready!(self.recv.poll_next(cx, self.inner.as_raw_fd())) {
+                None => return Poll::Ready(Ok(0)),
+                Some(Err(e)) => return Poll::Ready(Err(e)),
+                Some(Ok(buf)) => {
+                    self.cur = Some(buf);
+                    self.cur_off = 0;
+                }
+            }
+        }
+        let buf = self.cur.as_ref().unwrap();
+        let rest = &buf[self.cur_off..];
+        let n = rest.len().min(dst.len());
+        // SAFETY: `rest` holds at least `n` initialised bytes, `dst` has room for `n`, and the
+        // pool's memory never overlaps the caller's slice.
+        unsafe { std::ptr::copy_nonoverlapping(rest.as_ptr(), dst.as_mut_ptr() as *mut u8, n) };
+        self.cur_off += n;
+        if self.cur_off == buf.len() {
+            // Hand the pool its buffer back as soon as it is empty.
+            self.cur = None;
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    /// Queue a send of `buf` from `from` on.
+    fn submit(&mut self, buf: Vec<u8>, from: usize) {
+        let fd = self.inner.as_raw_fd();
+        self.sent = from;
+        self.sending = Some(Op::submit(buf, |buf, _| {
+            let mut sqe = io_uring_sqe::new(IORING_OP_SEND, fd);
+            // SAFETY: `from < buf.len()`, so the pointer stays inside the buffer.
+            sqe.addr = unsafe { buf.as_ptr().add(from) } as u64;
+            sqe.len = (buf.len() - from).min(u32::MAX as usize) as u32;
+            sqe.op_flags = sys::MSG_NOSIGNAL;
+            sqe
+        }));
+    }
+
+    /// Start sending what is buffered, unless a send is already in flight.
+    fn kick(&mut self) {
+        if self.sending.is_none() && !self.wbuf.is_empty() {
+            let buf = std::mem::replace(&mut self.wbuf, std::mem::take(&mut self.spare));
+            self.submit(buf, 0);
+        }
+    }
+
+    /// Wait for the send in flight, then start the next one. Ready once no
+    /// send is in flight and nothing is buffered.
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            let Some(op) = self.sending.as_mut() else {
+                if self.wbuf.is_empty() {
+                    return Poll::Ready(Ok(()));
+                }
+                self.kick();
+                continue;
+            };
+            let (c, mut buf) = ready!(Pin::new(op).poll(cx));
+            self.sending = None;
+            let n = c.result()? as usize;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            let done = self.sent + n;
+            if done < buf.len() {
+                // The socket took only part of it: send the rest.
+                self.submit(buf, done);
+            } else {
+                buf.clear();
+                self.spare = buf;
+            }
+        }
+    }
+
+    /// Buffer `src` for sending and start a send if none is in flight.
+    /// Waits only when more than 256 KiB are unsent.
+    pub fn poll_write(&mut self, cx: &mut Context<'_>, src: &[u8]) -> Poll<io::Result<usize>> {
+        if self.wbuf.len() >= RING_HIGH_WATER {
+            ready!(self.poll_drain(cx))?;
+        }
+        self.wbuf.extend_from_slice(src);
+        self.kick();
+        Poll::Ready(Ok(src.len()))
+    }
+
+    /// Buffer several slices, as [`poll_write`](Self::poll_write) does.
+    pub fn poll_write_vectored(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if self.wbuf.len() >= RING_HIGH_WATER {
+            ready!(self.poll_drain(cx))?;
+        }
+        let mut n = 0;
+        for b in bufs {
+            self.wbuf.extend_from_slice(b);
+            n += b.len();
+        }
+        self.kick();
+        Poll::Ready(Ok(n))
+    }
+
+    /// Wait until the kernel took everything written so far.
+    pub fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_drain(cx)
+    }
+
+    /// Flush, then shut down the write half.
+    pub fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_drain(cx))?;
+        match sys::shutdown(self.inner.as_raw_fd(), sys::SHUT_WR) {
+            // Not connected (any more): nothing to shut down.
+            Err(e) if e.raw_os_error() == Some(sys::ENOTCONN) => Poll::Ready(Ok(())),
+            r => Poll::Ready(r),
+        }
+    }
+
+    /// Read into `dst`, as an async fn.
+    pub async fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        std::future::poll_fn(|cx| self.poll_read(cx, dst)).await
+    }
+
+    /// Write all of `src` and wait until the kernel took it.
+    pub async fn write_all(&mut self, src: &[u8]) -> io::Result<()> {
+        std::future::poll_fn(|cx| self.poll_write(cx, src)).await?;
+        std::future::poll_fn(|cx| self.poll_flush(cx)).await
+    }
+}
+
+impl<S: AsRawFd> Unpin for RingStream<S> {}
