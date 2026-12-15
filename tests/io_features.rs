@@ -90,6 +90,7 @@ fn tmp(name: &str) -> std::path::PathBuf {
     p
 }
 
+#[cfg(unix)]
 #[test]
 fn unix_datagram_bound_and_pair() {
     for (i, rt) in runtimes().into_iter().enumerate() {
@@ -160,6 +161,7 @@ fn file_metadata() {
             assert!(m.is_file());
             assert_eq!(m.len(), 12345);
             assert_eq!(m.modified().unwrap(), std_m.modified().unwrap());
+            #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
                 assert_eq!(m.ino(), std_m.ino());
@@ -171,19 +173,26 @@ fn file_metadata() {
             let f = fs::File::open(&path).await.unwrap();
             let fm = f.metadata().await.unwrap();
             assert_eq!(fm.len(), 12345);
+            #[cfg(unix)]
             assert_eq!(fm.ino(), m.ino());
 
             let dir = fs::metadata(std::env::temp_dir()).await.unwrap();
             assert_eq!(dir.file_type(), FileType::Dir);
 
-            let link = tmp(&format!("meta-link-{i}"));
-            std::os::unix::fs::symlink(&path, &link).unwrap();
-            assert!(fs::metadata(&link).await.unwrap().is_file());
-            assert!(fs::symlink_metadata(&link).await.unwrap().is_symlink());
+            // Creating a symlink on Windows needs a privilege CI may lack.
+            #[cfg(unix)]
+            let link = {
+                let link = tmp(&format!("meta-link-{i}"));
+                std::os::unix::fs::symlink(&path, &link).unwrap();
+                assert!(fs::metadata(&link).await.unwrap().is_file());
+                assert!(fs::symlink_metadata(&link).await.unwrap().is_symlink());
+                link
+            };
 
             let missing = fs::metadata(tmp("does-not-exist")).await.unwrap_err();
             assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
 
+            #[cfg(unix)]
             let _ = std::fs::remove_file(&link);
             let _ = std::fs::remove_file(&path);
         });

@@ -80,6 +80,7 @@ enum Backend {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Uring(Ring),
     /// Readiness: epoll on Linux, kqueue on macOS.
+    #[cfg_attr(windows, allow(dead_code))]
     Epoll(Epoll),
     /// I/O completion ports (Windows only).
     #[cfg(windows)]
@@ -175,6 +176,7 @@ pub(crate) struct Slot {
     /// epoll backend: a non-blocking connect is in progress.
     connecting: bool,
     /// epoll backend: next slot waiting on the same fd and direction.
+    #[cfg_attr(windows, allow(dead_code))]
     next_waiter: u32,
     /// IOCP backend: the `OVERLAPPED` and the rest of what an overlapped
     /// operation needs at a fixed address.
@@ -188,6 +190,9 @@ pub(crate) struct Scratch {
     /// For `sendmsg`/`recvmsg`: the header and its one iovec.
     pub(crate) msg: UnsafeCell<crate::sys::msghdr>,
     pub(crate) iov: UnsafeCell<crate::sys::iovec>,
+    /// IOCP backend: the request and reply of an AFD readiness poll.
+    #[cfg(windows)]
+    pub(crate) afd: UnsafeCell<crate::sys::AFD_POLL_INFO>,
 }
 
 impl Slot {
@@ -202,6 +207,8 @@ impl Slot {
                     iov_base: std::ptr::null_mut(),
                     iov_len: 0,
                 }),
+                #[cfg(windows)]
+                afd: UnsafeCell::new(crate::sys::AFD_POLL_INFO::zeroed()),
             })
         })
     }

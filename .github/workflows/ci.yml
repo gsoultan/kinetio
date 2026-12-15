@@ -43,6 +43,19 @@ jobs:
         env:
           STRESS_ROUNDS: "60"
 
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+      - run: cargo build --no-default-features
+      - run: cargo test --workspace
+      - run: cargo test --release --workspace --all-features
+      - run: cargo test --release --test stress
+        env:
+          STRESS_ROUNDS: "60"
+
   sanitizers:
     runs-on: ubuntu-24.04
     steps:

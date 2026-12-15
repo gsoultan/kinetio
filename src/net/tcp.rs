@@ -1,7 +1,6 @@
 use std::cell::Cell;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 
 use crate::buf::{IoBuf, IoBufMut};
 use std::future::Future;
@@ -40,6 +39,11 @@ impl TcpListener {
     /// Bind with `SO_REUSEPORT`, so every core can own a listener on the same
     /// port and the kernel spreads connections between them. This is the
     /// thread-per-core way to accept: no shared accept queue, no locks.
+    ///
+    /// Windows has no such option: there this returns
+    /// [`io::ErrorKind::Unsupported`]. Bind one listener and accept on one
+    /// core (accepted connections can be handed to other cores), or use
+    /// [`TcpListener::bind`].
     pub fn bind_reuseport(addr: impl ToSocketAddrs) -> io::Result<TcpListener> {
         Self::bind_with(addr, true)
     }
@@ -47,9 +51,22 @@ impl TcpListener {
     fn bind_with(addr: impl ToSocketAddrs, reuseport: bool) -> io::Result<TcpListener> {
         let addr = super::first_addr(addr)?;
         let fd = new_socket(&addr)?;
-        sys::setsockopt_int(fd.0, sys::SOL_SOCKET, sys::SO_REUSEADDR, 1)?;
+        // On Windows `SO_REUSEADDR` would let another socket steal the port
+        // (Windows sockets already allow a quick rebind), and there is no
+        // load-balancing `SO_REUSEPORT`.
+        #[cfg(unix)]
+        {
+            sys::setsockopt_int(fd.0, sys::SOL_SOCKET, sys::SO_REUSEADDR, 1)?;
+            if reuseport {
+                sys::setsockopt_int(fd.0, sys::SOL_SOCKET, sys::SO_REUSEPORT, 1)?;
+            }
+        }
+        #[cfg(windows)]
         if reuseport {
-            sys::setsockopt_int(fd.0, sys::SOL_SOCKET, sys::SO_REUSEPORT, 1)?;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows cannot share a listening port between sockets",
+            ));
         }
         sys::bind(fd.0, &addr)?;
         sys::listen(fd.0, 4096)?;
@@ -110,31 +127,10 @@ impl AddrReader {
     }
 }
 
-impl AsRawFd for TcpListener {
-    fn as_raw_fd(&self) -> RawFd {
-        self.fd.0
-    }
-}
-
-impl IntoRawFd for TcpListener {
-    fn into_raw_fd(mut self) -> RawFd {
-        std::mem::replace(&mut self.fd.0, -1)
-    }
-}
-
-impl FromRawFd for TcpListener {
-    unsafe fn from_raw_fd(fd: RawFd) -> Self {
-        TcpListener { fd: Fd(fd) }
-    }
-}
-
-impl From<std::net::TcpListener> for TcpListener {
-    fn from(l: std::net::TcpListener) -> Self {
-        TcpListener {
-            fd: Fd(l.into_raw_fd()),
-        }
-    }
-}
+super::raw_socket_impls!(TcpListener, std::net::TcpListener,
+    get: |l| l.fd.0,
+    take: |l| std::mem::replace(&mut l.fd.0, -1),
+    make: |fd| TcpListener { fd: Fd(fd) });
 
 /// A TCP connection.
 ///
@@ -244,29 +240,10 @@ impl TcpStream {
     }
 }
 
-impl AsRawFd for TcpStream {
-    fn as_raw_fd(&self) -> RawFd {
-        self.fd.0
-    }
-}
-
-impl FromRawFd for TcpStream {
-    unsafe fn from_raw_fd(fd: RawFd) -> Self {
-        TcpStream::from_fd(Fd(fd))
-    }
-}
-
-impl IntoRawFd for TcpStream {
-    fn into_raw_fd(mut self) -> RawFd {
-        std::mem::replace(&mut self.fd.0, -1)
-    }
-}
-
-impl From<std::net::TcpStream> for TcpStream {
-    fn from(s: std::net::TcpStream) -> Self {
-        TcpStream::from_fd(Fd(s.into_raw_fd()))
-    }
-}
+super::raw_socket_impls!(TcpStream, std::net::TcpStream,
+    get: |s| s.fd.0,
+    take: |s| std::mem::replace(&mut s.fd.0, -1),
+    make: |fd| TcpStream::from_fd(Fd(fd)));
 
 // ---------------------------------------------------------------------------
 // Multishot accept and receive
