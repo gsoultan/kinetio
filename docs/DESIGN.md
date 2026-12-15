@@ -121,7 +121,9 @@ Winsock's own `select` makes, completed through the same port. A handle can
 be tied to only one port, so packets for an operation another core started
 on it are posted on to that core's port. A core parks in
 `GetQueuedCompletionStatusEx` (up to 256 completions per call) and is woken
-with `PostQueuedCompletionStatus`. Everything is declared by hand in
+with `PostQueuedCompletionStatus`; a short park timeout is a
+high-resolution waitable timer tied to the port with
+`NtAssociateWaitCompletionPacket`, as Go's runtime does. Everything is declared by hand in
 `src/sys/windows.rs` with `raw-dylib` linking, so there are no dependencies
 and no import libraries.
 
@@ -274,8 +276,11 @@ per call holds the closure, result and waker.
   on one core and hand connections to others with `spawn_on`.
 * macOS does not let a program pin a thread to a CPU, so `Builder::pin_cores`
   has no effect there and `topology` reports no current CPU.
-* Timers on Windows wake with the system timer's granularity (15.6 ms by
-  default), as do Tokio's.
+* On Windows a parked core waits up to 100 ms on a high-resolution
+  waitable timer (Windows 10 1803 and later), whose expiry is posted to the
+  completion port, so short timers fire on time instead of on the next
+  15.6 ms system tick. Longer waits, and older Windows, use the port's own
+  timeout and are rounded up to that tick.
 * Registered buffers (`FixedBuf`), multishot accept and receive, and
   zero-copy send are io_uring features; elsewhere they fall back to the
   plain operations with the same results.

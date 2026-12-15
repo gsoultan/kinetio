@@ -427,6 +427,7 @@ pub const IPV6_V6ONLY: usize = 27;
 /// `SO_NOSIGPIPE` set instead.
 pub const MSG_NOSIGNAL: u32 = 0;
 pub const MSG_DONTWAIT: u32 = 0x80;
+pub const MSG_PEEK: u32 = 0x2;
 pub const SHUT_RD: usize = 0;
 pub const SHUT_WR: usize = 1;
 pub const SHUT_RDWR: usize = 2;

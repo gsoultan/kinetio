@@ -845,6 +845,7 @@ const F_GETFL: usize = 3;
 const F_SETFL: usize = 4;
 pub const SOCK_NONBLOCK: usize = 0o4000;
 pub const MSG_DONTWAIT: u32 = 0x40;
+pub const MSG_PEEK: u32 = 0x2;
 
 pub fn set_nonblocking(fd: i32) -> io::Result<()> {
     // SAFETY: no pointer arguments, so the kernel cannot touch our memory; a bad fd only yields

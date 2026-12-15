@@ -118,6 +118,9 @@ pub(crate) struct Iocp {
     /// The last listener seen and its address family, so `AcceptEx` can
     /// make a socket of the right kind without asking each time.
     listener: (i32, u16),
+    /// Wakes a parked core on time to well under a millisecond, where the
+    /// port's own timeout would wait for the next 15.6 ms system tick.
+    timer: Option<sys::HiResTimer>,
 }
 
 impl Iocp {
@@ -130,6 +133,7 @@ impl Iocp {
             afd: std::ptr::null_mut(),
             ticks: 0,
             listener: (-1, 0),
+            timer: sys::HiResTimer::new(),
         })
     }
 
@@ -775,8 +779,19 @@ impl Driver {
     pub(super) fn iocp_wait(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
         loop {
             let io = self.io();
+            let mut armed = false;
             let ms = match timeout {
                 None => INFINITE,
+                Some(d) if d.is_zero() => 0,
+                // A short timeout through the high-resolution timer: the
+                // port's own would round it up to the next system tick.
+                Some(d)
+                    if d < Duration::from_millis(100)
+                        && io.timer.as_ref().is_some_and(|t| t.arm(io.port, d)) =>
+                {
+                    armed = true;
+                    INFINITE
+                }
                 // Round up: never wake before a timer is due.
                 Some(d) => d.as_nanos().div_ceil(1_000_000).min(INFINITE as u128 - 1) as u32,
             };
@@ -792,6 +807,11 @@ impl Driver {
                     0,
                 )
             };
+            if armed {
+                if let Some(t) = &io.timer {
+                    t.disarm();
+                }
+            }
             if ok == 0 {
                 match sys::last_error() {
                     WAIT_TIMEOUT => n = 0,
