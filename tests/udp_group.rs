@@ -1,6 +1,7 @@
 //! Sharing one UDP port between cores: `UdpSocket::bind_reuseport` and
 //! `UdpGroup`, which steers each datagram to the socket of the CPU that
-//! received it.
+//! received it. Linux only: elsewhere the kernel does not spread datagrams.
+#![cfg(target_os = "linux")]
 
 use std::net::UdpSocket as StdUdp;
 use std::os::fd::{FromRawFd, IntoRawFd};

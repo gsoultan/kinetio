@@ -1,6 +1,6 @@
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::buf::{IoBuf, IoBufMut};
@@ -36,7 +36,11 @@ impl UdpSocket {
     /// port. The kernel hashes each datagram's source and destination to
     /// pick a socket, so one peer always reaches the same core. To deliver
     /// each datagram to the core whose CPU received it instead, use
-    /// [`UdpGroup`].
+    /// `UdpGroup` (Linux only).
+    ///
+    /// macOS accepts the option but does not spread unicast datagrams: the
+    /// most recently bound socket receives them all. Windows has no such
+    /// option, and there this returns [`io::ErrorKind::Unsupported`].
     pub fn bind_reuseport(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
         Self::bind_with(&super::first_addr(addr)?, true)
     }
@@ -50,8 +54,16 @@ impl UdpSocket {
         let sock = UdpSocket {
             fd: sys::socket(family, sys::SOCK_DGRAM)?,
         };
+        #[cfg(unix)]
         if reuseport {
             sys::setsockopt_int(sock.fd, sys::SOL_SOCKET, sys::SO_REUSEPORT, 1)?;
+        }
+        #[cfg(windows)]
+        if reuseport {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows cannot share a UDP port between sockets",
+            ));
         }
         sys::bind(sock.fd, addr)?;
         Ok(sock)
@@ -209,36 +221,14 @@ impl UdpSocket {
 
     /// Allow sending to broadcast addresses.
     pub fn set_broadcast(&self, on: bool) -> io::Result<()> {
-        const SO_BROADCAST: usize = 6;
-        sys::setsockopt_int(self.fd, sys::SOL_SOCKET, SO_BROADCAST, on as i32)
+        sys::setsockopt_int(self.fd, sys::SOL_SOCKET, sys::SO_BROADCAST, on as i32)
     }
 }
 
-impl AsRawFd for UdpSocket {
-    fn as_raw_fd(&self) -> RawFd {
-        self.fd
-    }
-}
-
-impl FromRawFd for UdpSocket {
-    unsafe fn from_raw_fd(fd: RawFd) -> Self {
-        UdpSocket { fd }
-    }
-}
-
-impl IntoRawFd for UdpSocket {
-    fn into_raw_fd(mut self) -> RawFd {
-        std::mem::replace(&mut self.fd, -1)
-    }
-}
-
-impl From<std::net::UdpSocket> for UdpSocket {
-    fn from(s: std::net::UdpSocket) -> Self {
-        UdpSocket {
-            fd: s.into_raw_fd(),
-        }
-    }
-}
+super::raw_socket_impls!(UdpSocket, std::net::UdpSocket,
+    get: |s| s.fd,
+    take: |s| std::mem::replace(&mut s.fd, -1),
+    make: |fd| UdpSocket { fd });
 
 /// One UDP socket per core, all on the same port, with each datagram
 /// delivered to the core running on the CPU that received it.
@@ -280,12 +270,14 @@ impl From<std::net::UdpSocket> for UdpSocket {
 /// Closing a socket of the group renumbers the others (the kernel moves
 /// the last one into the gap), so keep every socket open while the group
 /// serves.
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct UdpGroup {
     addr: SocketAddr,
     fds: Box<[AtomicI32]>,
 }
 
+#[cfg(target_os = "linux")]
 impl UdpGroup {
     /// Bind one socket per entry of `cpus` to `addr`, all with
     /// `SO_REUSEPORT`, and steer datagrams received on `cpus[i]` to socket
@@ -311,7 +303,7 @@ impl UdpGroup {
         // them; until then they are plain fds the group closes itself.
         let fds = socks
             .into_iter()
-            .map(|s| AtomicI32::new(s.into_raw_fd()))
+            .map(|mut s| AtomicI32::new(std::mem::replace(&mut s.fd, -1)))
             .collect();
         Ok(UdpGroup { addr, fds })
     }
@@ -347,6 +339,7 @@ impl UdpGroup {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for UdpGroup {
     fn drop(&mut self) {
         for slot in self.fds.iter() {
@@ -360,6 +353,7 @@ impl Drop for UdpGroup {
 
 /// A classic BPF program returning `i` for a datagram received on
 /// `cpus[i]`, and an out-of-range index (hash fallback) otherwise.
+#[cfg(target_os = "linux")]
 fn steer_by_cpu(cpus: &[usize]) -> Vec<sys::sock_filter> {
     const LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
     const ALU_SUB_K: u16 = 0x14; // BPF_ALU | BPF_SUB | BPF_K
@@ -391,7 +385,7 @@ fn steer_by_cpu(cpus: &[usize]) -> Vec<sys::sock_filter> {
     prog
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::steer_by_cpu;
 

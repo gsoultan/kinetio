@@ -4,23 +4,28 @@
 use std::time::Duration;
 
 use kinetio::net::{TcpListener, TcpStream};
-use kinetio::{spawn, Builder, DriverKind, Runtime};
+use kinetio::{spawn, Builder, Runtime};
 
+mod common;
+
+/// Runtimes with a buffer pool, on every driver that this system allows.
 fn runtimes() -> Vec<(&'static str, Runtime)> {
+    let (kind, name) = common::fallback();
     let mut v = vec![(
-        "epoll",
+        name,
         Builder::new()
-            .driver(DriverKind::Epoll)
+            .driver(kind)
             .buffer_ring(64, 1024)
             .build()
             .unwrap(),
     )];
-    if let Ok(rt) = Builder::new()
-        .driver(DriverKind::IoUring)
-        .buffer_ring(64, 1024)
-        .build()
-    {
-        v.push(("io_uring", rt));
+    for (kind, name) in common::drivers() {
+        if name == v[0].0 {
+            continue;
+        }
+        if let Ok(rt) = Builder::new().driver(kind).buffer_ring(64, 1024).build() {
+            v.push((name, rt));
+        }
     }
     v
 }
@@ -105,7 +110,7 @@ fn recv_stream_echo_and_eof() {
 fn held_buffers_apply_backpressure() {
     // A pool of 4 buffers: hold them all and the next receive waits instead
     // of failing; release them and it gets the data that waited.
-    for kind in [DriverKind::Epoll, DriverKind::IoUring] {
+    for (kind, _) in common::drivers() {
         let Ok(rt) = Builder::new().driver(kind).buffer_ring(4, 16).build() else {
             continue;
         };
@@ -169,8 +174,10 @@ fn dropping_streams_releases_everything() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn small_messages_share_a_buffer() {
+    use kinetio::DriverKind;
     // With incremental buffers, many small receives fit in one buffer; a
     // pool of 2 x 4 KiB then serves 100 held messages. Without them each
     // message needs a buffer, so only run the check where it applies.

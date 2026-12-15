@@ -27,6 +27,45 @@ jobs:
         env:
           STRESS_ROUNDS: "60"
 
+  macos:
+    # Apple silicon. The Intel build is checked below without running.
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: rustup target add x86_64-apple-darwin
+      - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-features --all-targets --target x86_64-apple-darwin -- -D warnings
+      - run: cargo build --no-default-features
+      - run: cargo test --workspace --no-fail-fast
+      - run: cargo test --release --workspace --all-features --no-fail-fast
+      - run: cargo test --release --test stress
+        env:
+          STRESS_ROUNDS: "60"
+      - name: Benchmark against Tokio
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: cargo run --release --manifest-path bench/Cargo.toml --no-default-features --bin portable | tee -a "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+      - run: cargo build --no-default-features
+      - run: cargo test --workspace --no-fail-fast
+      - run: cargo test --release --workspace --all-features --no-fail-fast
+      - run: cargo test --release --test stress
+        env:
+          STRESS_ROUNDS: "60"
+      - name: Benchmark against Tokio
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: cargo run --release --manifest-path bench/Cargo.toml --no-default-features --bin portable | tee -a "$GITHUB_STEP_SUMMARY"
+
   sanitizers:
     runs-on: ubuntu-24.04
     steps:
