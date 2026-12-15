@@ -12,7 +12,6 @@ pub(crate) struct Ring {
     /// What to pass to `io_uring_enter`: the ring fd, or its registered index.
     enter_fd: i32,
     enter_flags: u32,
-    features: u32,
     setup_flags: u32,
 
     // Submission queue.
@@ -52,6 +51,8 @@ impl Ring {
                 ..Default::default()
             };
             match setup(entries, &mut p) {
+                // SAFETY: `fd` is a ring the kernel just set up, and `p` is the parameter block
+                // it filled in for it.
                 Ok(fd) => return unsafe { Self::map(fd, p) },
                 Err(e) if e.raw_os_error() == Some(sys::EINVAL) => last = e,
                 Err(e) => return Err(e),
@@ -60,6 +61,11 @@ impl Ring {
         Err(last)
     }
 
+    /// Map the rings of a freshly set-up io_uring instance.
+    ///
+    /// # Safety
+    /// `fd` must be an io_uring fd and `p` the parameters `io_uring_setup`
+    /// returned for it; the ring takes ownership of `fd`.
     unsafe fn map(fd: i32, p: io_uring_params) -> io::Result<Ring> {
         let fail = |e| {
             sys::close(fd);
@@ -123,7 +129,6 @@ impl Ring {
             fd,
             enter_fd: fd,
             enter_flags: 0,
-            features: p.features,
             setup_flags: p.flags,
             sq_khead: at(sq_ptr, p.sq_off.head) as *const AtomicU32,
             sq_ktail,
@@ -154,6 +159,7 @@ impl Ring {
             resv: 0,
             data: self.fd as u64,
         };
+        // SAFETY: `upd` is a live local `io_uring_rsrc_update`, and we pass a count of 1.
         let r = unsafe {
             register(
                 self.fd,
@@ -180,16 +186,21 @@ impl Ring {
     #[inline]
     pub(crate) fn pending(&self) -> u32 {
         self.sq_tail
+            // SAFETY: `sq_khead` points into the SQ ring mapping, which lives as long as
+            // `self`.
             .wrapping_sub(unsafe { (*self.sq_khead).load(Acquire) })
     }
 
     /// Queue one SQE. Returns false when the submission ring is full.
     #[inline]
     pub(crate) fn push(&mut self, sqe: &io_uring_sqe) -> bool {
+        // SAFETY: as above.
         let head = unsafe { (*self.sq_khead).load(Acquire) };
         if self.sq_tail.wrapping_sub(head) >= self.sq_entries {
             return false;
         }
+        // SAFETY: the slot index is masked into `0..sq_entries`, the SQE array is mapped for
+        // that many entries, and the check above shows the kernel has consumed that slot.
         unsafe {
             ptr::write(self.sqes.add((self.sq_tail & self.sq_mask) as usize), *sqe);
         }
@@ -199,6 +210,7 @@ impl Ring {
 
     #[inline]
     fn kflags(&self) -> u32 {
+        // SAFETY: `sq_kflags` points into the SQ ring mapping, which lives as long as `self`.
         unsafe { (*self.sq_kflags).load(Acquire) }
     }
 
@@ -234,6 +246,8 @@ impl Ring {
 
     #[inline]
     fn publish(&mut self) -> u32 {
+        // SAFETY: `sq_ktail` points into the SQ ring mapping, which lives as long as `self`;
+        // only this thread writes it (`SINGLE_ISSUER`, and `Ring` is `!Send`).
         unsafe { (*self.sq_ktail).store(self.sq_tail, Release) };
         self.pending()
     }
@@ -267,6 +281,8 @@ impl Ring {
             }
             None => (ptr::null(), 0, 0),
         };
+        // SAFETY: `argp` is null or points to `arg`, whose `ts` points to `ts`; both live until
+        // the call returns. `argsz` is `arg`'s size.
         let r = unsafe {
             enter(
                 self.enter_fd,
@@ -293,25 +309,36 @@ impl Ring {
     /// Visit every available completion, then release them to the kernel.
     #[inline]
     pub(crate) fn reap(&mut self, mut f: impl FnMut(&io_uring_cqe)) -> usize {
+        // SAFETY: `cq_khead` and `cq_ktail` point into the CQ ring mapping, which lives as long
+        // as `self`.
         let mut head = unsafe { (*self.cq_khead).load(Relaxed) };
+        // SAFETY: as above.
         let tail = unsafe { (*self.cq_ktail).load(Acquire) };
         let n = tail.wrapping_sub(head) as usize;
         while head != tail {
+            // SAFETY: `head != tail`, so this entry was published by the kernel (Acquire on
+            // `tail` above), and the masked index is within the mapped CQE array.
             let cqe = unsafe { &*self.cqes.add((head & self.cq_mask) as usize) };
             f(cqe);
             head = head.wrapping_add(1);
         }
         if n > 0 {
+            // SAFETY: as above; storing `head` hands the visited entries back to the kernel.
             unsafe { (*self.cq_khead).store(head, Release) };
         }
         n
     }
 
     pub(crate) fn has_completions(&self) -> bool {
+        // SAFETY: `cq_khead` and `cq_ktail` point into the CQ ring mapping, which lives as long
+        // as `self`.
         unsafe { (*self.cq_khead).load(Relaxed) != (*self.cq_ktail).load(Acquire) }
     }
 
     /// Register fixed buffers (`IORING_REGISTER_BUFFERS`).
+    ///
+    /// # Safety
+    /// The memory each iovec describes must stay valid until the ring closes.
     pub(crate) unsafe fn register_buffers(&self, iovecs: &[iovec]) -> io::Result<()> {
         register(
             self.fd,
@@ -323,6 +350,10 @@ impl Ring {
     }
 
     /// Register a provided-buffer ring (Linux 5.19+).
+    ///
+    /// # Safety
+    /// `addr` must point to `entries` page-aligned, zeroed `io_uring_buf`
+    /// entries that stay valid until the ring closes.
     pub(crate) unsafe fn register_buf_ring(
         &self,
         addr: *mut u8,
@@ -345,15 +376,11 @@ impl Ring {
         )
         .map(|_| ())
     }
-
-    #[allow(dead_code)]
-    pub(crate) fn features(&self) -> u32 {
-        self.features
-    }
 }
 
 impl Drop for Ring {
     fn drop(&mut self) {
+        // SAFETY: these are the mappings `map` made, each with its own length, unmapped once.
         unsafe {
             for (p, len) in self.maps {
                 if !p.is_null() {

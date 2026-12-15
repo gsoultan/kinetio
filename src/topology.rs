@@ -22,7 +22,9 @@ use crate::sys;
 /// One NUMA node and the CPUs on it that this process may use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NumaNode {
+    /// The node number, as in `/sys/devices/system/node/node<id>`.
     pub id: usize,
+    /// CPUs of this node that this process may use, in order.
     pub cpus: Vec<usize>,
 }
 

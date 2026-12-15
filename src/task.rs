@@ -69,7 +69,11 @@ pub(crate) struct Header {
     join_waker: AtomicWaker,
 }
 
+// SAFETY: a `Header` is shared between threads only through its atomics (`state`, `owner`,
+// `join_waker`) and, under the run-queue protocol, `queue_next`. The `Cell` fields and
+// `local_join_waker` are touched only on the owner thread, as documented on each field.
 unsafe impl Send for Header {}
+// SAFETY: see `Send` above.
 unsafe impl Sync for Header {}
 
 struct Vtable {
@@ -163,6 +167,8 @@ impl<F: Future + 'static> TaskCell<F> {
     fn allocate(future: F, owner: *const Shared, state: usize, remote_join: bool) -> TaskRef {
         let vtable: &'static Vtable = &Self::VTABLE;
         let p = crate::pool::allocate(vtable.layout) as *mut TaskCell<F>;
+        // SAFETY: `allocate` returned a block of `vtable.layout`, which is `TaskCell<F>`'s
+        // layout, so it is large and aligned enough for the write.
         unsafe {
             ptr::write(
                 p,
@@ -470,15 +476,18 @@ pub enum JoinError {
 }
 
 impl JoinError {
+    /// Whether the task was cancelled.
     pub fn is_cancelled(&self) -> bool {
         matches!(self, JoinError::Cancelled)
     }
 
+    /// Whether the task panicked.
     pub fn is_panic(&self) -> bool {
         matches!(self, JoinError::Panic(_))
     }
 
-    /// Resume the panic on the current thread.
+    /// The panic payload, to pass to [`std::panic::resume_unwind`]. For a
+    /// cancelled task, a payload saying so.
     pub fn into_panic(self) -> Box<dyn Any + Send + 'static> {
         match self {
             JoinError::Panic(p) => p,
@@ -526,6 +535,7 @@ impl<T> JoinHandle<T> {
     /// time that core runs, and awaiting the handle yields `JoinError::Cancelled`.
     pub fn abort(&self) {
         let h = self.raw;
+        // SAFETY: the handle holds a reference, so the task memory is alive.
         unsafe {
             let state = &(*h).state;
             let mut cur = state.load(Acquire);
@@ -553,6 +563,7 @@ impl<T> JoinHandle<T> {
 
     /// Whether the task has finished (with output, panic or cancellation).
     pub fn is_finished(&self) -> bool {
+        // SAFETY: the handle holds a reference, so the task memory is alive.
         unsafe { (*self.raw).state.load(Acquire) & COMPLETE != 0 }
     }
 }
@@ -562,6 +573,10 @@ impl<T> Future for JoinHandle<T> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let h = self.raw;
+        // SAFETY: the handle holds a reference, so the task is alive. `local_join_waker` is
+        // touched only on the owner thread, which is this one for a local task (`JoinHandle` is
+        // `!Send`), and `read_output` writes an `Option<Result<T, JoinError>>`, the type of
+        // `out`.
         unsafe {
             if (*h).state.load(Acquire) & COMPLETE == 0 {
                 if (*h).remote_join {
@@ -590,6 +605,8 @@ impl<T> Future for JoinHandle<T> {
 impl<T> Drop for JoinHandle<T> {
     fn drop(&mut self) {
         let h = self.raw;
+        // SAFETY: the handle's reference keeps the task alive until the `ref_dec` or `dealloc`
+        // below, which consume it.
         unsafe {
             let state = &(*h).state;
             if !(*h).remote_join && (self.taken || state.load(Acquire) & COMPLETE == 0) {
@@ -660,6 +677,8 @@ impl LocalQueue {
         if h.is_null() {
             return None;
         }
+        // SAFETY: `h` is the head of this queue, so it is a live task (the queue holds a
+        // reference); only the owner thread touches the queue.
         unsafe {
             let next = *(*h).queue_next.get();
             self.head.set(next);
@@ -778,6 +797,9 @@ struct InjectorInner {
     active: usize,
 }
 
+// SAFETY: the raw task pointers in `InjectorInner` are only read or written with the mutex
+// held, and the tasks they point to are `Send` until a core adopts them (only `spawn_balanced`
+// pushes here).
 unsafe impl Send for InjectorInner {}
 
 impl Injector {
@@ -833,6 +855,8 @@ impl Injector {
         }
         let mut last = first;
         let mut n = 1;
+        // SAFETY: every task linked from `q.head` is live (the injector holds its queue
+        // reference), and we hold the lock.
         unsafe {
             while n < max {
                 let next = *(*last).queue_next.get();
@@ -914,6 +938,7 @@ impl OwnedList {
         if h.is_null() {
             None
         } else {
+            // SAFETY: `h` is the head of this list, so it is linked here, on the owner thread.
             unsafe { self.remove(h) };
             Some(h)
         }

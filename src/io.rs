@@ -39,7 +39,16 @@ pub struct PollStream<S: AsRawFd> {
     drained: bool,
 }
 
+impl<S: AsRawFd + std::fmt::Debug> std::fmt::Debug for PollStream<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PollStream")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S: AsRawFd> PollStream<S> {
+    /// Wrap a connected stream socket.
     pub fn new(inner: S) -> Self {
         PollStream {
             inner,
@@ -49,10 +58,12 @@ impl<S: AsRawFd> PollStream<S> {
         }
     }
 
+    /// The wrapped socket.
     pub fn get_ref(&self) -> &S {
         &self.inner
     }
 
+    /// Unwrap the socket. A readiness wait still in flight is cancelled.
     pub fn into_inner(self) -> S {
         self.inner
     }
@@ -98,6 +109,8 @@ impl<S: AsRawFd> PollStream<S> {
         let fd = self.inner.as_raw_fd();
         loop {
             if self.rpoll.is_none() && !self.drained {
+                // SAFETY: `dst` is a live, exclusive slice of `dst.len()` bytes; `recv` writes
+                // at most that many.
                 let r = unsafe {
                     sys::raw_recv(
                         fd,
@@ -133,6 +146,7 @@ impl<S: AsRawFd> PollStream<S> {
         let fd = self.inner.as_raw_fd();
         loop {
             if self.wpoll.is_none() {
+                // SAFETY: `src` is a live slice of `src.len()` bytes; `send` only reads it.
                 let r = unsafe {
                     sys::raw_send(
                         fd,
@@ -168,6 +182,9 @@ impl<S: AsRawFd> PollStream<S> {
                 msg.msg_iov = bufs.as_ptr() as *mut sys::iovec;
                 msg.msg_iovlen = bufs.len().min(1024);
                 let r =
+                    // SAFETY: `msg` is a live local whose iovec array is `bufs`, which outlives
+                    // the call; `IoSlice` is guaranteed to have the layout of `struct iovec` on
+                    // Unix.
                     unsafe { sys::raw_sendmsg(fd, &msg, sys::MSG_DONTWAIT | sys::MSG_NOSIGNAL) };
                 match r {
                     r if r >= 0 => return Poll::Ready(Ok(r as usize)),
@@ -191,7 +208,7 @@ impl<S: AsRawFd> PollStream<S> {
     pub fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match sys::shutdown(self.inner.as_raw_fd(), sys::SHUT_WR) {
             // Not connected (any more): nothing to shut down.
-            Err(e) if e.raw_os_error() == Some(107) => Poll::Ready(Ok(())),
+            Err(e) if e.raw_os_error() == Some(sys::ENOTCONN) => Poll::Ready(Ok(())),
             r => Poll::Ready(r),
         }
     }
