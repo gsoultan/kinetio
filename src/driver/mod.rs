@@ -313,6 +313,20 @@ impl Driver {
         Ok(())
     }
 
+    /// Collect completions right now, for a core polling before it sleeps.
+    /// On epoll this is a zero-timeout `epoll_wait` every time.
+    #[inline]
+    pub(crate) fn poll_now(&mut self) -> io::Result<()> {
+        match &mut self.backend {
+            Backend::Uring(ring) => {
+                ring.submit()?;
+                self.reap();
+            }
+            Backend::Epoll(_) => self.epoll_wait(Some(Duration::ZERO))?,
+        }
+        Ok(())
+    }
+
     /// Flush submissions and sleep until an event or the timeout.
     pub(crate) fn park(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         match &mut self.backend {

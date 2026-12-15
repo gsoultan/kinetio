@@ -18,6 +18,7 @@ http = "1"
 http-body = "1"
 tower-service = "0.3"
 tokio-stream = { version = "0.1", default-features = false }
+monoio-compat = { version = "0.2", features = ["hyper"] }
 monoio = { version = "0.2", default-features = false, features = ["iouring", "macros", "bytes"] }
 
 [profile.release]

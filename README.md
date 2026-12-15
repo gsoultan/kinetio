@@ -99,6 +99,11 @@ request. Tokio serves 91k to 122k with 8.1 to 11.4 µs. About 80% of the
 server's CPU in both is the kernel's TCP code; see
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#http-with-hyper).
 
+On 2 of the 4 cores, hyper on kinetio serves 276k requests/s at 64
+connections and 246k at 1000, against Tokio's 189k and 202k, with 17–29%
+less CPU per request
+([multi-core numbers](docs/BENCHMARKS.md#http-with-hyper-on-several-cores)).
+
 The TCP load generator shares the same 4 vCPUs, so those rows are bounded by
 the clients and loopback TCP; see the notes in the benchmark file. That file
 also has the epoll backend's numbers and a multi-core echo comparison
