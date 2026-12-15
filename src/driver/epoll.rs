@@ -172,6 +172,7 @@ fn wants_write(sqe: &io_uring_sqe) -> bool {
         op => matches!(
             op,
             IORING_OP_SEND
+                | IORING_OP_SEND_ZC
                 | IORING_OP_SENDMSG
                 | IORING_OP_WRITE
                 | IORING_OP_WRITE_FIXED
@@ -280,7 +281,9 @@ impl Driver {
                         s.len as usize,
                         s.op_flags | sys::MSG_DONTWAIT,
                     ),
-                    IORING_OP_SEND => sys::raw_send(
+                    // Zero-copy has no readiness form: a plain send copies, and
+                    // the buffer is free as soon as it returns.
+                    IORING_OP_SEND | IORING_OP_SEND_ZC => sys::raw_send(
                         fd,
                         s.addr as *const u8,
                         s.len as usize,

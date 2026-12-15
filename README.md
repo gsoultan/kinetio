@@ -67,6 +67,14 @@ hyper; `compat::HyperExecutor` spawns hyper's background tasks. See
 `tokio-io` feature adds `tokio::io::AsyncRead`/`AsyncWrite` for other
 Tokio-based libraries.
 
+### gRPC with tonic
+
+tonic's generated services are tower services, so hyper's HTTP/2
+connection serves them on kinetio directly; `examples/grpc_hello.rs`
+shows how (`cargo run --release --features hyper --example grpc_hello`).
+It uses 19% less server CPU per call than `tonic::transport::Server` on
+Tokio, with half the allocations.
+
 ## Performance
 
 Single core each, same machine (4 vCPU VM), from [docs/BENCHMARKS.md](docs/BENCHMARKS.md):
@@ -80,6 +88,10 @@ Single core each, same machine (4 vCPU VM), from [docs/BENCHMARKS.md](docs/BENCH
 | 10k concurrent sleeps, CPU per sleep | **196 ns**, 0 allocs | 404 ns, 1 alloc | 344 ns, 1 alloc |
 | TCP echo, 1 conn, requests/s | **31.7k** | 26.7k | 23.6k |
 | TCP echo, 32 conns, server CPU per request | **13.1 µs** | 14.0 µs | 17.5 µs |
+| `fs::metadata`, time per call | **0.29–0.32 µs**, 0 allocs | 3.8 µs, 2 allocs | 1.8 µs, 2 allocs |
+| Unix datagram round trip | **1.51 µs**, 0 allocs | 2.57 µs | 1.97 µs, 4 allocs |
+| bulk send, CPU per GiB (`write_all_zc`) | **280 ms** | 369 ms | 420 ms |
+| gRPC (tonic), server CPU per call | **6.3 µs** | 7.8 µs | – |
 
 HTTP/1.1 keep-alive with hyper, 64 connections, server on 1 core, 0 errors:
 kinetio serves 149k to 163k requests/s with 5.9 to 6.6 µs of CPU per
@@ -125,6 +137,11 @@ keeping the work on one core. `sync::mpsc` and `sync::oneshot` pass values
 between tasks and cores without allocating, 2.3–4.3x faster than Tokio's.
 Timers run on a hierarchical timing wheel (about 4.4x less CPU per sleep
 than Tokio), and UDP, Unix sockets and files (`kinetio::fs`) are in.
+
+The I/O set also has zero-copy send (`TcpStream::write_zc` and
+`write_all_zc`, through `IORING_OP_SEND_ZC`), Unix datagram sockets
+(`net::UnixDatagram`) and file metadata (`fs::metadata`,
+`fs::symlink_metadata`, `File::metadata`, through `statx`).
 
 Phase 3 adds the ecosystem: hyper and axum run on kinetio through
 `io::PollStream` (features `hyper` and `tokio-io`), `#[kinetio::main]` and
