@@ -195,6 +195,18 @@ per call holds the closure, result and waker.
      message header lives in the op slot's scratch memory, so it stays put
      while the kernel uses it. On epoll, regular files are always ready, so
      file operations run directly on the core.
+   * One UDP port on every core. Done: `UdpSocket::bind_reuseport`
+     mirrors the TCP listener, and `net::UdpGroup` binds one
+     `SO_REUSEPORT` socket per core and attaches a classic BPF program
+     (`SO_ATTACH_REUSEPORT_CBPF`) that loads the receiving CPU and returns
+     the index of that CPU's socket: `ret A` (after one subtraction) when
+     the cores sit on consecutive CPUs, otherwise a chain of
+     compare-and-return pairs. An index past the end makes the kernel fall
+     back to its hash. The kernel numbers a group's sockets in bind order,
+     so the group binds them all on one thread before the cores start and
+     each core then takes its own; that is why it is a separate type
+     rather than a per-core `bind`. cBPF needs no privileges, unlike an
+     eBPF `SK_REUSEPORT` program.
    * Zero-copy send, Unix datagrams and metadata. Done:
      `TcpStream::write_zc` submits `IORING_OP_SEND_ZC`, which posts two
      completions: the result (flagged `F_MORE`), then a notification once

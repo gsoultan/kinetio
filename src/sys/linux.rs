@@ -419,6 +419,7 @@ pub const SO_REUSEADDR: usize = 2;
 pub const SO_ERROR: usize = 4;
 pub const SO_REUSEPORT: usize = 15;
 pub const SO_BROADCAST: usize = 6;
+pub const SO_ATTACH_REUSEPORT_CBPF: usize = 51;
 pub const IPPROTO_TCP: usize = 6;
 pub const IPPROTO_IPV6: usize = 41;
 pub const TCP_NODELAY: usize = 1;
@@ -701,6 +702,49 @@ pub fn setsockopt_int(fd: i32, level: usize, name: usize, value: i32) -> io::Res
             name,
             &value as *const i32 as usize,
             4,
+            0,
+        )
+        .map(|_| ())
+    }
+}
+
+/// One classic BPF instruction (`struct sock_filter`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct sock_filter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+#[repr(C)]
+struct sock_fprog {
+    len: u16,
+    filter: *const sock_filter,
+}
+
+/// Attach a classic BPF program that picks the socket of a `SO_REUSEPORT`
+/// group for each packet: its return value is the index of the socket, in
+/// the order they joined the group. An index past the end falls back to the
+/// kernel's hash.
+pub fn attach_reuseport_cbpf(fd: i32, prog: &[sock_filter]) -> io::Result<()> {
+    let len = u16::try_from(prog.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "BPF program too long"))?;
+    let fprog = sock_fprog {
+        len,
+        filter: prog.as_ptr(),
+    };
+    // SAFETY: `fprog` is a live local pointing at `prog`, which outlives the call, and its size is
+    // passed with it; the kernel copies the program before returning.
+    unsafe {
+        syscall(
+            nr::SETSOCKOPT,
+            fd as usize,
+            SOL_SOCKET,
+            SO_ATTACH_REUSEPORT_CBPF,
+            &fprog as *const sock_fprog as usize,
+            std::mem::size_of::<sock_fprog>(),
             0,
         )
         .map(|_| ())

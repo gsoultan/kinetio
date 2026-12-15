@@ -684,6 +684,19 @@ impl Builder {
         self
     }
 
+    /// The CPU each core will be pinned to, by core index: the list given
+    /// to [`cpus`](Self::cpus) (or the CPUs this process may use), repeated
+    /// if there are more workers than CPUs. Pass it to
+    /// [`UdpGroup::bind`](crate::net::UdpGroup::bind) so that each core
+    /// receives the datagrams its own CPU took in.
+    pub fn core_cpus(&self) -> Vec<usize> {
+        let cpus = self.cpus.clone().unwrap_or_else(sys::allowed_cpus);
+        if cpus.is_empty() {
+            return Vec::new();
+        }
+        (0..self.workers).map(|i| cpus[i % cpus.len()]).collect()
+    }
+
     /// Pin each worker of [`Builder::run`] to its own CPU. On by default.
     pub fn pin_cores(mut self, pin: bool) -> Self {
         self.pin = pin;

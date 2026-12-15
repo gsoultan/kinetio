@@ -8,6 +8,8 @@ mod unix;
 
 pub(crate) use tcp::RecvCore;
 pub use tcp::{Incoming, RecvStream, TcpListener, TcpStream};
+#[cfg(target_os = "linux")]
+pub use udp::UdpGroup;
 pub use udp::UdpSocket;
 #[cfg(unix)]
 pub use unix::{UnixAddr, UnixDatagram, UnixListener, UnixStream};
