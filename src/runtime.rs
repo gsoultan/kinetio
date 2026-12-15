@@ -430,8 +430,21 @@ impl Core {
             }
             let spent = t0.elapsed();
             if spent.as_nanos() >= budget as u128 {
-                // Nothing came. The sleep that follows adds the rest of
-                // the gap to the estimate.
+                // Nothing came; we are about to sleep. A waker may have
+                // cleared `sleeping` while we polled (`unpark` does, e.g.
+                // for an injected task another core then took), and then
+                // later wakers would not write the eventfd. Set it again and
+                // look once more, as the plain park path does.
+                self.shared.sleeping.store(true, SeqCst);
+                if !self.queue.is_empty()
+                    || !self.shared.remote.is_empty()
+                    || self.shared.main_woken.load(SeqCst)
+                    || self.injector.len() > 0
+                {
+                    return true;
+                }
+                // The sleep that follows adds the rest of the gap to the
+                // estimate.
                 return false;
             }
         }
