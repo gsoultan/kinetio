@@ -829,6 +829,23 @@ impl<T: 'static> Op<T> {
 // and an orphaned op moves `T` into its slot anyway.
 impl<T: 'static> Unpin for Op<T> {}
 
+impl<T: 'static> Op<T> {
+    /// The result if the request has completed, without asking to be woken
+    /// when it does.
+    pub(crate) fn try_take(&mut self) -> Option<(Completion, T)> {
+        let idx = self.idx;
+        let c = crate::runtime::with_driver(|d| match d.slot(idx).state {
+            SlotState::Done { res, flags } => {
+                d.free_slot(idx);
+                Some(Completion { res, flags })
+            }
+            _ => None,
+        })?;
+        self.idx = NONE;
+        Some((c, self.data.take().expect("op polled after completion")))
+    }
+}
+
 impl<T: 'static> Future for Op<T> {
     type Output = (Completion, T);
 
