@@ -38,33 +38,36 @@ pub fn serve(kind: &str, workers: usize) {
                 .collect();
             let listeners = std::sync::Mutex::new(listeners);
             std::thread::spawn(move || {
-                kinetio::Builder::new()
-                    .workers(workers)
-                    .run(|i| {
-                        let l = listeners.lock().unwrap()[i]
-                            .take()
-                            .unwrap()
-                            .into_inner()
-                            .unwrap();
-                        async move {
-                            let l = kinetio::net::TcpListener::from(l);
-                            loop {
-                                let Ok((s, _)) = l.accept().await else {
-                                    continue;
-                                };
-                                let _ = s.set_nodelay(true);
-                                kinetio::spawn(async move {
-                                    let _ = http1::Builder::new()
-                                        .serve_connection(
-                                            kinetio::io::PollStream::new(s),
-                                            service_fn(hello),
-                                        )
-                                        .await;
-                                });
-                            }
+                let mut b = kinetio::Builder::new().workers(workers);
+                // `SPIN_US` overrides how long idle cores poll (for tuning).
+                if let Some(us) = std::env::var("SPIN_US").ok().and_then(|v| v.parse().ok()) {
+                    b = b.spin(Duration::from_micros(us));
+                }
+                b.run(|i| {
+                    let l = listeners.lock().unwrap()[i]
+                        .take()
+                        .unwrap()
+                        .into_inner()
+                        .unwrap();
+                    async move {
+                        let l = kinetio::net::TcpListener::from(l);
+                        loop {
+                            let Ok((s, _)) = l.accept().await else {
+                                continue;
+                            };
+                            let _ = s.set_nodelay(true);
+                            kinetio::spawn(async move {
+                                let _ = http1::Builder::new()
+                                    .serve_connection(
+                                        kinetio::io::PollStream::new(s),
+                                        service_fn(hello),
+                                    )
+                                    .await;
+                            });
                         }
-                    })
-                    .unwrap();
+                    }
+                })
+                .unwrap();
             });
         }
         "tokio" => {
@@ -75,8 +78,16 @@ pub fn serve(kind: &str, workers: usize) {
                         .enable_all()
                         .build()
                 } else {
+                    // Pin the workers to the server's CPUs, as kinetio's and
+                    // Monoio's are, so no runtime borrows the clients' cores.
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let server_cpus: Vec<usize> = cpus[..workers].to_vec();
                     tokio::runtime::Builder::new_multi_thread()
                         .worker_threads(workers)
+                        .on_thread_start(move || {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let _ = kinetio::sys::pin_to_cpu(server_cpus[i % server_cpus.len()]);
+                        })
                         .enable_all()
                         .build()
                 }
@@ -109,6 +120,41 @@ pub fn serve(kind: &str, workers: usize) {
                 });
             });
         }
+        "monoio" => {
+            // One pinned thread per core, each with its own runtime and
+            // SO_REUSEPORT listener, served through Monoio's poll-io
+            // compatibility layer (its documented way to run hyper).
+            for (i, l) in listeners.into_iter().enumerate() {
+                let cpu = cpus[i];
+                std::thread::spawn(move || {
+                    let _ = kinetio::sys::pin_to_cpu(cpu);
+                    let mut rt = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+                        .enable_timer()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async move {
+                        let l = monoio::net::TcpListener::from_std(l).unwrap();
+                        loop {
+                            let Ok((s, _)) = l.accept().await else {
+                                continue;
+                            };
+                            let _ = s.set_nodelay(true);
+                            let Ok(s) = monoio::io::IntoPollIo::into_poll_io(s) else {
+                                continue;
+                            };
+                            monoio::spawn(async move {
+                                let _ = http1::Builder::new()
+                                    .serve_connection(
+                                        monoio_compat::hyper::MonoioIo::new(s),
+                                        service_fn(hello),
+                                    )
+                                    .await;
+                            });
+                        }
+                    });
+                });
+            }
+        }
         other => panic!("unknown hyper runtime {other}"),
     }
     std::thread::sleep(Duration::from_millis(50));
@@ -137,6 +183,7 @@ pub fn bench_http(quick: bool) {
         for (rt, name) in [
             ("hyper-kinetio", "hyper on kinetio"),
             ("hyper-tokio", "hyper on tokio"),
+            ("hyper-monoio", "hyper on monoio"),
         ] {
             let r = run_one(rt, workers, conns, dur, Proto::Http);
             println!(

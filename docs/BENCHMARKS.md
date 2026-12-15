@@ -474,3 +474,64 @@ server and 14% less than hyper's HTTP/2 on Tokio, with half the
 allocations of `tonic::transport::Server`. The allocations left are
 hyper's, h2's and prost's, not the runtime's. Monoio has no HTTP/2 server
 integration to compare with.
+
+## HTTP with hyper on several cores
+
+`WORKERS=n CONNS=64,1000 kinetio-bench http --quick`, on 2026-12-15, the
+same 4-vCPU VM. The server process gets `n` cores and the load generator
+the other `4 − n`. kinetio runs one pinned core per worker
+(`Builder::run`) with a `SO_REUSEPORT` listener each. Tokio runs its
+multi-thread runtime with its workers pinned to the same `n` CPUs. Monoio
+runs one pinned runtime per core, serving hyper through its `poll-io`
+layer (`monoio-compat`). Medians of 5 runs of 3 s each; every run had 0
+errors. Runs on this VM vary by up to ±25%, so compare within a row group.
+
+| server cores | connections | server | requests/s | p99 | CPU/request |
+|---:|---:|---|---:|---:|---:|
+| 1 | 64 | kinetio | **118,594** | 1.0 ms | **8.40 µs** |
+| 1 | 64 | monoio | 102,875 | 1.0 ms | 9.72 µs |
+| 1 | 64 | tokio | 97,172 | 0.9 ms | 10.29 µs |
+| 1 | 1000 | kinetio | 66,991 | 19.7 ms | 14.93 µs |
+| 1 | 1000 | monoio | 75,758 | 19.3 ms | 13.11 µs |
+| 1 | 1000 | tokio | 72,402 | 18.2 ms | 13.81 µs |
+| 2 | 64 | kinetio | **275,991** | 0.6 ms | **7.21 µs** |
+| 2 | 64 | monoio | 265,818 | 0.5 ms | 7.41 µs |
+| 2 | 64 | tokio | 188,502 | 0.7 ms | 10.19 µs |
+| 2 | 1000 | kinetio | **245,949** | **6.7 ms** | **8.05 µs** |
+| 2 | 1000 | monoio | 204,458 | 7.6 ms | 9.77 µs |
+| 2 | 1000 | tokio | 202,106 | 39.7 ms | 9.68 µs |
+| 3 | 64 | kinetio | 190,167 | 0.7 ms | 11.78 µs |
+| 3 | 64 | monoio | 129,289 | 1.0 ms | 9.05 µs |
+| 3 | 64 | tokio | 195,210 | 0.7 ms | 11.81 µs |
+| 3 | 1000 | kinetio | 164,877 | 9.0 ms | 13.50 µs |
+| 3 | 1000 | monoio | 69,689 | 17.1 ms | 12.67 µs |
+| 3 | 1000 | tokio | 175,811 | 7.6 ms | 11.98 µs |
+
+With 2 server cores and 2 client cores, the most balanced split on this
+machine, kinetio serves 1.2–1.5x Tokio's requests with 17–29% less CPU per
+request, and has a sixth of Tokio's p99 at 1000 connections.
+
+With 3 server cores the single client core is the bottleneck, and what
+matters is how much each request costs *the client*. That exposed the one
+scaling problem found: a thread-per-core server's cores were idle between
+requests and went to sleep, and every request then had to wake one. On a
+VM, waking a sleeping vCPU costs the waker several microseconds, so the
+client spent its one core on wake-ups. Before the fix kinetio reached only
+0.50–0.66x of Tokio here (Monoio, also thread-per-core, still does: 0.40–
+0.66x). Tokio's idle workers poll for work to steal before they sleep,
+which hides the cost.
+
+The fix: before sleeping, a core polls for work for up to 50 µs, but only
+while its recent idle gaps have been shorter than that
+(`Builder::spin`, see docs/DESIGN.md). kinetio now reaches 0.94–0.97x of
+Tokio with 3 server cores, within noise, and it went from 0.50x to 0.94x at
+1000 connections. An idle core still sleeps at once: a 4-core runtime with
+nothing to do uses 0.1% of a core per worker with or without the change.
+The price is CPU spent polling when the cores are partly busy, as in Tokio:
+CPU per request at 3 cores is now level with Tokio's. `Builder::spin(Duration::ZERO)`
+turns it off when lowest CPU matters more than throughput.
+
+On loopback about 80% of the server's CPU is the kernel's TCP stack, and a
+fifth of it is the server's `send` waking the client thread. A real
+deployment with remote clients pays neither, so these rows understate what
+the server can do per core.
