@@ -41,7 +41,12 @@ struct Cell<F, T> {
     waker: AtomicWaker,
 }
 
+// SAFETY: `func` is taken once by the pool thread that dequeued the job, and `result` is
+// written by that thread before `state` becomes `DONE` (Release) and read by the handle only
+// after it sees `DONE` (Acquire). So `F` and `T` only ever move between threads, never get
+// shared.
 unsafe impl<F: Send, T: Send> Send for Cell<F, T> {}
+// SAFETY: see `Send` above.
 unsafe impl<F: Send, T: Send> Sync for Cell<F, T> {}
 
 impl<F, T> Job for Cell<F, T>
@@ -50,9 +55,11 @@ where
     T: Send,
 {
     fn run(&self) {
-        // Only the one pool thread that dequeued the job touches `func`.
+        // SAFETY: only the one pool thread that dequeued this job runs it, once.
         let f = unsafe { (*self.func.get()).take() }.expect("blocking job ran twice");
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        // SAFETY: the handle does not read `result` until `state` is `DONE`, which we set after
+        // this write.
         unsafe { *self.result.get() = Some(r) };
         self.state.store(DONE, Release);
         self.waker.wake();
@@ -72,6 +79,8 @@ where
             }
         }
         self.state.store(TAKEN, Relaxed);
+        // SAFETY: we saw `DONE` (Acquire), so the pool thread's write to `result` is visible
+        // and finished; only this handle reads it.
         Poll::Ready(unsafe { (*self.result.get()).take() }.expect("blocking result taken twice"))
     }
 }
@@ -162,6 +171,12 @@ where
 /// Future for the result of [`spawn_blocking`].
 pub struct BlockingHandle<T> {
     inner: Arc<dyn Output<T>>,
+}
+
+impl<T> std::fmt::Debug for BlockingHandle<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockingHandle").finish_non_exhaustive()
+    }
 }
 
 impl<T> Future for BlockingHandle<T> {

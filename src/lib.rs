@@ -37,6 +37,13 @@
 //! });
 //! ```
 
+#![warn(
+    missing_docs,
+    missing_debug_implementations,
+    rust_2018_idioms,
+    clippy::undocumented_unsafe_blocks
+)]
+
 mod atomic_waker;
 mod blocking;
 pub mod buf;

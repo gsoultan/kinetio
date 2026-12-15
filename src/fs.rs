@@ -18,6 +18,7 @@ use crate::sys::{self, uring::*};
 use crate::BufResult;
 
 /// An open file. Closed through the ring when dropped.
+#[derive(Debug)]
 pub struct File {
     fd: i32,
 }
@@ -49,6 +50,7 @@ impl Default for OpenOptions {
 }
 
 impl OpenOptions {
+    /// Options with every flag off and mode `0o666`.
     pub fn new() -> Self {
         OpenOptions {
             read: false,
@@ -61,31 +63,37 @@ impl OpenOptions {
         }
     }
 
+    /// Open for reading.
     pub fn read(&mut self, on: bool) -> &mut Self {
         self.read = on;
         self
     }
 
+    /// Open for writing.
     pub fn write(&mut self, on: bool) -> &mut Self {
         self.write = on;
         self
     }
 
+    /// Append writes to the end of the file.
     pub fn append(&mut self, on: bool) -> &mut Self {
         self.append = on;
         self
     }
 
+    /// Truncate the file to length 0 when opening it.
     pub fn truncate(&mut self, on: bool) -> &mut Self {
         self.truncate = on;
         self
     }
 
+    /// Create the file if it does not exist.
     pub fn create(&mut self, on: bool) -> &mut Self {
         self.create = on;
         self
     }
 
+    /// Create the file, failing if it already exists.
     pub fn create_new(&mut self, on: bool) -> &mut Self {
         self.create_new = on;
         self
@@ -167,6 +175,8 @@ impl File {
         let fd = self.fd;
         let op = Op::submit(buf, |buf, _| {
             let init = buf.bytes_init();
+            // SAFETY: `init <= bytes_total`, so the pointer stays within (or one past) the
+            // buffer.
             let ptr = unsafe { buf.stable_mut_ptr().add(init) };
             let len = (buf.bytes_total() - init).min(u32::MAX as usize) as u32;
             let mut sqe = match buf.fixed_index() {
@@ -186,6 +196,8 @@ impl File {
         match c.result() {
             Ok(n) => {
                 let init = buf.bytes_init();
+                // SAFETY: the kernel wrote `n` bytes right after the initialised part, and `n`
+                // is at most the room we offered.
                 unsafe { buf.set_init(init + n as usize) };
                 (Ok(n as usize), buf)
             }
@@ -202,6 +214,8 @@ impl File {
     async fn write_from<B: IoBuf>(&self, buf: B, from: usize, pos: u64) -> BufResult<usize, B> {
         let fd = self.fd;
         let op = Op::submit(buf, |buf, _| {
+            // SAFETY: callers pass `from <= bytes_init`, so the pointer stays within (or one
+            // past) the buffer.
             let ptr = unsafe { buf.stable_ptr().add(from) };
             let len = (buf.bytes_init() - from).min(u32::MAX as usize) as u32;
             let mut sqe = match buf.fixed_index() {
