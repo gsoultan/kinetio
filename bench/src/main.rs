@@ -33,8 +33,11 @@ use std::time::{Duration, Instant};
 
 use kinetio::sys::{cpu_time, pin_to_cpu, RUSAGE_THREAD};
 
+mod bulk;
 mod chan;
+mod grpc;
 mod http;
+mod iofeat;
 mod load;
 mod uneven;
 
@@ -75,16 +78,16 @@ pub(crate) fn allocs() -> u64 {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-enum Rt {
+pub(crate) enum Rt {
     Kinetio,
     KinetioEpoll,
     Tokio,
     Monoio,
 }
 
-const ALL: [Rt; 4] = [Rt::Kinetio, Rt::KinetioEpoll, Rt::Tokio, Rt::Monoio];
+pub(crate) const ALL: [Rt; 4] = [Rt::Kinetio, Rt::KinetioEpoll, Rt::Tokio, Rt::Monoio];
 
-fn kinetio_rt(rt: Rt) -> kinetio::Runtime {
+pub(crate) fn kinetio_rt(rt: Rt) -> kinetio::Runtime {
     let kind = match rt {
         Rt::KinetioEpoll => kinetio::DriverKind::Epoll,
         _ => kinetio::DriverKind::IoUring,
@@ -114,16 +117,16 @@ impl Rt {
     }
 }
 
-struct Measured {
-    wall: Duration,
-    cpu: Duration,
-    allocs: u64,
+pub(crate) struct Measured {
+    pub(crate) wall: Duration,
+    pub(crate) cpu: Duration,
+    pub(crate) allocs: u64,
 }
 
 macro_rules! block_on {
     ($rt:expr, $body:expr) => {
         match $rt {
-            Rt::Kinetio | Rt::KinetioEpoll => kinetio_rt($rt).block_on($body),
+            Rt::Kinetio | Rt::KinetioEpoll => $crate::kinetio_rt($rt).block_on($body),
             Rt::Tokio => tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -137,14 +140,15 @@ macro_rules! block_on {
         }
     };
 }
+pub(crate) use block_on;
 
-fn print_header(title: &str, unit: &str) {
+pub(crate) fn print_header(title: &str, unit: &str) {
     println!("\n## {title}\n");
     println!("| runtime | time/{unit} | CPU/{unit} | allocs/{unit} |");
     println!("|---|---:|---:|---:|");
 }
 
-fn print_row(rt: Rt, m: &Measured, ops: u64) {
+pub(crate) fn print_row(rt: Rt, m: &Measured, ops: u64) {
     println!(
         "| {} | {:.1} ns | {:.1} ns | {:.2} |",
         rt.name(),
@@ -1290,6 +1294,15 @@ fn main() {
     }
     if matches!(which, "chan" | "all") {
         chan::bench_chan(quick);
+    }
+    if matches!(which, "bulk" | "all") {
+        bulk::bench_bulk(quick);
+    }
+    if matches!(which, "iofeat" | "all") {
+        iofeat::bench_iofeat(quick);
+    }
+    if matches!(which, "grpc" | "all") {
+        grpc::bench_grpc(quick);
     }
     if matches!(which, "uneven" | "all") {
         uneven::bench_uneven(quick);

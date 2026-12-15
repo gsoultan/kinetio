@@ -31,14 +31,24 @@ hyper = ["dep:hyper"]
 
 # Only for the examples and tests of the optional features.
 [dev-dependencies]
-hyper = { version = "1", features = ["server", "http1"] }
+hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
 hyper-util = { version = "0.1", default-features = false, features = ["service"] }
 http-body-util = "0.1"
 axum = { version = "0.8", default-features = false }
 tokio = { version = "1", default-features = false, features = ["io-util"] }
+tonic = { version = "0.14", default-features = false, features = ["codegen"] }
+tonic-prost = "0.14"
+http = "1"
+http-body = "1"
+tower-service = "0.3"
+prost = "0.14"
 
 [[example]]
 name = "hyper_hello"
+required-features = ["hyper"]
+
+[[example]]
+name = "grpc_hello"
 required-features = ["hyper"]
 
 [[example]]
