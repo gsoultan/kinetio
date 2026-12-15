@@ -199,6 +199,7 @@ impl std::fmt::Debug for UnixAddr {
 /// Message boundaries are kept, delivery is reliable and ordered, and the
 /// kernel never splits a datagram. Buffers are passed by value and handed
 /// back with the result, as with [`UdpSocket`](super::UdpSocket).
+#[derive(Debug)]
 pub struct UnixDatagram {
     fd: Fd,
 }
