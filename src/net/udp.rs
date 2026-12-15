@@ -1,6 +1,5 @@
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 
 use crate::buf::{IoBuf, IoBufMut};
 use crate::driver::{close_fd, Op};
@@ -193,33 +192,11 @@ impl UdpSocket {
 
     /// Allow sending to broadcast addresses.
     pub fn set_broadcast(&self, on: bool) -> io::Result<()> {
-        const SO_BROADCAST: usize = 6;
-        sys::setsockopt_int(self.fd, sys::SOL_SOCKET, SO_BROADCAST, on as i32)
+        sys::setsockopt_int(self.fd, sys::SOL_SOCKET, sys::SO_BROADCAST, on as i32)
     }
 }
 
-impl AsRawFd for UdpSocket {
-    fn as_raw_fd(&self) -> RawFd {
-        self.fd
-    }
-}
-
-impl FromRawFd for UdpSocket {
-    unsafe fn from_raw_fd(fd: RawFd) -> Self {
-        UdpSocket { fd }
-    }
-}
-
-impl IntoRawFd for UdpSocket {
-    fn into_raw_fd(mut self) -> RawFd {
-        std::mem::replace(&mut self.fd, -1)
-    }
-}
-
-impl From<std::net::UdpSocket> for UdpSocket {
-    fn from(s: std::net::UdpSocket) -> Self {
-        UdpSocket {
-            fd: s.into_raw_fd(),
-        }
-    }
-}
+super::raw_socket_impls!(UdpSocket, std::net::UdpSocket,
+    get: |s| s.fd,
+    take: |s| std::mem::replace(&mut s.fd, -1),
+    make: |fd| UdpSocket { fd });

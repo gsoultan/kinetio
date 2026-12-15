@@ -2,6 +2,8 @@
 //! request through hyper's HTTP/2 client, all on kinetio.
 #![cfg(feature = "hyper")]
 
+mod common;
+
 #[allow(dead_code)]
 #[path = "../examples/grpc_hello.rs"]
 mod grpc_hello;
@@ -26,7 +28,7 @@ fn frame(msg: &impl Message) -> Bytes {
 
 #[test]
 fn grpc_unary_over_http2() {
-    for driver in [kinetio::DriverKind::IoUring, kinetio::DriverKind::Epoll] {
+    for (driver, _) in common::drivers() {
         let rt = kinetio::Builder::new().driver(driver).build().unwrap();
         rt.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -4,12 +4,25 @@
 //! can serve many concurrent operations without a shared cursor. On the
 //! epoll backend, file operations run directly on the core (regular files
 //! are always "ready"); a page-cache hit costs the same as a syscall, but
-//! a read from a cold disk blocks the core for its duration.
+//! a read from a cold disk blocks the core for its duration. The same holds
+//! for kqueue on macOS.
+//!
+//! On Windows, files opened here are overlapped and their reads and writes
+//! complete through the core's I/O completion port, as sockets do. A file
+//! that was opened elsewhere for synchronous I/O (a `std::fs::File`
+//! converted with `From`) is read and written directly on the core. Flushes
+//! (`sync_all`, `sync_data`) and `metadata` run on the core everywhere
+//! except on io_uring.
 
+#[cfg(unix)]
 use std::ffi::CString;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, RawHandle};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +35,10 @@ use crate::BufResult;
 #[derive(Debug)]
 pub struct File {
     fd: i32,
+    /// Opened in append mode: every write goes to the end, whatever
+    /// position it names (as Linux does for `O_APPEND`; macOS would honour
+    /// the position).
+    append: bool,
 }
 
 impl Drop for File {
@@ -41,6 +58,7 @@ pub struct OpenOptions {
     truncate: bool,
     create: bool,
     create_new: bool,
+    #[cfg(unix)]
     mode: u32,
 }
 
@@ -60,6 +78,7 @@ impl OpenOptions {
             truncate: false,
             create: false,
             create_new: false,
+            #[cfg(unix)]
             mode: 0o666,
         }
     }
@@ -101,11 +120,13 @@ impl OpenOptions {
     }
 
     /// Permission bits for a newly created file (before the umask).
+    #[cfg(unix)]
     pub fn mode(&mut self, mode: u32) -> &mut Self {
         self.mode = mode;
         self
     }
 
+    #[cfg(unix)]
     fn flags(&self) -> io::Result<u32> {
         let access = match (self.read, self.write || self.append) {
             (true, false) => sys::O_RDONLY,
@@ -134,6 +155,7 @@ impl OpenOptions {
     }
 
     /// Open `path` with these options.
+    #[cfg(unix)]
     pub async fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
         let flags = self.flags()?;
         let mode = self.mode;
@@ -150,6 +172,39 @@ impl OpenOptions {
         let (c, _) = op.await;
         Ok(File {
             fd: c.result()? as i32,
+            append: self.append,
+        })
+    }
+
+    /// Open the file at `path` with these options.
+    ///
+    /// On Windows the file is opened directly on the core (`CreateFileW`
+    /// has no asynchronous form), for overlapped I/O through the core's
+    /// completion port.
+    #[cfg(windows)]
+    pub async fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        if !self.read && !self.write && !self.append {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "open a file for reading, writing or both",
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(self.read)
+            .write(self.write)
+            .append(self.append)
+            .truncate(self.truncate)
+            .create(self.create)
+            .create_new(self.create_new)
+            .custom_flags(sys::FILE_FLAG_OVERLAPPED)
+            .open(path)?;
+        let fd = file.into_raw_handle() as isize as i32;
+        // Known to be a file, so closing it skips `closesocket`.
+        sys::handles::set(fd, sys::handles::FILE);
+        Ok(File {
+            fd,
+            append: self.append,
         })
     }
 }
@@ -214,6 +269,8 @@ impl File {
 
     async fn write_from<B: IoBuf>(&self, buf: B, from: usize, pos: u64) -> BufResult<usize, B> {
         let fd = self.fd;
+        // -1: at the current position, which append mode keeps at the end.
+        let pos = if self.append { u64::MAX } else { pos };
         let op = Op::submit(buf, |buf, _| {
             // SAFETY: callers pass `from <= bytes_init`, so the pointer stays within (or one
             // past) the buffer.
@@ -254,8 +311,24 @@ impl File {
     }
 
     /// Metadata for this open file.
+    #[cfg(target_os = "linux")]
     pub async fn metadata(&self) -> io::Result<Metadata> {
         statx(self.fd, b"", sys::AT_EMPTY_PATH).await
+    }
+
+    /// Metadata for this open file.
+    #[cfg(not(target_os = "linux"))]
+    pub async fn metadata(&self) -> io::Result<Metadata> {
+        // SAFETY: `self.fd` is an open file that this `File` owns, and the
+        // borrowed `std::fs::File` is never dropped, so it does not close it.
+        #[cfg(unix)]
+        let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(self.fd) });
+        // SAFETY: as above, for the handle.
+        #[cfg(windows)]
+        let file = std::mem::ManuallyDrop::new(unsafe {
+            std::fs::File::from_raw_handle(self.fd as isize as RawHandle)
+        });
+        file.metadata().map(|m| Metadata::from_std(&m))
     }
 
     /// Flush data and metadata to the device.
@@ -280,29 +353,74 @@ impl File {
     }
 }
 
+#[cfg(unix)]
 impl AsRawFd for File {
     fn as_raw_fd(&self) -> RawFd {
         self.fd
     }
 }
 
+#[cfg(unix)]
 impl FromRawFd for File {
     unsafe fn from_raw_fd(fd: RawFd) -> Self {
-        File { fd }
+        File { fd, append: false }
     }
 }
 
+#[cfg(unix)]
 impl IntoRawFd for File {
     fn into_raw_fd(mut self) -> RawFd {
         std::mem::replace(&mut self.fd, -1)
     }
 }
 
+#[cfg(unix)]
 impl From<std::fs::File> for File {
     fn from(f: std::fs::File) -> Self {
         File {
             fd: f.into_raw_fd(),
+            append: false,
         }
+    }
+}
+
+// Windows handles fit in 32 bits (64-bit Windows keeps them so for
+// interoperability with 32-bit processes), so a file is kept as an `i32`
+// like a Unix fd, and sign-extended back into a handle.
+#[cfg(windows)]
+impl AsRawHandle for File {
+    fn as_raw_handle(&self) -> RawHandle {
+        self.fd as isize as RawHandle
+    }
+}
+
+#[cfg(windows)]
+impl FromRawHandle for File {
+    unsafe fn from_raw_handle(handle: RawHandle) -> Self {
+        File {
+            fd: handle as isize as i32,
+            append: false,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl IntoRawHandle for File {
+    fn into_raw_handle(mut self) -> RawHandle {
+        let fd = std::mem::replace(&mut self.fd, -1);
+        sys::handles::forget(fd);
+        fd as isize as RawHandle
+    }
+}
+
+/// A file opened by `std` is not overlapped: kinetio reads and writes it
+/// directly on the core.
+#[cfg(windows)]
+impl From<std::fs::File> for File {
+    fn from(f: std::fs::File) -> Self {
+        let fd = f.into_raw_handle() as isize as i32;
+        sys::handles::set(fd, sys::handles::FILE);
+        File { fd, append: false }
     }
 }
 
@@ -331,11 +449,13 @@ pub async fn write(path: impl AsRef<Path>, data: impl IoBuf) -> io::Result<()> {
 }
 
 /// `struct statx`, as the kernel fills it.
+#[cfg(target_os = "linux")]
 #[repr(C, align(8))]
 struct Statx([u8; 256]);
 
 /// Paths up to this long are NUL-terminated on the stack; longer ones
 /// allocate.
+#[cfg(target_os = "linux")]
 const STACK_PATH: usize = 512;
 
 /// `statx(2)`, run right here on the calling core.
@@ -347,6 +467,7 @@ const STACK_PATH: usize = 512;
 /// that misses the cache blocks this core until the disk answers. For
 /// paths on slow or network filesystems, use
 /// [`spawn_blocking`](crate::spawn_blocking).
+#[cfg(target_os = "linux")]
 async fn statx(dirfd: i32, path: &[u8], flags: u32) -> io::Result<Metadata> {
     if path.contains(&0) {
         return Err(io::Error::new(
@@ -399,8 +520,13 @@ pub enum FileType {
     Unknown,
 }
 
-/// Metadata about a file, from `statx(2)`.
+/// Metadata about a file, from `statx(2)` on Linux and from the system's
+/// `stat` (through `std`) elsewhere.
+///
+/// On Windows the file's mode is made up from its type and its read-only
+/// attribute, as `std` does, and the Unix-only fields do not exist.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(windows, allow(dead_code))]
 pub struct Metadata {
     mode: u16,
     nlink: u32,
@@ -419,6 +545,7 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    #[cfg(target_os = "linux")]
     fn from_statx(s: &Statx) -> Metadata {
         let b = &s.0;
         let u16_at = |o: usize| u16::from_ne_bytes([b[o], b[o + 1]]);
@@ -441,6 +568,63 @@ impl Metadata {
             mtime: ts(112),
             rdev: (u32_at(128), u32_at(132)),
             dev: (u32_at(136), u32_at(140)),
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn from_std(m: &std::fs::Metadata) -> Metadata {
+        use std::os::unix::fs::MetadataExt;
+        // macOS packs a device number as 8 bits of major, 24 of minor.
+        let dev = |d: u64| (((d >> 24) & 0xff) as u32, (d & 0xff_ffff) as u32);
+        Metadata {
+            mode: m.mode() as u16,
+            nlink: m.nlink() as u32,
+            uid: m.uid(),
+            gid: m.gid(),
+            ino: m.ino(),
+            size: m.size(),
+            blocks: m.blocks(),
+            blksize: m.blksize() as u32,
+            dev: dev(m.dev()),
+            rdev: dev(m.rdev()),
+            atime: (m.atime(), m.atime_nsec() as u32),
+            mtime: (m.mtime(), m.mtime_nsec() as u32),
+            ctime: (m.ctime(), m.ctime_nsec() as u32),
+            btime: m.created().ok().map(from_time),
+        }
+    }
+
+    #[cfg(windows)]
+    fn from_std(m: &std::fs::Metadata) -> Metadata {
+        let ft = m.file_type();
+        let kind = if ft.is_symlink() {
+            0o120000
+        } else if ft.is_dir() {
+            0o040000
+        } else {
+            0o100000
+        };
+        let perm = if m.permissions().readonly() {
+            0o444
+        } else {
+            0o666
+        };
+        let time = |t: io::Result<SystemTime>| t.ok().map(from_time).unwrap_or((0, 0));
+        Metadata {
+            mode: kind | perm,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            ino: 0,
+            size: m.len(),
+            blocks: 0,
+            blksize: 0,
+            dev: (0, 0),
+            rdev: (0, 0),
+            atime: time(m.accessed()),
+            mtime: time(m.modified()),
+            ctime: time(m.modified()),
+            btime: m.created().ok().map(from_time),
         }
     }
 
@@ -480,11 +664,13 @@ impl Metadata {
     }
 
     /// The full `st_mode`: file type and permission bits.
+    #[cfg(unix)]
     pub fn mode(&self) -> u32 {
         self.mode as u32
     }
 
     /// Permission bits (`mode() & 0o7777`).
+    #[cfg(unix)]
     pub fn permissions(&self) -> u32 {
         self.mode as u32 & 0o7777
     }
@@ -495,41 +681,49 @@ impl Metadata {
     }
 
     /// Number of hard links.
+    #[cfg(unix)]
     pub fn nlink(&self) -> u64 {
         self.nlink as u64
     }
 
     /// Owner user id.
+    #[cfg(unix)]
     pub fn uid(&self) -> u32 {
         self.uid
     }
 
     /// Owner group id.
+    #[cfg(unix)]
     pub fn gid(&self) -> u32 {
         self.gid
     }
 
     /// Inode number.
+    #[cfg(unix)]
     pub fn ino(&self) -> u64 {
         self.ino
     }
 
     /// The device holding the file, as `(major, minor)`.
+    #[cfg(unix)]
     pub fn dev(&self) -> (u32, u32) {
         self.dev
     }
 
     /// For a device file, the device it stands for, as `(major, minor)`.
+    #[cfg(unix)]
     pub fn rdev(&self) -> (u32, u32) {
         self.rdev
     }
 
     /// Allocated 512-byte blocks.
+    #[cfg(unix)]
     pub fn blocks(&self) -> u64 {
         self.blocks
     }
 
     /// Preferred I/O block size.
+    #[cfg(unix)]
     pub fn blksize(&self) -> u64 {
         self.blksize as u64
     }
@@ -546,6 +740,12 @@ impl Metadata {
 
     /// Last status change time.
     pub fn changed(&self) -> io::Result<SystemTime> {
+        if cfg!(windows) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the status change time is not available on Windows",
+            ));
+        }
         Ok(to_time(self.ctime))
     }
 
@@ -560,6 +760,23 @@ impl Metadata {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn from_time(t: SystemTime) -> (i64, u32) {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            // Before 1970: whole seconds down, nanoseconds up, as `stat` has it.
+            let d = e.duration();
+            let (sec, nsec) = (d.as_secs() as i64, d.subsec_nanos());
+            if nsec == 0 {
+                (-sec, 0)
+            } else {
+                (-sec - 1, 1_000_000_000 - nsec)
+            }
+        }
+    }
+}
+
 fn to_time((sec, nsec): (i64, u32)) -> SystemTime {
     if sec >= 0 {
         UNIX_EPOCH + Duration::new(sec as u64, nsec)
@@ -569,11 +786,13 @@ fn to_time((sec, nsec): (i64, u32)) -> SystemTime {
 }
 
 /// Metadata for `path`, following symlinks.
+#[cfg(target_os = "linux")]
 pub async fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     statx(sys::AT_FDCWD, path.as_ref().as_os_str().as_bytes(), 0).await
 }
 
 /// Metadata for `path` itself, without following a final symlink.
+#[cfg(target_os = "linux")]
 pub async fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     statx(
         sys::AT_FDCWD,
@@ -581,4 +800,17 @@ pub async fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
         sys::AT_SYMLINK_NOFOLLOW,
     )
     .await
+}
+
+/// Metadata for `path`, following symlinks. Runs on the calling core, as
+/// on Linux.
+#[cfg(not(target_os = "linux"))]
+pub async fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
+    std::fs::metadata(path).map(|m| Metadata::from_std(&m))
+}
+
+/// Metadata for `path` itself, without following a final symlink.
+#[cfg(not(target_os = "linux"))]
+pub async fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
+    std::fs::symlink_metadata(path).map(|m| Metadata::from_std(&m))
 }

@@ -1,7 +1,8 @@
 //! # kinetio
 //!
 //! A thread-per-core async runtime for Linux, built on io_uring and written
-//! from scratch with no dependencies.
+//! from scratch with no dependencies. It also runs on macOS (kqueue) and
+//! Windows (I/O completion ports) behind the same API.
 //!
 //! * **Thread-per-core.** Each core is one thread with its own run queue,
 //!   io_uring ring, timing wheel and task memory. Tasks never migrate, so they
