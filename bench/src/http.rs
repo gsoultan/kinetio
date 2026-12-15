@@ -20,6 +20,27 @@ async fn hello(_: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible
     Ok(Response::new(Full::new(Bytes::from_static(HTTP_BODY))))
 }
 
+/// With `STATS=1` the kinetio servers count connections and requests per
+/// core and print them to stderr when they stop, to show how evenly the
+/// kernel spread the connections over the listeners.
+static STATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CORE_CONNS: [std::sync::atomic::AtomicU64; 256] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static CORE_REQS: [std::sync::atomic::AtomicU64; 256] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+
+fn count(counters: &[std::sync::atomic::AtomicU64; 256]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if STATS.load(Relaxed) {
+        counters[kinetio::current_core() % 256].fetch_add(1, Relaxed);
+    }
+}
+
+async fn hello_counted(r: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+    count(&CORE_REQS);
+    hello(r).await
+}
+
 /// Child process: serve hyper on `workers` cores until stdin closes.
 pub fn serve(kind: &str, workers: usize) {
     // `BIND=0.0.0.0:8080` serves on a fixed address, for a load generator
@@ -32,6 +53,10 @@ pub fn serve(kind: &str, workers: usize) {
         listeners.push(reuseport_listener(addr));
     }
     let cpus = kinetio::sys::allowed_cpus();
+    STATS.store(
+        std::env::var_os("STATS").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     match kind {
         "kinetio" => {
             let listeners: Vec<_> = listeners
@@ -59,11 +84,12 @@ pub fn serve(kind: &str, workers: usize) {
                                 continue;
                             };
                             let _ = s.set_nodelay(true);
+                            count(&CORE_CONNS);
                             kinetio::spawn(async move {
                                 let _ = http1::Builder::new()
                                     .serve_connection(
                                         kinetio::io::PollStream::new(s),
-                                        service_fn(hello),
+                                        service_fn(hello_counted),
                                     )
                                     .await;
                             });
@@ -101,11 +127,12 @@ pub fn serve(kind: &str, workers: usize) {
                                 continue;
                             };
                             let _ = s.set_nodelay(true);
+                            count(&CORE_CONNS);
                             kinetio::spawn(async move {
                                 let _ = http1::Builder::new()
                                     .serve_connection(
                                         kinetio::io::RingStream::new(s).unwrap(),
-                                        service_fn(hello),
+                                        service_fn(hello_counted),
                                     )
                                     .await;
                             });
@@ -245,6 +272,16 @@ pub fn serve(kind: &str, workers: usize) {
     std::io::stdout().flush().unwrap();
     let mut sink = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut sink);
+    if STATS.load(std::sync::atomic::Ordering::Relaxed) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for i in 0..workers {
+            eprintln!(
+                "{kind} core {i}: {} connections, {} requests",
+                CORE_CONNS[i].load(Relaxed),
+                CORE_REQS[i].load(Relaxed)
+            );
+        }
+    }
     // The server threads never return; leaving ends the process.
     std::process::exit(0);
 }
