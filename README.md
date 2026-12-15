@@ -1,7 +1,8 @@
 # kinetio
 
-A thread-per-core async runtime for Linux, built on io_uring and written from
-scratch: no dependencies, not even `libc`.
+A thread-per-core async runtime for Linux, macOS and Windows, built on
+io_uring (with kqueue and IOCP backends) and written from scratch: no
+dependencies, not even `libc` or `windows-sys`.
 
 * **Thread-per-core, shared-nothing.** Each core is one pinned thread with its
   own run queue, io_uring ring, timers and task memory. Tasks need not be
@@ -136,7 +137,7 @@ kinetio::Builder::new().run(|core| async move {
 
 `UdpSocket::bind_reuseport` gives every core its own socket on one port,
 like `TcpListener::bind_reuseport`; the kernel then picks a socket by
-hashing the sender. `net::UdpGroup` goes further: it binds one socket per
+hashing the sender. On Linux, `net::UdpGroup` goes further: it binds one socket per
 core and attaches a small BPF program that hands each datagram to the
 socket of the core running on the CPU that received it, so a datagram
 stays on one CPU from the NIC's interrupt to the reply.
@@ -192,6 +193,10 @@ Requires Linux 5.11+ for io_uring (x86_64 or aarch64). Where io_uring is
 missing or blocked (older kernels, Docker's default seccomp profile) the
 runtime falls back to epoll automatically. Pick one explicitly with
 `Builder::driver(DriverKind::Epoll)` or `KINETIO_DRIVER=epoll`.
+
+macOS runs on kqueue and Windows on I/O completion ports, behind the same
+API. Unix sockets are Unix-only, and `bind_reuseport` is not available on
+Windows; see [Known limits](docs/DESIGN.md#known-limits).
 
 ## License
 

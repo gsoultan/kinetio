@@ -714,3 +714,37 @@ sleep infinity | BIND=0.0.0.0:8080 ./target/release/kinetio-bench serve hyper-ki
 On the client, any HTTP/1.1 keep-alive load generator, for example
 `wrk -t16 -c1000 -d30s http://SERVER:8080/`. Run each server at least five
 times, alternating between them, and compare medians.
+
+## macOS and Windows
+
+The `portable` benchmark binary compares kinetio and Tokio on any
+platform; the macOS and Windows CI jobs run it on every push. Run it with
+`cargo run --release --manifest-path bench/Cargo.toml --no-default-features --bin portable`.
+
+These numbers are from GitHub-hosted runners (shared VMs: a 3-CPU Apple
+silicon macOS runner and a 4-CPU Windows Server x86_64 runner), on
+2026-12-15, one run each. Each runtime runs on one thread; macOS does not
+let a thread be pinned. The echo clients are 16 blocking threads on the
+same machine, so requests/s is bounded by them and by loopback TCP. Server
+CPU per request is an estimate: the server thread's CPU time over the
+whole run, divided by the requests measured scaled to the run's length.
+
+| | macOS kinetio (kqueue) | macOS Tokio | Windows kinetio (IOCP) | Windows Tokio |
+|---|---:|---:|---:|---:|
+| spawn, ns per task | 85 | 523 | 39 | 369 |
+| yield, ns per yield | 1485 | 34724 | 58 | 1867 |
+| 500k 1 ms sleeps (10k tasks x 50), wall ms | 107 | 389 | 107 | 450 |
+| same, CPU ns per sleep | 95 | 248 | 31 | 156 |
+| echo, requests/s | 67,877 | 54,500 | 35,729 | 34,848 |
+| echo, p50 / p99 µs | 212 / 681 | 252 / 1497 | 451 / 640 | 450 / 663 |
+| echo, server CPU ns per request | 7,367 | 10,152 | 27,640 | 27,746 |
+
+* **yield** on macOS is dominated by `kevent`, which costs about 30 µs on
+  this VM: Tokio polls for I/O on every yield, kinetio every 16 ticks.
+  On Windows the same check (`GetQueuedCompletionStatusEx`) is cheap.
+* **Timers on Windows.** A parked core waits on a high-resolution
+  waitable timer, so 1 ms sleeps take about 1 ms (50 rounds in 107 ms).
+  Tokio's park timeout follows the 15.6 ms system tick, so its sleeps
+  overshoot.
+* **Echo on Windows** is even: one round trip costs about 27 µs of server
+  CPU on both, almost all of it in the kernel's loopback TCP path.

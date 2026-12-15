@@ -369,6 +369,14 @@ fn cross_thread_wake_unparks_core() {
     });
 }
 
+#[cfg(windows)]
+#[test]
+fn reuseport_is_unsupported_on_windows() {
+    let err = TcpListener::bind_reuseport("127.0.0.1:0").unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+}
+
+#[cfg(unix)]
 #[test]
 fn reuseport_listeners_per_core() {
     let n = 2;

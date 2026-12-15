@@ -18,8 +18,19 @@ http = "1"
 http-body = "1"
 tower-service = "0.3"
 tokio-stream = { version = "0.1", default-features = false }
-monoio-compat = { version = "0.2", features = ["hyper"] }
-monoio = { version = "0.2", default-features = false, features = ["iouring", "macros", "bytes"] }
+monoio-compat = { version = "0.2", features = ["hyper"], optional = true }
+monoio = { version = "0.2", default-features = false, features = ["iouring", "macros", "bytes"], optional = true }
+
+[features]
+# The full suite compares Monoio and io_uring features, so it needs Linux.
+# Elsewhere build with `--no-default-features` and run the `portable` binary.
+default = ["linux-suite"]
+linux-suite = ["dep:monoio", "dep:monoio-compat"]
+
+[[bin]]
+name = "kinetio-bench"
+path = "src/main.rs"
+required-features = ["linux-suite"]
 
 [profile.release]
 lto = "fat"
