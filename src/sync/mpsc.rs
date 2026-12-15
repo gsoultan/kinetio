@@ -29,7 +29,7 @@ use std::fmt;
 use std::future::Future;
 use std::mem::MaybeUninit;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -60,9 +60,11 @@ struct Chan<T> {
     senders: AtomicUsize,
     rx_closed: AtomicBool,
     rx_waker: AtomicWaker,
-    /// Senders waiting for room. Slow path only.
-    tx_waiters: Mutex<VecDeque<Waker>>,
+    /// Senders waiting for room, by ticket. Slow path only.
+    tx_waiters: Mutex<VecDeque<(u64, Waker)>>,
     tx_waiting: AtomicUsize,
+    /// Hands out the tickets that name entries in `tx_waiters`.
+    next_ticket: AtomicU64,
 }
 
 // SAFETY: values only move through the slots (a sender writes a slot it claimed, the receiver
@@ -97,6 +99,7 @@ pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
         rx_waker: AtomicWaker::new(),
         tx_waiters: Mutex::new(VecDeque::new()),
         tx_waiting: AtomicUsize::new(0),
+        next_ticket: AtomicU64::new(0),
     });
     (Sender { chan: chan.clone() }, Receiver { chan })
 }
@@ -195,8 +198,22 @@ impl<T> Chan<T> {
             self.tx_waiting.store(q.len(), SeqCst);
             w
         };
-        if let Some(w) = w {
+        if let Some((_, w)) = w {
             w.wake();
+        }
+    }
+
+    /// Take the waiter with `ticket` out of the queue. Returns false if it
+    /// was no longer there: a receive woke it.
+    fn dequeue(&self, ticket: u64) -> bool {
+        let mut q = self.tx_waiters.lock().unwrap_or_else(|e| e.into_inner());
+        match q.iter().position(|(t, _)| *t == ticket) {
+            Some(i) => {
+                q.remove(i);
+                self.tx_waiting.store(q.len(), SeqCst);
+                true
+            }
+            None => false,
         }
     }
 
@@ -204,7 +221,7 @@ impl<T> Chan<T> {
         let ws: Vec<Waker> = {
             let mut q = self.tx_waiters.lock().unwrap_or_else(|e| e.into_inner());
             self.tx_waiting.store(0, SeqCst);
-            q.drain(..).collect()
+            q.drain(..).map(|(_, w)| w).collect()
         };
         for w in ws {
             w.wake();
@@ -287,7 +304,7 @@ impl<T> Sender<T> {
         Sending {
             tx: self,
             value: Some(value),
-            queued: false,
+            ticket: None,
         }
     }
 
@@ -325,8 +342,8 @@ impl<T> Drop for Sender<T> {
 pub struct Sending<'a, T> {
     tx: &'a Sender<T>,
     value: Option<T>,
-    /// Our waker sits in the waiter queue.
-    queued: bool,
+    /// Our ticket in the waiter queue, once we have queued.
+    ticket: Option<u64>,
 }
 
 impl<T> Unpin for Sending<'_, T> {}
@@ -347,23 +364,43 @@ impl<T> Future for Sending<'_, T> {
         for attempt in 0..2 {
             match this.tx.try_send(value) {
                 Ok(()) => {
-                    if this.queued {
-                        // We may have taken a wake meant for another waiter.
-                        chan.notify_tx();
+                    // Leave the queue. If a receive already took us out,
+                    // its wake was for the room we just used.
+                    if let Some(t) = this.ticket.take() {
+                        chan.dequeue(t);
                     }
                     return Poll::Ready(Ok(()));
                 }
-                Err(TrySendError::Closed(v)) => return Poll::Ready(Err(SendError(v))),
+                Err(TrySendError::Closed(v)) => {
+                    if let Some(t) = this.ticket.take() {
+                        chan.dequeue(t);
+                    }
+                    return Poll::Ready(Err(SendError(v)));
+                }
                 Err(TrySendError::Full(v)) => value = v,
             }
             if attempt == 0 {
-                // Queue the waker, then look again so a receive that made
-                // room in between is not missed.
+                // Queue the waker (once: refresh it if we are still in
+                // line), then look again so a receive that made room in
+                // between is not missed.
                 let mut q = chan.tx_waiters.lock().unwrap_or_else(|e| e.into_inner());
-                q.push_back(cx.waker().clone());
+                let entry = this
+                    .ticket
+                    .and_then(|t| q.iter_mut().find(|(id, _)| *id == t));
+                match entry {
+                    Some((_, w)) => {
+                        if !w.will_wake(cx.waker()) {
+                            *w = cx.waker().clone();
+                        }
+                    }
+                    None => {
+                        let t = *this
+                            .ticket
+                            .get_or_insert_with(|| chan.next_ticket.fetch_add(1, Relaxed));
+                        q.push_back((t, cx.waker().clone()));
+                    }
+                }
                 chan.tx_waiting.store(q.len(), SeqCst);
-                drop(q);
-                this.queued = true;
             }
         }
         this.value = Some(value);
@@ -373,9 +410,11 @@ impl<T> Future for Sending<'_, T> {
 
 impl<T> Drop for Sending<'_, T> {
     fn drop(&mut self) {
-        if self.queued && self.value.is_some() {
-            // A wake may already be on its way to us: pass it on.
-            self.tx.chan.notify_tx();
+        if let Some(t) = self.ticket {
+            if self.value.is_some() && !self.tx.chan.dequeue(t) {
+                // A receive woke us for room we will not use: pass it on.
+                self.tx.chan.notify_tx();
+            }
         }
     }
 }
