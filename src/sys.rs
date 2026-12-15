@@ -3,8 +3,21 @@
 //! kinetio has no dependencies, not even `libc`: every syscall it needs is
 //! issued here with inline assembly, and every kernel structure it shares
 //! with io_uring is declared here with the kernel's exact layout.
+//!
+//! This module is public only so that kinetio's own tests and benchmarks can
+//! reach it. It is hidden from the documentation and is not part of the
+//! stable API: anything in it may change or disappear in any release.
+//!
+//! The `unsafe fn`s here are thin syscall wrappers. Their contract is the
+//! kernel's: every pointer argument must be valid for the access (and the
+//! length) the syscall makes, for as long as the syscall runs.
 
-#![allow(dead_code, non_camel_case_types)]
+#![allow(
+    dead_code,
+    non_camel_case_types,
+    missing_docs,
+    missing_debug_implementations
+)]
 
 use std::io;
 
@@ -206,6 +219,7 @@ pub const EINPROGRESS: i32 = 115;
 pub const EALREADY: i32 = 114;
 pub const ENOBUFS: i32 = 105;
 pub const ESPIPE: i32 = 29;
+pub const ENOTCONN: i32 = 107;
 
 // ---------------------------------------------------------------------------
 // Generic file and memory syscalls
@@ -236,6 +250,8 @@ pub unsafe fn munmap(ptr: *mut u8, len: usize) {
 }
 
 pub fn close(fd: i32) {
+    // SAFETY: no pointer arguments, so the kernel cannot touch our memory; a bad fd only yields
+    // an error. Callers only pass fds they own.
     unsafe {
         let _ = syscall(nr::CLOSE, fd as usize, 0, 0, 0, 0, 0);
     }
@@ -253,6 +269,8 @@ pub const EFD_CLOEXEC: usize = 0o2000000;
 pub const EFD_NONBLOCK: usize = 0o4000;
 
 pub fn eventfd(flags: usize) -> io::Result<i32> {
+    // SAFETY: no pointer arguments, so the kernel cannot touch our memory; a bad fd only yields
+    // an error.
     unsafe { syscall(nr::EVENTFD2, 0, flags, 0, 0, 0, 0).map(|fd| fd as i32) }
 }
 
@@ -263,6 +281,7 @@ pub fn pin_to_cpu(cpu: usize) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(EINVAL));
     }
     mask[cpu / 64] |= 1 << (cpu % 64);
+    // SAFETY: `mask` is a live local array and its exact size in bytes is passed with it.
     unsafe {
         syscall(
             nr::SCHED_SETAFFINITY,
@@ -280,6 +299,7 @@ pub fn pin_to_cpu(cpu: usize) -> io::Result<()> {
 /// The CPU and NUMA node the calling thread is running on right now.
 pub fn getcpu() -> io::Result<(usize, usize)> {
     let (mut cpu, mut node) = (0u32, 0u32);
+    // SAFETY: both pointers point to live local `u32`s, the types the kernel writes.
     unsafe {
         syscall(
             nr::GETCPU,
@@ -297,6 +317,7 @@ pub fn getcpu() -> io::Result<(usize, usize)> {
 /// The CPUs this process may run on.
 pub fn allowed_cpus() -> Vec<usize> {
     let mut mask = [0u64; 16];
+    // SAFETY: `mask` is a live local array and its exact size in bytes is passed with it.
     let ok = unsafe {
         syscall(
             nr::SCHED_GETAFFINITY,
@@ -346,6 +367,7 @@ pub const RUSAGE_THREAD: i32 = 1;
 /// CPU time (user + system) consumed by the process or the calling thread.
 pub fn cpu_time(who: i32) -> std::time::Duration {
     let mut ru = rusage::default();
+    // SAFETY: `ru` is a live local with the kernel's `struct rusage` layout.
     unsafe {
         let _ = syscall(
             nr::GETRUSAGE,
@@ -423,6 +445,8 @@ impl SockAddrBuf {
                     sin_addr: a.ip().octets(),
                     sin_zero: [0; 8],
                 };
+                // SAFETY: `bytes` is 128 bytes and 8-aligned (`SockAddrBuf` is `align(8)`),
+                // enough for a `sockaddr_in`; `write` does not read the old contents.
                 unsafe { std::ptr::write(buf.bytes.as_mut_ptr() as *mut sockaddr_in, sa) };
                 std::mem::size_of::<sockaddr_in>()
             }
@@ -434,6 +458,7 @@ impl SockAddrBuf {
                     sin6_addr: a.ip().octets(),
                     sin6_scope_id: a.scope_id(),
                 };
+                // SAFETY: `bytes` is 128 bytes and 8-aligned, enough for a `sockaddr_in6`.
                 unsafe { std::ptr::write(buf.bytes.as_mut_ptr() as *mut sockaddr_in6, sa) };
                 std::mem::size_of::<sockaddr_in6>()
             }
@@ -446,6 +471,8 @@ impl SockAddrBuf {
         let family = u16::from_ne_bytes([self.bytes[0], self.bytes[1]]);
         match family {
             AF_INET => {
+                // SAFETY: `bytes` is 128 bytes and 8-aligned, and `sockaddr_in` is plain old
+                // data, so any bit pattern is a valid value.
                 let sa = unsafe { std::ptr::read(self.bytes.as_ptr() as *const sockaddr_in) };
                 Ok(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
                     sa.sin_addr.into(),
@@ -453,6 +480,7 @@ impl SockAddrBuf {
                 )))
             }
             AF_INET6 => {
+                // SAFETY: as above, for `sockaddr_in6`.
                 let sa = unsafe { std::ptr::read(self.bytes.as_ptr() as *const sockaddr_in6) };
                 Ok(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
                     sa.sin6_addr.into(),
@@ -546,6 +574,8 @@ impl msghdr {
 }
 
 pub fn bind_raw(fd: i32, addr: &SockAddrBuf, len: u32) -> io::Result<()> {
+    // SAFETY: `addr` is a live 128-byte buffer and `len` is at most its size (callers pass the
+    // length the encoder returned).
     unsafe {
         syscall(
             nr::BIND,
@@ -569,6 +599,8 @@ pub fn sockname_raw(peer: bool, fd: i32) -> io::Result<(SockAddrBuf, u32)> {
     } else {
         nr::GETSOCKNAME
     };
+    // SAFETY: `buf` and `len` are live locals; `len` starts at the buffer's size, so the kernel
+    // writes at most that much.
     unsafe {
         syscall(
             n,
@@ -585,6 +617,7 @@ pub fn sockname_raw(peer: bool, fd: i32) -> io::Result<(SockAddrBuf, u32)> {
 
 pub fn socketpair(family: u16, ty: usize) -> io::Result<(i32, i32)> {
     let mut fds = [0i32; 2];
+    // SAFETY: `fds` is a live local array of two `i32`s, as `socketpair` expects.
     unsafe {
         syscall(
             nr::SOCKETPAIR,
@@ -604,6 +637,8 @@ pub const SHUT_WR: usize = 1;
 pub const SHUT_RDWR: usize = 2;
 
 pub fn shutdown(fd: i32, how: usize) -> io::Result<()> {
+    // SAFETY: no pointer arguments, so the kernel cannot touch our memory; a bad fd only yields
+    // an error.
     unsafe { syscall(nr::SHUTDOWN, fd as usize, how, 0, 0, 0, 0).map(|_| ()) }
 }
 
@@ -626,12 +661,15 @@ pub const O_APPEND: u32 = 0o2000;
 pub const O_CLOEXEC: u32 = 0o2000000;
 
 pub fn socket(family: u16, ty: usize) -> io::Result<i32> {
+    // SAFETY: no pointer arguments, so the kernel cannot touch our memory; a bad fd only yields
+    // an error.
     unsafe {
         syscall(nr::SOCKET, family as usize, ty | SOCK_CLOEXEC, 0, 0, 0, 0).map(|fd| fd as i32)
     }
 }
 
 pub fn setsockopt_int(fd: i32, level: usize, name: usize, value: i32) -> io::Result<()> {
+    // SAFETY: `value` is a live `i32` and its size (4) is passed with it.
     unsafe {
         syscall(
             nr::SETSOCKOPT,
@@ -649,6 +687,7 @@ pub fn setsockopt_int(fd: i32, level: usize, name: usize, value: i32) -> io::Res
 pub fn getsockopt_int(fd: i32, level: usize, name: usize) -> io::Result<i32> {
     let mut value: i32 = 0;
     let mut len: u32 = 4;
+    // SAFETY: `value` and `len` are live locals; `len` holds `value`'s size.
     unsafe {
         syscall(
             nr::GETSOCKOPT,
@@ -665,6 +704,7 @@ pub fn getsockopt_int(fd: i32, level: usize, name: usize) -> io::Result<i32> {
 
 pub fn bind(fd: i32, addr: &std::net::SocketAddr) -> io::Result<()> {
     let (buf, len) = SockAddrBuf::from_std(addr);
+    // SAFETY: `buf` is a live encoded address and `len` its length.
     unsafe {
         syscall(
             nr::BIND,
@@ -680,12 +720,15 @@ pub fn bind(fd: i32, addr: &std::net::SocketAddr) -> io::Result<()> {
 }
 
 pub fn listen(fd: i32, backlog: i32) -> io::Result<()> {
+    // SAFETY: no pointer arguments, so the kernel cannot touch our memory; a bad fd only yields
+    // an error.
     unsafe { syscall(nr::LISTEN, fd as usize, backlog as usize, 0, 0, 0, 0).map(|_| ()) }
 }
 
 fn sockname(n: usize, fd: i32) -> io::Result<std::net::SocketAddr> {
     let mut buf = SockAddrBuf::zeroed();
     let mut len: u32 = buf.bytes.len() as u32;
+    // SAFETY: `buf` and `len` are live locals; `len` starts at the buffer's size.
     unsafe {
         syscall(
             n,
@@ -943,6 +986,8 @@ pub mod uring {
     const _: () = assert!(std::mem::size_of::<io_uring_params>() == 120);
 
     pub fn setup(entries: u32, p: &mut io_uring_params) -> io::Result<i32> {
+        // SAFETY: `p` is a live, exclusive `io_uring_params` with the kernel's layout (size
+        // checked at compile time above).
         unsafe {
             syscall(
                 nr::IO_URING_SETUP,
@@ -1006,6 +1051,8 @@ pub const SOCK_NONBLOCK: usize = 0o4000;
 pub const MSG_DONTWAIT: u32 = 0x40;
 
 pub fn set_nonblocking(fd: i32) -> io::Result<()> {
+    // SAFETY: no pointer arguments, so the kernel cannot touch our memory; a bad fd only yields
+    // an error.
     unsafe {
         let flags = syscall(nr::FCNTL, fd as usize, F_GETFL, 0, 0, 0, 0)?;
         if flags & O_NONBLOCK == 0 {
@@ -1192,6 +1239,8 @@ pub struct epoll_event {
 }
 
 pub fn epoll_create() -> io::Result<i32> {
+    // SAFETY: no pointer arguments, so the kernel cannot touch our memory; a bad fd only yields
+    // an error.
     unsafe { syscall(nr::EPOLL_CREATE1, EPOLL_CLOEXEC, 0, 0, 0, 0, 0).map(|fd| fd as i32) }
 }
 
@@ -1200,6 +1249,7 @@ pub fn epoll_ctl(epfd: i32, op: usize, fd: i32, events: u32) -> io::Result<()> {
         events,
         data: fd as u64,
     };
+    // SAFETY: `ev` is a live `epoll_event` with the kernel's layout.
     unsafe {
         syscall(
             nr::EPOLL_CTL,
@@ -1236,6 +1286,8 @@ pub fn epoll_wait(
             }
             None => 0,
         };
+        // SAFETY: `events` is a live, exclusive slice of `max` entries, and `tsp` is null or
+        // points to `ts`, which lives until the call returns.
         match unsafe { syscall(nr::EPOLL_PWAIT2, epfd as usize, ptr, max, tsp, 0, 8) } {
             Err(e) if e.raw_os_error() == Some(ENOSYS) => *have_pwait2 = false,
             r => return r,
@@ -1248,5 +1300,6 @@ pub fn epoll_wait(
             ms.min(i32::MAX as u128) as isize
         }
     };
+    // SAFETY: as above; `events` holds `max` entries.
     unsafe { syscall(nr::EPOLL_PWAIT, epfd as usize, ptr, max, ms as usize, 0, 8) }
 }

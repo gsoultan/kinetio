@@ -4,21 +4,14 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::path::{Path, PathBuf};
 
 use crate::buf::{IoBuf, IoBufMut};
-use crate::driver::{close_fd, Op};
+use crate::driver::Op;
 use crate::sys::{self, uring::*, SockAddrBuf};
 use crate::BufResult;
 
-struct Fd(i32);
-
-impl Drop for Fd {
-    fn drop(&mut self) {
-        if self.0 >= 0 {
-            close_fd(self.0);
-        }
-    }
-}
+use super::Fd;
 
 /// A Unix domain socket listener.
+#[derive(Debug)]
 pub struct UnixListener {
     fd: Fd,
 }
@@ -80,6 +73,7 @@ impl From<std::os::unix::net::UnixListener> for UnixListener {
 }
 
 /// A Unix domain stream connection.
+#[derive(Debug)]
 pub struct UnixStream {
     fd: Fd,
     drained: Cell<bool>,
@@ -100,6 +94,8 @@ impl UnixStream {
         let fd = stream.fd.0;
         let op = Op::submit((), |_, slot| {
             let a = slot.scratch().addr.get();
+            // SAFETY: the scratch cell belongs to this op's slot, which nothing else uses until
+            // the op completes.
             unsafe { *a = addr };
             let mut sqe = io_uring_sqe::new(IORING_OP_CONNECT, fd);
             sqe.addr = a as u64;

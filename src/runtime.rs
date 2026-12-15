@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::buf::FixedPool;
 use crate::driver::{Driver, DriverKind};
@@ -59,6 +59,8 @@ impl Shared {
     fn unpark(&self) {
         if self.sleeping.load(SeqCst) && self.sleeping.swap(false, SeqCst) {
             let one: u64 = 1;
+            // SAFETY: `one` is a live 8-byte local, the size an eventfd write takes; `eventfd`
+            // stays open as long as `self`.
             unsafe {
                 let _ = sys::write(self.eventfd, &one as *const u64 as *const u8, 8);
             }
@@ -113,6 +115,10 @@ fn expect_current() -> &'static Core {
     if c.is_null() {
         panic!("this must be called from inside a kinetio runtime");
     }
+    // SAFETY: `CURRENT` is non-null only while a `Runtime` is entered on this thread
+    // (`EnterGuard` and `Runtime::drop` restore it), and the `Core` it points to is boxed and
+    // outlives that. The `'static` is a white lie: callers use the reference only within the
+    // current call, never across an await.
     unsafe { &*c }
 }
 
@@ -128,6 +134,7 @@ pub(crate) fn try_with_driver<R>(f: impl FnOnce(&mut Driver) -> R) -> Option<R> 
     if c.is_null() {
         return None;
     }
+    // SAFETY: see `expect_current`.
     let core = unsafe { &*c };
     let mut d = core.driver.try_borrow_mut().ok()?;
     Some(f(&mut d))
@@ -144,6 +151,7 @@ pub(crate) fn try_with_timers<R>(f: impl FnOnce(&mut Timers) -> R) -> Option<R> 
     if c.is_null() {
         return None;
     }
+    // SAFETY: see `expect_current`.
     let core = unsafe { &*c };
     let mut t = core.timers.try_borrow_mut().ok()?;
     Some(f(&mut t))
@@ -154,12 +162,9 @@ pub(crate) fn fixed_pool() -> Option<Rc<FixedPool>> {
     if c.is_null() {
         return None;
     }
+    // SAFETY: see `expect_current`.
     unsafe { (*c).fixed.clone() }
 }
-
-/// Called by the driver when the wakeup eventfd fired.
-#[inline]
-pub(crate) fn eventfd_drained() {}
 
 /// Put a notified task on its owner's run queue. Takes the queue reference
 /// the caller already added.
@@ -207,6 +212,8 @@ impl Core {
         let fixed = match builder.fixed_buffers {
             Some((count, size)) => {
                 let pool =
+                    // SAFETY: the pool's memory is kept alive by the `FixedPool` that the core
+                    // holds until after its driver (and so the ring) is dropped.
                     FixedPool::new(count, size, |iov| unsafe { driver.register_buffers(iov) });
                 match pool {
                     Ok(p) => Some(p),
@@ -242,6 +249,8 @@ impl Core {
     {
         self.spawned.set(self.spawned.get() + 1);
         let (h, join) = task::new_task(future, self.shared_ptr, true);
+        // SAFETY: `h` was just created and is on no list or queue yet; we are on its owner
+        // thread.
         unsafe {
             self.owned.push(h);
             self.queue.push(h);
@@ -254,10 +263,13 @@ impl Core {
     fn tick(&self) {
         for _ in 0..BUDGET {
             match self.queue.pop() {
+                // SAFETY: `h` came off this core's own run queue, carrying the queue's
+                // reference, and we are on its owner thread with the core installed.
                 Some(h) => unsafe { task::run(h, |h| self.owned.push(h)) },
                 None => break,
             }
         }
+        // SAFETY: only the owning core drains its remote queue, and we are that core.
         unsafe { self.shared.remote.drain_into(&self.queue) };
         let ticks = self.ticks.get().wrapping_add(1);
         self.ticks.set(ticks);
@@ -291,6 +303,8 @@ impl Core {
         let share = (len / self.siblings.len()).clamp(1, 32);
         let mut h = self.injector.pop_batch(share);
         while !h.is_null() {
+            // SAFETY: `h` is a task chain `pop_batch` handed to us alone; each task is
+            // unstarted and owned by nobody until `adopt`.
             unsafe {
                 let next = *(*h).queue_next.get();
                 self.adopt(h);
@@ -378,6 +392,8 @@ impl Core {
     /// Cancel every task, then wait for the kernel to release all I/O.
     fn shutdown(&self) {
         self.shutting_down.set(true);
+        // SAFETY: we are the owning core; after `close_into` no other thread can queue to us,
+        // so every task reference handled below is ours.
         unsafe {
             // Nothing new can arrive from other threads after this.
             self.shared.remote.close_into(&self.queue);
@@ -419,6 +435,8 @@ static MAIN_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
 
 fn main_waker(shared: &Arc<Shared>) -> Waker {
     let p = Arc::into_raw(shared.clone()) as *const ();
+    // SAFETY: the vtable functions below treat `p` as an `Arc<Shared>` raw pointer, which is
+    // what `into_raw` returned, and each clone/drop pair balances the count.
     unsafe { Waker::from_raw(RawWaker::new(p, &MAIN_WAKER_VTABLE)) }
 }
 
@@ -475,6 +493,7 @@ impl std::fmt::Debug for Hooks {
 
 /// Configures and creates runtimes.
 #[derive(Clone, Debug)]
+#[must_use = "a Builder does nothing until `build` or `run` is called"]
 pub struct Builder {
     entries: u32,
     workers: usize,
@@ -495,6 +514,9 @@ impl Default for Builder {
 }
 
 impl Builder {
+    /// A builder with the defaults: one worker per CPU this process may
+    /// use, each pinned, 1024 submission entries, room for 1024 timers,
+    /// [`DriverKind::Auto`], and no fixed or provided buffers.
     pub fn new() -> Builder {
         Builder {
             entries: 1024,
@@ -579,6 +601,9 @@ impl Builder {
         self
     }
 
+    /// Make [`build`](Self::build) and [`run`](Self::run) fail, instead of
+    /// running without the pool, when the buffers of
+    /// [`fixed_buffers`](Self::fixed_buffers) cannot be registered.
     pub fn require_fixed_buffers(mut self, required: bool) -> Self {
         self.fixed_buffers_required = required;
         self
@@ -611,6 +636,11 @@ impl Builder {
     }
 
     /// Build a single-core runtime on the current thread.
+    ///
+    /// # Errors
+    /// If the eventfd or the I/O driver cannot be created (for example
+    /// io_uring is unavailable with [`DriverKind::IoUring`]), or the buffer
+    /// pools cannot be set up.
     pub fn build(&self) -> io::Result<Runtime> {
         let shared = Shared::new(0)?;
         let siblings: Arc<[Arc<Shared>]> = Arc::from(vec![shared.clone()]);
@@ -756,6 +786,9 @@ impl Future for AllFinished<'_> {
 }
 
 /// A single-core runtime bound to the thread that created it.
+///
+/// Dropping it cancels every task still on it and waits (up to a few
+/// seconds) for the kernel to release their I/O buffers.
 pub struct Runtime {
     core: Box<Core>,
     _not_send: PhantomData<*const ()>,
@@ -769,8 +802,19 @@ impl Drop for EnterGuard {
     }
 }
 
+impl std::fmt::Debug for Runtime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Runtime")
+            .field("core", &self.core.shared.index)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Runtime {
     /// A single-core runtime with default settings.
+    ///
+    /// # Errors
+    /// As for [`Builder::build`].
     pub fn new() -> io::Result<Runtime> {
         Builder::new().build()
     }
@@ -863,6 +907,7 @@ pub struct Stats {
     pub timers: usize,
     /// Tasks waiting to run.
     pub queued: usize,
+    /// I/O operations submitted and not yet completed.
     pub io_in_flight: usize,
     /// Completion queue entries processed.
     pub completions: u64,
@@ -878,6 +923,7 @@ pub struct Stats {
     pub buffer_ring: bool,
     /// Whether small receives share pool buffers (Linux 6.12+).
     pub incremental_buffers: bool,
+    /// Whether the core has a registered fixed-buffer pool.
     pub fixed_buffers: bool,
 }
 
@@ -934,6 +980,8 @@ where
     }
     target.remote_spawned.fetch_add(1, Relaxed);
     let (h, join) = task::new_task(future, Arc::as_ptr(target), false);
+    // SAFETY: `h` is a fresh task carrying a queue reference, and its owner pointer is
+    // `target`, which the runtime keeps alive.
     unsafe { schedule(h) };
     join
 }
@@ -962,6 +1010,8 @@ where
         return core.spawn(future);
     }
     let (h, join) = task::new_task(future, core.shared_ptr, false);
+    // SAFETY: `h` is a fresh, unbound task carrying a queue reference; we are on a core of the
+    // runtime that owns the injector.
     unsafe { core.inject(h) };
     join
 }
@@ -981,13 +1031,16 @@ where
     type Output = Fut::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Fut::Output> {
-        // Safety: `Init` is never pinned; `Running` is never moved once set.
+        // SAFETY: `Init` holds only the closure, which is never pinned;
+        // `Running` is never moved out of once set.
         let this = unsafe { self.get_unchecked_mut() };
         if let SpawnOn::Init(f) = this {
             let f = f.take().expect("SpawnOn polled after panic");
             *this = SpawnOn::Running(f());
         }
         match this {
+            // SAFETY: `this` is pinned (see above) and `Running` is never moved out of once
+            // set.
             SpawnOn::Running(fut) => unsafe { Pin::new_unchecked(fut) }.poll(cx),
             SpawnOn::Init(_) => unreachable!(),
         }
@@ -995,11 +1048,17 @@ where
 }
 
 /// Index of the core running the caller.
+///
+/// # Panics
+/// Outside a kinetio runtime.
 pub fn current_core() -> usize {
     expect_current().shared.index
 }
 
 /// Number of cores in the current runtime.
+///
+/// # Panics
+/// Outside a kinetio runtime.
 pub fn num_cores() -> usize {
     expect_current().siblings.len()
 }
@@ -1010,6 +1069,7 @@ pub fn yield_now() -> YieldNow {
 }
 
 /// Future returned by [`yield_now`].
+#[derive(Debug)]
 #[must_use = "futures do nothing unless polled"]
 pub struct YieldNow {
     yielded: bool,
@@ -1028,11 +1088,12 @@ impl Future for YieldNow {
 }
 
 /// Create a single-core runtime, run `future` on it, and shut it down.
+///
+/// # Panics
+/// If the runtime cannot be created (see [`Runtime::new`]), or when called
+/// from inside another kinetio runtime.
 pub fn block_on<F: Future>(future: F) -> F::Output {
     Runtime::new()
         .expect("failed to create kinetio runtime")
         .block_on(future)
 }
-
-#[allow(dead_code)]
-fn _assert_duration_used(_: Duration) {}

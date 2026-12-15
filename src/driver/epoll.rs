@@ -242,6 +242,10 @@ impl Driver {
         let s = self.slot(idx).sqe;
         let fd = s.fd;
         loop {
+            // SAFETY: the SQE was built by an `Op`/`MultiOp` whose owned data
+            // (or the slot's scratch, or the pool buffer picked below) keeps
+            // every pointer in it valid for the sizes given until the slot
+            // completes, which cannot happen before this attempt returns.
             let r: isize = unsafe {
                 match s.opcode {
                     IORING_OP_RECV if s.flags & IOSQE_BUFFER_SELECT != 0 => {
@@ -559,8 +563,9 @@ impl Driver {
                 let (events, fd) = (ev.events, ev.data as i32);
                 if fd == ep.eventfd {
                     let mut buf = 0u64;
+                    // SAFETY: `buf` is a live 8-byte local, the size an
+                    // eventfd read needs.
                     unsafe { sys::raw_read(fd, &mut buf as *mut u64 as *mut u8, 8) };
-                    crate::runtime::eventfd_drained();
                     continue;
                 }
                 if (fd as usize) >= ep.fds.len() || ep.fds[fd as usize].state != FdState::Registered
