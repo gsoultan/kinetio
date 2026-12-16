@@ -575,7 +575,7 @@ impl RecvCore {
             }
             Ok(n) => {
                 let bid = std::mem::replace(&mut lent.bid, u16::MAX);
-                let off = self.pool.consume(bid, n, false, 0);
+                let off = self.pool.adopt(bid);
                 Poll::Ready(Some(Ok(RingBuf::new(self.pool.clone(), bid, off, n))))
             }
             Err(e) => Poll::Ready(Some(Err(e))),

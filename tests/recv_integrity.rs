@@ -19,10 +19,23 @@ fn byte(i: usize) -> u8 {
     (i % 251) as u8
 }
 
+/// Polls the stream once: `None` if nothing is there yet.
+async fn poll_once(
+    rx: &mut kinetio::net::RecvStream<'_>,
+) -> Option<Option<std::io::Result<kinetio::buf_ring::RingBuf>>> {
+    poll_fn(|cx| match rx.poll_next(cx) {
+        Poll::Pending => Poll::Ready(None),
+        Poll::Ready(x) => Poll::Ready(Some(x)),
+    })
+    .await
+}
+
 /// Streams `TOTAL` bytes on `CONNS` connections into one core and returns
-/// the number of bytes that did not match. `slow` sleeps every few chunks;
-/// `pause` also pauses the stream, drains it and resumes.
-fn run(kind: kinetio::DriverKind, slow: bool, pause: bool) -> usize {
+/// the number of bytes that did not match. `small` writes a few hundred
+/// bytes at a time, so receives share pool buffers where the driver packs
+/// them; `slow` sleeps every few chunks; `pause` also pauses the stream,
+/// drains it and resumes.
+fn run(kind: kinetio::DriverKind, small: bool, slow: bool, pause: bool) -> usize {
     let rt = Builder::new()
         .driver(kind)
         .buffer_ring(32, 4096)
@@ -35,14 +48,27 @@ fn run(kind: kinetio::DriverKind, slow: bool, pause: bool) -> usize {
         for _ in 0..CONNS {
             writers.push(std::thread::spawn(move || {
                 let mut s = std::net::TcpStream::connect(addr).unwrap();
+                s.set_nodelay(true).unwrap();
                 let mut buf = vec![0u8; 50_003];
                 let mut i = 0;
+                let mut step = 0usize;
                 while i < TOTAL {
-                    let n = buf.len().min(TOTAL - i);
+                    step += 1;
+                    let chunk = if small {
+                        100 + step * 37 % 600
+                    } else {
+                        buf.len()
+                    };
+                    let n = chunk.min(TOTAL - i);
                     for (k, b) in buf[..n].iter_mut().enumerate() {
                         *b = byte(i + k);
                     }
                     s.write_all(&buf[..n]).unwrap();
+                    if small && step % 4 == 0 {
+                        // Trickle, so that each receive fills only part of
+                        // a buffer and other sockets' receives join it.
+                        std::thread::sleep(Duration::from_micros(20));
+                    }
                     i += n;
                 }
             }));
@@ -67,18 +93,18 @@ fn run(kind: kinetio::DriverKind, slow: bool, pause: bool) -> usize {
                     drop(d);
                     n += 1;
                     if slow && n % 7 == 0 {
+                        // Start a receive and leave its result unread for a
+                        // while, as a server busy writing a reply does.
+                        if let Some(Some(r)) = poll_once(&mut rx).await {
+                            check(&r.unwrap(), &mut pos);
+                        }
                         kinetio::time::sleep(Duration::from_micros(200)).await;
                     }
                     if pause && n % 5 == 0 {
                         rx.pause();
                         assert!(rx.is_paused());
                         // What arrived before the pause is still delivered.
-                        while let Some(r) = poll_fn(|cx| match rx.poll_next(cx) {
-                            Poll::Pending => Poll::Ready(None),
-                            Poll::Ready(x) => Poll::Ready(Some(x)),
-                        })
-                        .await
-                        {
+                        while let Some(r) = poll_once(&mut rx).await {
                             match r {
                                 Some(Ok(d)) => check(&d, &mut pos),
                                 Some(Err(e)) => panic!("{e}"),
@@ -108,9 +134,11 @@ fn run(kind: kinetio::DriverKind, slow: bool, pause: bool) -> usize {
 #[test]
 fn streams_stay_intact_under_a_slow_reader() {
     for (kind, name) in common::drivers() {
-        for (slow, pause) in [(false, false), (true, false), (true, true)] {
-            let bad = run(kind, slow, pause);
-            assert_eq!(bad, 0, "{name} slow={slow} pause={pause}");
+        for small in [false, true] {
+            for (slow, pause) in [(false, false), (true, false), (true, true)] {
+                let bad = run(kind, small, slow, pause);
+                assert_eq!(bad, 0, "{name} small={small} slow={slow} pause={pause}");
+            }
         }
     }
 }
