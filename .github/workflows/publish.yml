@@ -1,0 +1,39 @@
+name: Publish
+
+# Publishes kinetio-macros, then kinetio, to crates.io when a GitHub
+# release is published. Needs a crates.io API token (scope: publish-new,
+# publish-update) stored as the CRATES_IO_TOKEN repository secret.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - name: Check the tag matches the crate versions
+        if: github.event_name == 'release'
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          for manifest in Cargo.toml macros/Cargo.toml; do
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$manifest" | head -1)
+            if [ "$version" != "$tag" ]; then
+              echo "::error::$manifest is version $version but the release tag is $GITHUB_REF_NAME"
+              exit 1
+            fi
+          done
+      - name: Publish (kinetio-macros first, then kinetio)
+        run: cargo publish --workspace --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
