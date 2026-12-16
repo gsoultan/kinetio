@@ -207,8 +207,15 @@ impl BufPool {
 
     /// User-space mode: a receive into `bid` filled it up to `end`.
     /// Returns whether the buffer stays open for more receives.
+    ///
+    /// The receive holds a reference from now on, which
+    /// [`consume`](Self::consume) takes over. Without it, another socket's
+    /// receive could close the buffer while this result still waits to be
+    /// read, and the buffer would be handed out and overwritten.
     pub(crate) fn filled(&self, bid: u16, end: u32) -> bool {
-        self.bufs[bid as usize].off.set(end);
+        let b = &self.bufs[bid as usize];
+        b.off.set(end);
+        b.refs.set(b.refs.get() + 1);
         let more = self.size as u32 - end >= self.min_room();
         if !more {
             self.cur.set(NO_BUF);
@@ -276,9 +283,11 @@ impl BufPool {
     /// its data starts: `placed` if it was worked out already (by
     /// [`place`](Self::place) or user-space packing), otherwise now.
     /// `more`: the buffer takes further receives. The caller now holds a
-    /// reference, dropped with [`release`].
+    /// reference, dropped with [`release`]: in kernel mode a new one, in
+    /// user-space mode the one the receive took in [`filled`].
     ///
     /// [`release`]: Self::release
+    /// [`filled`]: Self::filled
     #[inline]
     pub(crate) fn consume(&self, bid: u16, len: u32, more: bool, placed: u32) -> u32 {
         let start = if placed != crate::driver::NO_OFF {
@@ -287,7 +296,9 @@ impl BufPool {
             self.place(bid, len, more)
         };
         let b = &self.bufs[bid as usize];
-        b.refs.set(b.refs.get() + 1);
+        if self.ring.is_some() {
+            b.refs.set(b.refs.get() + 1);
+        }
         if !more {
             b.done.set(true);
         }
@@ -325,6 +336,16 @@ impl BufPool {
                 w.wake();
             }
         }
+    }
+
+    /// User-space mode: a whole buffer from [`take`](Self::take) received
+    /// data into its start. The caller holds a reference,
+    /// dropped with [`release`](Self::release).
+    pub(crate) fn adopt(&self, bid: u16) -> u32 {
+        let b = &self.bufs[bid as usize];
+        b.refs.set(b.refs.get() + 1);
+        b.done.set(true);
+        0
     }
 
     /// Wake `waker` when a buffer comes back.
