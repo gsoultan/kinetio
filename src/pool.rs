@@ -132,26 +132,29 @@ pub(crate) fn allocate(layout: Layout) -> *mut u8 {
 /// Return memory obtained from [`allocate`] with the same `layout`.
 #[inline]
 pub(crate) unsafe fn deallocate(p: *mut u8, layout: Layout) {
-    match class_of(layout) {
-        Some(class) => {
-            let cached = CACHE
-                .try_with(|c| {
-                    let limit = (MAX_CACHED_BYTES_PER_CLASS / class_size(class)) as u32;
-                    if c.counts[class].get() >= limit {
-                        return false;
-                    }
-                    let node = p as *mut FreeNode;
-                    (*node).next = c.heads[class].get();
-                    c.heads[class].set(node);
-                    c.counts[class].set(c.counts[class].get() + 1);
-                    true
-                })
-                .unwrap_or(false);
-            if !cached {
-                alloc::dealloc(p, class_layout(class));
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        match class_of(layout) {
+            Some(class) => {
+                let cached = CACHE
+                    .try_with(|c| {
+                        let limit = (MAX_CACHED_BYTES_PER_CLASS / class_size(class)) as u32;
+                        if c.counts[class].get() >= limit {
+                            return false;
+                        }
+                        let node = p as *mut FreeNode;
+                        (*node).next = c.heads[class].get();
+                        c.heads[class].set(node);
+                        c.counts[class].set(c.counts[class].get() + 1);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !cached {
+                    alloc::dealloc(p, class_layout(class));
+                }
             }
+            None => alloc::dealloc(p, layout),
         }
-        None => alloc::dealloc(p, layout),
     }
 }
 

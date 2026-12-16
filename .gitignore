@@ -1,2 +1,4 @@
 /target
 /bench/target
+/ci/msrv/target
+/ci/msrv/Cargo.lock

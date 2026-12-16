@@ -1,0 +1,13 @@
+# Builds kinetio as a dependency with the oldest supported Rust. As a
+# dependency its dev-dependencies (hyper, tonic, ...), which need a newer
+# compiler, are not part of the build.
+[package]
+name = "kinetio-msrv"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+kinetio = { path = "../..", features = ["macros"] }
+
+[workspace]

@@ -99,7 +99,7 @@ mod os {
 /// kqueue: read and write filters per fd, both `EV_CLEAR` (edge-triggered).
 /// The kqueue is the core's notifier, which already carries the
 /// `EVFILT_USER` wakeup event, so it belongs to the runtime, not to us.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 mod os {
     use super::Ready;
     use crate::sys::{self, kevent};
