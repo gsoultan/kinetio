@@ -66,6 +66,8 @@ pub mod io;
 pub mod net;
 mod pool;
 mod runtime;
+#[cfg(unix)]
+pub mod signal;
 pub mod sync;
 #[doc(hidden)]
 pub mod sys;

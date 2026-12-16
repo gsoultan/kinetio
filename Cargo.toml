@@ -58,6 +58,10 @@ name = "axum_hello"
 required-features = ["hyper"]
 
 [[test]]
+name = "signal"
+harness = false
+
+[[test]]
 name = "hyper"
 required-features = ["hyper", "tokio-io"]
 
