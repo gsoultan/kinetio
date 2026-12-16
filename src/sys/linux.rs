@@ -70,6 +70,8 @@ mod nr {
     pub const EPOLL_CTL: usize = 233;
     pub const EPOLL_PWAIT: usize = 281;
     pub const EPOLL_PWAIT2: usize = 441;
+    pub const RT_SIGPROCMASK: usize = 14;
+    pub const SIGNALFD4: usize = 289;
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -113,6 +115,8 @@ mod nr {
     pub const EPOLL_CTL: usize = 21;
     pub const EPOLL_PWAIT: usize = 22;
     pub const EPOLL_PWAIT2: usize = 441;
+    pub const RT_SIGPROCMASK: usize = 135;
+    pub const SIGNALFD4: usize = 74;
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1144,4 +1148,93 @@ pub fn epoll_wait(
     };
     // SAFETY: as above; `events` holds `max` entries.
     unsafe { syscall(nr::EPOLL_PWAIT, epfd as usize, ptr, max, ms as usize, 0, 8) }
+}
+
+// ---------------------------------------------------------------------------
+// Signals: blocked on every thread and read from a signalfd
+// ---------------------------------------------------------------------------
+
+pub const SIGHUP: i32 = 1;
+pub const SIGINT: i32 = 2;
+pub const SIGQUIT: i32 = 3;
+pub const SIGUSR1: i32 = 10;
+pub const SIGUSR2: i32 = 12;
+pub const SIGPIPE: i32 = 13;
+pub const SIGTERM: i32 = 15;
+pub const SIGCHLD: i32 = 17;
+pub const SIGWINCH: i32 = 28;
+
+const SIG_BLOCK: usize = 0;
+const SFD_NONBLOCK: usize = 0o4000;
+const SFD_CLOEXEC: usize = 0o2000000;
+
+/// The kernel's signal set: one bit per signal, signal `n` at bit `n - 1`.
+fn sigset(signals: &[i32]) -> io::Result<u64> {
+    let mut set = 0u64;
+    for &s in signals {
+        if !(1..=64).contains(&s) {
+            return Err(io::Error::from_raw_os_error(EINVAL));
+        }
+        set |= 1 << (s - 1);
+    }
+    Ok(set)
+}
+
+/// Block `signals` on the calling thread; threads it starts afterwards
+/// inherit the mask. Blocked signals stay pending for a signalfd to read.
+pub fn block_signals(signals: &[i32]) -> io::Result<()> {
+    let set = sigset(signals)?;
+    // SAFETY: `set` is a live 8-byte signal set, the size passed; the old mask is not asked
+    // for.
+    unsafe {
+        syscall(
+            nr::RT_SIGPROCMASK,
+            SIG_BLOCK,
+            &set as *const u64 as usize,
+            0,
+            8,
+            0,
+            0,
+        )
+    }
+    .map(|_| ())
+}
+
+/// A non-blocking descriptor that becomes readable when one of `signals`
+/// is pending.
+pub fn signal_source(signals: &[i32]) -> io::Result<i32> {
+    let set = sigset(signals)?;
+    // SAFETY: `set` is a live 8-byte signal set, the size passed.
+    unsafe {
+        syscall(
+            nr::SIGNALFD4,
+            usize::MAX, // -1: a new signalfd
+            &set as *const u64 as usize,
+            8,
+            SFD_NONBLOCK | SFD_CLOEXEC,
+            0,
+            0,
+        )
+    }
+    .map(|fd| fd as i32)
+}
+
+/// Take one pending signal from `source`, if any.
+pub fn signal_take(source: i32) -> io::Result<Option<i32>> {
+    // `struct signalfd_siginfo` is 128 bytes; `ssi_signo` is its first field.
+    let mut info = [0u8; 128];
+    loop {
+        // SAFETY: `info` is a live, writable 128-byte buffer, the length passed.
+        match unsafe { read(source, info.as_mut_ptr(), info.len()) } {
+            Ok(n) if n >= 4 => {
+                return Ok(Some(i32::from_ne_bytes([
+                    info[0], info[1], info[2], info[3],
+                ])));
+            }
+            Ok(_) => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(EINTR) => continue,
+            Err(e) if e.raw_os_error() == Some(EAGAIN) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
 }

@@ -112,6 +112,8 @@ extern "C" {
         timeout: *const timespec,
     ) -> c_int;
     fn clock_gettime(clock: u32, tp: *mut timespec) -> c_int;
+    #[link_name = "signal"]
+    fn c_signal(sig: c_int, handler: usize) -> usize;
 }
 
 #[inline(always)]
@@ -771,4 +773,70 @@ pub unsafe fn raw_accept4(fd: i32, addr: *mut u8, addrlen: *mut u32, flags: u32)
 #[inline(always)]
 pub unsafe fn raw_connect(fd: i32, addr: *const u8, len: u32) -> isize {
     raw(connect(fd, addr, len) as isize)
+}
+
+// ---------------------------------------------------------------------------
+// Signals: ignored by default action and watched with EVFILT_SIGNAL
+// ---------------------------------------------------------------------------
+
+pub const SIGHUP: i32 = 1;
+pub const SIGINT: i32 = 2;
+pub const SIGQUIT: i32 = 3;
+pub const SIGPIPE: i32 = 13;
+pub const SIGTERM: i32 = 15;
+pub const SIGCHLD: i32 = 20;
+pub const SIGWINCH: i32 = 28;
+pub const SIGUSR1: i32 = 30;
+pub const SIGUSR2: i32 = 31;
+
+const EVFILT_SIGNAL: i16 = -6;
+const SIG_IGN: usize = 1;
+const SIG_ERR: usize = usize::MAX;
+
+/// Stop `signals` from running their default action (ending the
+/// process). kqueue still records every delivery of an ignored signal, so a
+/// signal source sees them.
+pub fn block_signals(signals: &[i32]) -> io::Result<()> {
+    for &s in signals {
+        if !(1..32).contains(&s) {
+            return Err(io::Error::from_raw_os_error(EINVAL));
+        }
+        // SAFETY: `SIG_IGN` is a valid disposition and `s` a valid signal number.
+        if unsafe { c_signal(s, SIG_IGN) } == SIG_ERR {
+            return Err(io::Error::from_raw_os_error(errno()));
+        }
+    }
+    Ok(())
+}
+
+/// A kqueue that becomes readable when one of `signals` is delivered.
+pub fn signal_source(signals: &[i32]) -> io::Result<i32> {
+    // SAFETY: `kqueue` takes no arguments.
+    let kq = check(unsafe { c_kqueue() })?;
+    let mut setup = set_cloexec(kq);
+    for &s in signals {
+        if setup.is_err() {
+            break;
+        }
+        let ev = kevent::new(s as usize, EVFILT_SIGNAL, EV_ADD | EV_CLEAR, 0);
+        setup = kevent_change(kq, &[ev]);
+    }
+    if let Err(e) = setup {
+        close(kq);
+        return Err(e);
+    }
+    Ok(kq)
+}
+
+/// Take one delivered signal from `source`, if any.
+pub fn signal_take(source: i32) -> io::Result<Option<i32>> {
+    let mut ev = [kevent::new(0, 0, 0, 0)];
+    loop {
+        match kevent_wait(source, &mut ev, Some(std::time::Duration::ZERO)) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(ev[0].ident as i32)),
+            Err(e) if e.raw_os_error() == Some(EINTR) => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
