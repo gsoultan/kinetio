@@ -336,6 +336,11 @@ impl TcpStream {
     /// waits forever. Size the pool for the buffers held at once, not for
     /// the number of connections.
     ///
+    /// Dropping the stream cancels the receive and discards data the
+    /// kernel already received for it but [`next`](RecvStream::next) did
+    /// not return yet. To stop receiving for a while without losing any,
+    /// use [`RecvStream::pause`].
+    ///
     /// Fails if the runtime was built without a buffer pool.
     pub fn recv_stream(&self) -> io::Result<RecvStream<'_>> {
         Ok(RecvStream {
@@ -371,6 +376,26 @@ impl RecvStream<'_> {
     pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<RingBuf>>> {
         self.core.poll_next(cx, self.stream.fd.0)
     }
+
+    /// Stop taking data from the socket, for example while replies back
+    /// up, so that TCP pushes back on the peer and the connection holds no
+    /// more of the core's buffers. Data the kernel received before the
+    /// pause is still returned by [`next`](Self::next); once it is all
+    /// out, `next` stays pending until [`resume`](Self::resume).
+    pub fn pause(&mut self) {
+        self.core.pause();
+    }
+
+    /// Take data from the socket again after [`pause`](Self::pause). Poll
+    /// the stream afterwards: nothing wakes a paused stream.
+    pub fn resume(&mut self) {
+        self.core.paused = false;
+    }
+
+    /// Whether the stream is paused.
+    pub fn is_paused(&self) -> bool {
+        self.core.paused
+    }
 }
 
 /// The receive side shared by [`RecvStream`] and
@@ -384,6 +409,8 @@ pub(crate) struct RecvCore {
     uring: bool,
     delivered: u64,
     eof: bool,
+    /// Do not start new receives (see [`RecvStream::pause`]).
+    pub(crate) paused: bool,
 }
 
 impl RecvCore {
@@ -404,7 +431,19 @@ impl RecvCore {
             user_op: None,
             delivered: 0,
             eof: false,
+            paused: false,
         })
+    }
+
+    /// Stop starting receives; an armed multishot receive is cancelled,
+    /// and what it already received is still delivered.
+    pub(crate) fn pause(&mut self) {
+        if !self.paused {
+            self.paused = true;
+            if let Some(op) = self.op.as_mut() {
+                op.cancel();
+            }
+        }
     }
 
     /// Poll for the next chunk of data from `fd`; `None` at end of stream.
@@ -423,6 +462,9 @@ impl RecvCore {
                 return self.poll_user(cx, fd);
             }
             if self.op.is_none() {
+                if self.paused {
+                    return Poll::Pending;
+                }
                 self.delivered = 0;
             }
             let multishot = self.multishot;
@@ -470,6 +512,12 @@ impl RecvCore {
                         self.multishot = false;
                         continue;
                     }
+                    if err == sys::ECANCELED {
+                        // Ended by `pause`: stay pending if still paused,
+                        // otherwise arm a new receive.
+                        self.op = None;
+                        continue;
+                    }
                     if err == sys::ENOBUFS {
                         // The pool ran dry. That is backpressure, not an
                         // error: re-arm once a buffer comes back. The data
@@ -491,6 +539,9 @@ impl RecvCore {
 
     fn poll_user(&mut self, cx: &mut Context<'_>, fd: i32) -> Poll<Option<io::Result<RingBuf>>> {
         if self.user_op.is_none() {
+            if self.paused {
+                return Poll::Pending;
+            }
             let Some(bid) = self.pool.take() else {
                 self.pool.wait_for_buffer(cx.waker());
                 return Poll::Pending;

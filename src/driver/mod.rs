@@ -722,15 +722,18 @@ impl Driver {
     pub(crate) fn setup_pool(&mut self, count: usize, size: usize) -> io::Result<()> {
         let backend = &self.backend;
         let pool = BufPool::new(count, size, |addr, entries| match backend {
-            // Prefer incremental consumption (6.12+): small messages then
-            // share a buffer instead of taking one each.
+            // One receive per buffer. Incremental consumption (6.12+,
+            // `IOU_PBUF_RING_INC`) would let small messages share a buffer,
+            // but the kernel does not say where in the buffer a receive
+            // landed, and counting it from completion order goes wrong
+            // when receives on several sockets fill one buffer: their
+            // completions can arrive in another order than they were
+            // placed, and a receive then reads another socket's bytes.
             // SAFETY: `BufPool::new` passes a zeroed, page-aligned ring of
             // `entries` entries that it keeps alive until after the ring
             // is closed (the driver drops `backend` before `pool`).
             Backend::Uring(r) => unsafe {
-                r.register_buf_ring(addr, entries, BGID, IOU_PBUF_RING_INC)
-                    .map(|_| true)
-                    .or_else(|_| r.register_buf_ring(addr, entries, BGID, 0).map(|_| false))
+                r.register_buf_ring(addr, entries, BGID, 0).map(|_| false)
             },
             _ => Err(io::ErrorKind::Unsupported.into()),
         })?;
@@ -840,6 +843,33 @@ impl MultiOp {
             self.idx = NONE;
         }
         r
+    }
+}
+
+impl MultiOp {
+    /// Ask the kernel to end the request. Results it already produced, and
+    /// the final one, still arrive through [`poll_next`](Self::poll_next),
+    /// so nothing received is lost. Only io_uring keeps a request armed;
+    /// elsewhere each request ends after one result, so there is nothing
+    /// to cancel.
+    pub(crate) fn cancel(&mut self) {
+        if self.idx == NONE {
+            return;
+        }
+        let idx = self.idx;
+        crate::runtime::try_with_driver(|d| {
+            if !d.is_uring() {
+                return;
+            }
+            if !matches!(d.slot(idx).state, SlotState::Multi { done: false, .. }) {
+                return;
+            }
+            let mut sqe = io_uring_sqe::new(IORING_OP_ASYNC_CANCEL, -1);
+            sqe.addr = idx as u64;
+            sqe.user_data = UD_IGNORE;
+            sqe.flags = IOSQE_CQE_SKIP_SUCCESS;
+            d.push(&sqe);
+        });
     }
 }
 

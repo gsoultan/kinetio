@@ -181,11 +181,15 @@ per call holds the closure, result and waker.
      `Builder::buffer_ring` (`src/buf_ring.rs`). A multishot request keeps
      its CQEs in its slot until the owner reads them; dropping it cancels
      the request and releases any fds or buffers that arrive afterwards.
-     Small receives are packed into one buffer: on kernel 6.12+ the ring
-     is registered with `IOU_PBUF_RING_INC` and the kernel advances within
-     a buffer; elsewhere the pool tracks the fill offset itself. On epoll
-     the driver emulates buffer selection, filling the current pool buffer
-     only for the `recv` itself. A buffer returns to the pool when every
+     On io_uring each receive takes a whole buffer. Registering the ring
+     with `IOU_PBUF_RING_INC` (6.12+) would pack small receives into one
+     buffer, but the kernel does not report where in the buffer a receive
+     landed, and working it out from completion order mixed up the bytes
+     of different sockets under load, so kinetio does not use it. On epoll
+     the driver emulates buffer selection and packs small receives into
+     the current pool buffer, which it can do exactly because it makes the
+     `recv` call itself. `RecvStream::pause` stops receiving without
+     losing data the kernel already took; dropping the stream discards it. A buffer returns to the pool when every
      message in it has been dropped. An empty pool is backpressure:
      receivers wait for a buffer instead of failing.
    * Hierarchical timing wheel for very large timer counts. Done (see
@@ -236,8 +240,8 @@ per call holds the closure, result and waker.
      loop turn is served by the same `io_uring_enter`, where `PollStream`
      makes a `recv` and a `send` call per request. The price is the two
      write buffers per connection and one copy each way. Where a receive's
-     data starts in a shared (incrementally consumed) buffer is worked out
-     when the completion is reaped, because tasks run in any order.
+     data starts in a shared buffer (epoll) is worked out when the
+     completion is reaped, because tasks run in any order.
    * Ecosystem I/O. Done: `io::PollStream` gives any kinetio stream socket
      `poll_read`/`poll_write` on borrowed slices. It calls `recv`/`send`
      directly and, only when the socket is not ready, waits on an io_uring

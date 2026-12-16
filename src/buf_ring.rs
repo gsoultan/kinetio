@@ -39,8 +39,9 @@ pub(crate) struct BufPool {
     /// Per buffer: how far the kernel has filled it, how many `RingBuf`s
     /// point into it, and whether the kernel is finished with it.
     bufs: Box<[BufState]>,
-    /// The kernel consumes buffers incrementally (6.12+): several small
-    /// receives share one buffer.
+    /// Several small receives share one buffer. Only the user-space pool
+    /// (epoll) does this; the io_uring ring is registered without
+    /// incremental consumption.
     incremental: bool,
     /// User-space mode: the buffer receives are currently packed into.
     cur: Cell<u16>,
