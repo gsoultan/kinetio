@@ -6,6 +6,9 @@ rust-version = "1.80"
 description = "#[kinetio::main] and #[kinetio::test], written without syn or quote."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/gsoultan/kinetio"
+readme = "README.md"
+keywords = ["async", "runtime", "macros", "kinetio"]
+categories = ["asynchronous", "development-tools::procedural-macro-helpers"]
 
 [lib]
 proc-macro = true
