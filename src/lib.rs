@@ -39,7 +39,7 @@
 //! ```
 
 #![warn(missing_docs, missing_debug_implementations, rust_2018_idioms)]
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 // The library never panics: every failure is an error value, and the
 // one-line conveniences that do panic on misuse (`block_on`) say so in their
 // docs and have a `try_` twin. Tests may unwrap.

@@ -1,14 +1,19 @@
-//! macOS system interface: the BSD socket API and `kqueue`, declared by hand.
+//! macOS and FreeBSD system interface: the BSD socket API and `kqueue`,
+//! declared by hand.
 //!
-//! macOS has no stable system call numbers, so unlike on Linux the calls go
-//! through `libSystem`, which every macOS program links anyway. Nothing else
-//! is used: the declarations below are written out here instead of coming
-//! from the `libc` crate.
+//! Neither system promises stable system call numbers to programs, so unlike
+//! on Linux the calls go through the C library (`libSystem` on macOS, `libc`
+//! on FreeBSD), which every program there links anyway, Rust's standard
+//! library included. Nothing else is used: the declarations below are written
+//! out here instead of coming from the `libc` crate. Where the two systems
+//! differ (a few constants, the size of `struct kevent`), the item is
+//! declared once per system.
 //!
 //! The functions keep the shapes of their Linux counterparts in
 //! `sys/linux.rs`, including the flags macOS lacks (`SOCK_CLOEXEC`,
-//! `SOCK_NONBLOCK`, `accept4`, `MSG_NOSIGNAL`), which are emulated here, so
-//! the code above `sys` does not need to know which system it runs on.
+//! `SOCK_NONBLOCK`, `accept4`, `MSG_NOSIGNAL`), which are emulated here on
+//! both systems, so the code above `sys` does not need to know which system
+//! it runs on.
 
 #![allow(
     dead_code,
@@ -30,7 +35,8 @@ pub struct timespec {
     pub tv_nsec: i64,
 }
 
-/// `struct kevent` (the 64-bit layout without `ext`).
+/// `struct kevent`. macOS: the 64-bit layout without `ext`. FreeBSD 12 and
+/// later: with the four `ext` words.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct kevent {
@@ -38,8 +44,13 @@ pub struct kevent {
     pub filter: i16,
     pub flags: u16,
     pub fflags: u32,
+    #[cfg(target_os = "macos")]
     pub data: isize,
+    #[cfg(target_os = "freebsd")]
+    pub data: i64,
     pub udata: *mut u8,
+    #[cfg(target_os = "freebsd")]
+    pub ext: [u64; 4],
 }
 
 impl kevent {
@@ -51,11 +62,16 @@ impl kevent {
             fflags,
             data: 0,
             udata: std::ptr::null_mut(),
+            #[cfg(target_os = "freebsd")]
+            ext: [0; 4],
         }
     }
 }
 
+#[cfg(target_os = "macos")]
 const _: () = assert!(std::mem::size_of::<kevent>() == 32);
+#[cfg(target_os = "freebsd")]
+const _: () = assert!(std::mem::size_of::<kevent>() == 64);
 
 extern "C" {
     fn __error() -> *mut c_int;
@@ -114,6 +130,14 @@ extern "C" {
     fn clock_gettime(clock: u32, tp: *mut timespec) -> c_int;
     #[link_name = "signal"]
     fn c_signal(sig: c_int, handler: usize) -> usize;
+    #[cfg(target_os = "freebsd")]
+    fn cpuset_setaffinity(
+        level: c_int,
+        which: c_int,
+        id: i64,
+        setsize: usize,
+        mask: *const u8,
+    ) -> c_int;
 }
 
 #[inline(always)]
@@ -162,9 +186,20 @@ pub const ENOTSUP: i32 = 45;
 pub const ENOBUFS: i32 = 55;
 pub const ENOTCONN: i32 = 57;
 pub const ENOSYS: i32 = 78;
+#[cfg(target_os = "macos")]
 pub const ECANCELED: i32 = 89;
+#[cfg(target_os = "freebsd")]
+pub const ECANCELED: i32 = 85;
+/// Only io_uring reports it; FreeBSD has no `ETIME`, so it gets a number no
+/// call returns there.
+#[cfg(target_os = "macos")]
 pub const ETIME: i32 = 101;
+#[cfg(target_os = "freebsd")]
+pub const ETIME: i32 = 1_000_001;
+#[cfg(target_os = "macos")]
 pub const EOPNOTSUPP: i32 = 102;
+#[cfg(target_os = "freebsd")]
+pub const EOPNOTSUPP: i32 = 45;
 
 // ---------------------------------------------------------------------------
 // Files and descriptors
@@ -174,11 +209,18 @@ const F_SETFD: c_int = 2;
 const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
 const FD_CLOEXEC: c_int = 1;
+#[cfg(target_os = "macos")]
 const F_FULLFSYNC: c_int = 51;
 pub const O_NONBLOCK: usize = 0x4;
 
+#[cfg(target_os = "macos")]
 pub const AT_FDCWD: i32 = -2;
+#[cfg(target_os = "freebsd")]
+pub const AT_FDCWD: i32 = -100;
+#[cfg(target_os = "macos")]
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x20;
+#[cfg(target_os = "freebsd")]
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x200;
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;
@@ -186,7 +228,10 @@ pub const O_APPEND: u32 = 0x8;
 pub const O_CREAT: u32 = 0x200;
 pub const O_TRUNC: u32 = 0x400;
 pub const O_EXCL: u32 = 0x800;
+#[cfg(target_os = "macos")]
 pub const O_CLOEXEC: u32 = 0x0100_0000;
+#[cfg(target_os = "freebsd")]
+pub const O_CLOEXEC: u32 = 0x0010_0000;
 
 pub fn close(fd: i32) {
     // SAFETY: no pointer arguments; a bad fd only yields an error. Callers only pass fds they
@@ -197,20 +242,26 @@ pub fn close(fd: i32) {
 }
 
 pub unsafe fn read(fd: i32, buf: *mut u8, len: usize) -> io::Result<usize> {
-    let r = c_read(fd, buf.cast(), len);
-    if r < 0 {
-        Err(io::Error::from_raw_os_error(errno()))
-    } else {
-        Ok(r as usize)
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let r = c_read(fd, buf.cast(), len);
+        if r < 0 {
+            Err(io::Error::from_raw_os_error(errno()))
+        } else {
+            Ok(r as usize)
+        }
     }
 }
 
 pub unsafe fn write(fd: i32, buf: *const u8, len: usize) -> io::Result<usize> {
-    let r = c_write(fd, buf.cast(), len);
-    if r < 0 {
-        Err(io::Error::from_raw_os_error(errno()))
-    } else {
-        Ok(r as usize)
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let r = c_write(fd, buf.cast(), len);
+        if r < 0 {
+            Err(io::Error::from_raw_os_error(errno()))
+        } else {
+            Ok(r as usize)
+        }
     }
 }
 
@@ -232,39 +283,56 @@ pub fn set_nonblocking(fd: i32) -> io::Result<()> {
 
 #[inline(always)]
 pub unsafe fn raw_read(fd: i32, buf: *mut u8, len: usize) -> isize {
-    raw(c_read(fd, buf.cast(), len))
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw(c_read(fd, buf.cast(), len)) }
 }
 
 #[inline(always)]
 pub unsafe fn raw_write(fd: i32, buf: *const u8, len: usize) -> isize {
-    raw(c_write(fd, buf.cast(), len))
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw(c_write(fd, buf.cast(), len)) }
 }
 
 #[inline(always)]
 pub unsafe fn raw_pread(fd: i32, buf: *mut u8, len: usize, off: u64) -> isize {
-    raw(pread(fd, buf, len, off as i64))
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw(pread(fd, buf, len, off as i64)) }
 }
 
 #[inline(always)]
 pub unsafe fn raw_pwrite(fd: i32, buf: *const u8, len: usize, off: u64) -> isize {
-    raw(pwrite(fd, buf, len, off as i64))
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw(pwrite(fd, buf, len, off as i64)) }
 }
 
 /// `openat(2)`. `O_CLOEXEC` is honoured by the system itself.
 #[inline(always)]
 pub unsafe fn raw_openat(dirfd: i32, path: *const u8, flags: u32, mode: u32) -> isize {
-    raw(openat(dirfd, path, flags as c_int, mode as c_int) as isize)
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw(openat(dirfd, path, flags as c_int, mode as c_int) as isize) }
 }
 
 /// Flush a file to stable storage. `fsync` on macOS only reaches the
 /// drive's cache, so, like `std::fs::File::sync_all`, this asks for
 /// `F_FULLFSYNC` and falls back to `fsync` where the file system lacks it.
+#[cfg(target_os = "macos")]
 #[inline(always)]
 pub unsafe fn raw_fsync(fd: i32, _datasync: bool) -> isize {
-    if fcntl(fd, F_FULLFSYNC) == 0 {
-        return 0;
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        if fcntl(fd, F_FULLFSYNC) == 0 {
+            return 0;
+        }
+        raw(fsync(fd) as isize)
     }
-    raw(fsync(fd) as isize)
+}
+
+/// Flush a file to stable storage. FreeBSD's `fsync` reaches the drive.
+#[cfg(target_os = "freebsd")]
+#[inline(always)]
+pub unsafe fn raw_fsync(fd: i32, _datasync: bool) -> isize {
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw(fsync(fd) as isize) }
 }
 
 // ---------------------------------------------------------------------------
@@ -273,7 +341,10 @@ pub unsafe fn raw_fsync(fd: i32, _datasync: bool) -> isize {
 
 pub const EVFILT_READ: i16 = -1;
 pub const EVFILT_WRITE: i16 = -2;
+#[cfg(target_os = "macos")]
 pub const EVFILT_USER: i16 = -10;
+#[cfg(target_os = "freebsd")]
+pub const EVFILT_USER: i16 = -11;
 pub const EV_ADD: u16 = 0x1;
 pub const EV_DELETE: u16 = 0x2;
 pub const EV_CLEAR: u16 = 0x20;
@@ -366,16 +437,54 @@ pub fn kevent_wait(
 /// macOS has no way to pin a thread to a CPU (its affinity API is only a
 /// hint, and Apple silicon ignores it), so cores run where the scheduler
 /// puts them.
+#[cfg(target_os = "macos")]
 pub fn pin_to_cpu(_cpu: usize) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-/// macOS does not tell a thread which CPU it runs on.
+/// Pin the calling thread to one CPU, with `cpuset_setaffinity`.
+#[cfg(target_os = "freebsd")]
+pub fn pin_to_cpu(cpu: usize) -> io::Result<()> {
+    const CPU_LEVEL_WHICH: c_int = 3;
+    const CPU_WHICH_TID: c_int = 1;
+    // `cpuset_t` is 1024 bits since FreeBSD 14 and 256 bits before; the
+    // kernel wants at least its own size, and at most its maximum, so try
+    // the larger first.
+    let mut mask = [0u64; 16];
+    let Some(word) = mask.get_mut(cpu / 64) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    *word |= 1 << (cpu % 64);
+    let mut last = io::Error::from(io::ErrorKind::Unsupported);
+    for bytes in [128usize, 32] {
+        if cpu >= bytes * 8 {
+            continue;
+        }
+        // SAFETY: `mask` is a live buffer of at least `bytes` bytes; id -1 means the calling
+        // thread.
+        let r = unsafe {
+            cpuset_setaffinity(
+                CPU_LEVEL_WHICH,
+                CPU_WHICH_TID,
+                -1,
+                bytes,
+                mask.as_ptr().cast(),
+            )
+        };
+        match check(r) {
+            Ok(_) => return Ok(()),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// macOS and FreeBSD do not tell a thread which CPU it runs on.
 pub fn getcpu() -> io::Result<(usize, usize)> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-/// Every CPU: macOS has no per-process affinity mask.
+/// Every CPU the system has.
 pub fn allowed_cpus() -> Vec<usize> {
     let n = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -385,8 +494,14 @@ pub fn allowed_cpus() -> Vec<usize> {
 
 pub const RUSAGE_SELF: i32 = 0;
 pub const RUSAGE_THREAD: i32 = 1;
+#[cfg(target_os = "macos")]
 const CLOCK_PROCESS_CPUTIME_ID: u32 = 12;
+#[cfg(target_os = "macos")]
 const CLOCK_THREAD_CPUTIME_ID: u32 = 16;
+#[cfg(target_os = "freebsd")]
+const CLOCK_PROCESS_CPUTIME_ID: u32 = 15;
+#[cfg(target_os = "freebsd")]
+const CLOCK_THREAD_CPUTIME_ID: u32 = 14;
 
 /// CPU time (user + system) consumed by the process or the calling thread.
 pub fn cpu_time(who: i32) -> std::time::Duration {
@@ -407,7 +522,10 @@ pub fn cpu_time(who: i32) -> std::time::Duration {
 
 pub const AF_UNIX: u16 = 1;
 pub const AF_INET: u16 = 2;
+#[cfg(target_os = "macos")]
 pub const AF_INET6: u16 = 30;
+#[cfg(target_os = "freebsd")]
+pub const AF_INET6: u16 = 28;
 pub const SOCK_STREAM: usize = 1;
 pub const SOCK_DGRAM: usize = 2;
 /// Not a macOS flag: `socket` and `raw_accept4` below set `FD_CLOEXEC`
@@ -420,7 +538,10 @@ pub const SO_REUSEADDR: usize = 0x4;
 pub const SO_BROADCAST: usize = 0x20;
 pub const SO_REUSEPORT: usize = 0x200;
 pub const SO_ERROR: usize = 0x1007;
+#[cfg(target_os = "macos")]
 pub const SO_NOSIGPIPE: usize = 0x1022;
+#[cfg(target_os = "freebsd")]
+pub const SO_NOSIGPIPE: usize = 0x0800;
 pub const IPPROTO_TCP: usize = 6;
 pub const IPPROTO_IPV6: usize = 41;
 pub const TCP_NODELAY: usize = 1;
@@ -738,41 +859,49 @@ pub fn shutdown(fd: i32, how: usize) -> io::Result<()> {
 /// Raw result of a call: the value, or `-errno`.
 #[inline(always)]
 pub unsafe fn raw_recv(fd: i32, buf: *mut u8, len: usize, flags: u32) -> isize {
-    raw(recv(fd, buf, len, flags as c_int))
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw(recv(fd, buf, len, flags as c_int)) }
 }
 
 #[inline(always)]
 pub unsafe fn raw_send(fd: i32, buf: *const u8, len: usize, flags: u32) -> isize {
-    raw(send(fd, buf, len, flags as c_int))
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw(send(fd, buf, len, flags as c_int)) }
 }
 
 #[inline(always)]
 pub unsafe fn raw_sendmsg(fd: i32, msg: *const msghdr, flags: u32) -> isize {
-    raw(sendmsg(fd, msg, flags as c_int))
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw(sendmsg(fd, msg, flags as c_int)) }
 }
 
 #[inline(always)]
 pub unsafe fn raw_recvmsg(fd: i32, msg: *mut msghdr, flags: u32) -> isize {
-    raw(recvmsg(fd, msg, flags as c_int))
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw(recvmsg(fd, msg, flags as c_int)) }
 }
 
 /// `accept4(2)`, emulated: `accept`, then the requested flags, and
 /// `SO_NOSIGPIPE` on the new socket.
 #[inline(always)]
 pub unsafe fn raw_accept4(fd: i32, addr: *mut u8, addrlen: *mut u32, flags: u32) -> isize {
-    let r = accept(fd, addr, addrlen);
-    if r < 0 {
-        return -(errno() as isize);
-    }
-    match socket_setup(r, flags as usize) {
-        Ok(fd) => fd as isize,
-        Err(e) => -(e.raw_os_error().unwrap_or(EINVAL) as isize),
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let r = accept(fd, addr, addrlen);
+        if r < 0 {
+            return -(errno() as isize);
+        }
+        match socket_setup(r, flags as usize) {
+            Ok(fd) => fd as isize,
+            Err(e) => -(e.raw_os_error().unwrap_or(EINVAL) as isize),
+        }
     }
 }
 
 #[inline(always)]
 pub unsafe fn raw_connect(fd: i32, addr: *const u8, len: u32) -> isize {
-    raw(connect(fd, addr, len) as isize)
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw(connect(fd, addr, len) as isize) }
 }
 
 // ---------------------------------------------------------------------------

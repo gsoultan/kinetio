@@ -94,3 +94,58 @@ jobs:
           RUSTFLAGS: -Zsanitizer=thread
           CARGO_TARGET_DIR: target/tsan
           TSAN_OPTIONS: halt_on_error=1 report_signal_unsafe=0 suppressions=${{ github.workspace }}/ci/tsan.supp
+
+  freebsd:
+    # kqueue, the FreeBSD constants and `struct kevent` layout, run for real.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.3"
+          usesh: true
+          prepare: pkg install -y rust
+          run: |
+            cargo clippy --workspace --all-features --all-targets -- -D warnings
+            cargo test --workspace --no-fail-fast
+            cargo test --release --workspace --all-features --no-fail-fast
+
+  other-cpus:
+    # riscv64 runs under qemu user mode, which has no io_uring and no
+    # SO_ATTACH_REUSEPORT_CBPF: the tests use epoll, and the UDP group
+    # tests, which need the BPF program, are skipped. loongarch64 is checked
+    # without running.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER: qemu-riscv64-static -L /usr/riscv64-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user-static gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: rustup target add riscv64gc-unknown-linux-gnu loongarch64-unknown-linux-gnu x86_64-unknown-freebsd
+      - run: cargo clippy --workspace --all-features --all-targets --target loongarch64-unknown-linux-gnu -- -D warnings
+      - run: cargo clippy --workspace --all-features --all-targets --target riscv64gc-unknown-linux-gnu -- -D warnings
+      - run: cargo clippy --workspace --all-features --all-targets --target x86_64-unknown-freebsd -- -D warnings
+      - run: >
+          cargo test --workspace --all-features --no-fail-fast --target riscv64gc-unknown-linux-gnu
+          -- --skip group_ --skip every_core_serves_its_own_socket
+
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.80 --profile minimal
+      - run: cargo +1.80 check --manifest-path ci/msrv/Cargo.toml
+
+  semver:
+    # A change that breaks the public API must come with a new minor version
+    # (0.x) or major version.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          package: kinetio

@@ -71,8 +71,11 @@ unsafe impl IoBufMut for Vec<u8> {
         self.as_mut_ptr()
     }
     unsafe fn set_init(&mut self, pos: usize) {
-        if pos > self.len() {
-            self.set_len(pos);
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            if pos > self.len() {
+                self.set_len(pos);
+            }
         }
     }
 }
