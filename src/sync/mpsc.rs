@@ -360,7 +360,10 @@ impl<T> Future for Sending<'_, T> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
         let chan = &*this.tx.chan;
-        let mut value = this.value.take().expect("Send polled after completion");
+        // Polled again after it finished: nothing left to send.
+        let Some(mut value) = this.value.take() else {
+            return Poll::Pending;
+        };
         for attempt in 0..2 {
             match this.tx.try_send(value) {
                 Ok(()) => {
