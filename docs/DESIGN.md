@@ -101,11 +101,13 @@ readiness every 16 ticks. The backend allocates nothing per operation: the
 waiter lists run through the existing slot slab, and the fd table grows
 only when a higher fd number appears.
 
-On macOS the same backend runs on kqueue (`EV_CLEAR` read and write
-filters, registered once per fd), with an `EVFILT_USER` event on the core's
-kqueue as the wakeup. macOS has no stable system call interface, so
-`src/sys/macos.rs` declares the few `libSystem` functions it needs with
-`extern "C"`; Linux keeps its raw system calls.
+On macOS and FreeBSD the same backend runs on kqueue (`EV_CLEAR` read and
+write filters, registered once per fd), with an `EVFILT_USER` event on the
+core's kqueue as the wakeup. Neither system promises a stable system call
+interface, so `src/sys/bsd.rs` declares the few C library functions it needs
+with `extern "C"`, with per-system constants and `struct kevent` layouts
+where the two differ; Linux keeps its raw system calls (x86_64, aarch64,
+riscv64 and loongarch64).
 
 `iocp.rs` is the Windows backend, built on I/O completion ports, which like
 io_uring report finished operations rather than readiness. Each SQE becomes
@@ -336,16 +338,18 @@ would report it. Out-of-memory aborts as everywhere in Rust.
 
 ## Known limits
 
-* Linux (x86_64 or aarch64), macOS and Windows. io_uring needs Linux 5.11+
-  (`IORING_FEAT_EXT_ARG`); otherwise the epoll backend is used. macOS uses
-  kqueue and Windows uses I/O completion ports, with no other choice.
+* Linux (x86_64, aarch64, riscv64 or loongarch64), macOS, FreeBSD 12+ and
+  Windows. io_uring needs Linux 5.11+ (`IORING_FEAT_EXT_ARG`); otherwise the
+  epoll backend is used. macOS and FreeBSD use kqueue and Windows uses I/O
+  completion ports, with no other choice.
 * Unix sockets (`UnixStream`, `UnixListener`, `UnixDatagram`) and the
   Unix-only metadata fields (`mode`, `uid`, `ino`, ...) do not exist on
   Windows. `TcpListener::bind_reuseport` returns `Unsupported` on Windows,
   which cannot spread one port's connections over several sockets: accept
   on one core and hand connections to others with `spawn_on`.
 * macOS does not let a program pin a thread to a CPU, so `Builder::pin_cores`
-  has no effect there and `topology` reports no current CPU.
+  has no effect there and `topology` reports no current CPU. FreeBSD pins
+  with `cpuset_setaffinity` but does not report the current CPU either.
 * On Windows a parked core waits up to 100 ms on a high-resolution
   waitable timer (Windows 10 1803 and later), whose expiry is posted to the
   completion port, so short timers fire on time instead of on the next

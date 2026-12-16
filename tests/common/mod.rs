@@ -8,11 +8,24 @@ use kinetio::DriverKind;
 /// reports for it.
 pub fn drivers() -> Vec<(DriverKind, &'static str)> {
     #[cfg(target_os = "linux")]
-    return vec![
-        (DriverKind::IoUring, "io_uring"),
-        (DriverKind::Epoll, "epoll"),
-    ];
-    #[cfg(target_os = "macos")]
+    {
+        // io_uring can be missing: an old kernel, a seccomp filter, or an
+        // emulator such as qemu user mode. Test what is there.
+        if kinetio::Builder::new()
+            .workers(1)
+            .driver(DriverKind::IoUring)
+            .build()
+            .is_ok()
+        {
+            return vec![
+                (DriverKind::IoUring, "io_uring"),
+                (DriverKind::Epoll, "epoll"),
+            ];
+        }
+        eprintln!("io_uring is not available here; testing epoll only");
+        vec![(DriverKind::Epoll, "epoll")]
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     return vec![(DriverKind::Kqueue, "kqueue")];
     #[cfg(windows)]
     return vec![(DriverKind::Iocp, "iocp")];
@@ -24,7 +37,7 @@ pub fn drivers() -> Vec<(DriverKind, &'static str)> {
 pub fn fallback() -> (DriverKind, &'static str) {
     #[cfg(target_os = "linux")]
     return (DriverKind::Epoll, "epoll");
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     return (DriverKind::Kqueue, "kqueue");
     #[cfg(windows)]
     return (DriverKind::Iocp, "iocp");

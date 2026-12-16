@@ -68,7 +68,7 @@ pub enum DriverKind {
     #[cfg(target_os = "linux")]
     Epoll,
     /// kqueue (the only interface on macOS).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     Kqueue,
     /// I/O completion ports (the only interface on Windows).
     #[cfg(windows)]
@@ -105,7 +105,7 @@ impl Backend {
         })
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     fn new(_entries: u32, kqueue: i32, _kind: DriverKind) -> io::Result<Backend> {
         Ok(Backend::Epoll(Epoll::new(kqueue)?))
     }
@@ -600,9 +600,12 @@ impl Driver {
     /// Every iovec must describe memory that stays valid, and is not freed or
     /// reused for anything else, until the ring is closed.
     pub(crate) unsafe fn register_buffers(&self, iovecs: &[iovec]) -> io::Result<()> {
-        match &self.backend {
-            Backend::Uring(r) => r.register_buffers(iovecs),
-            _ => Err(io::ErrorKind::Unsupported.into()),
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            match &self.backend {
+                Backend::Uring(r) => r.register_buffers(iovecs),
+                _ => Err(io::ErrorKind::Unsupported.into()),
+            }
         }
     }
 

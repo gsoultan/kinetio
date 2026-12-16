@@ -171,36 +171,45 @@ pub(crate) fn fixed_pool() -> Option<Rc<FixedPool>> {
 /// Put a notified task on its owner's run queue. Takes the queue reference
 /// the caller already added.
 pub(crate) unsafe fn schedule(h: TaskRef) {
-    let owner = (*h).owner.load(Relaxed) as *const Shared;
-    let c = current();
-    if !c.is_null() && (*c).shared_ptr == owner && !(*c).shutting_down.get() {
-        (*c).queue.push(h);
-        return;
-    }
-    if (*owner).remote.push(h) {
-        (*owner).unpark();
-    } else {
-        // The owning core has shut down.
-        task::reject(h);
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let owner = (*h).owner.load(Relaxed) as *const Shared;
+        let c = current();
+        if !c.is_null() && (*c).shared_ptr == owner && !(*c).shutting_down.get() {
+            (*c).queue.push(h);
+            return;
+        }
+        if (*owner).remote.push(h) {
+            (*owner).unpark();
+        } else {
+            // The owning core has shut down.
+            task::reject(h);
+        }
     }
 }
 
 /// A task's memory was released. Must be the task's last access to `owner`.
 #[inline]
 pub(crate) unsafe fn task_freed(owner: *const Shared) {
-    let c = current();
-    if !c.is_null() && (*c).shared_ptr == owner {
-        (*c).freed.set((*c).freed.get() + 1);
-    } else {
-        (*owner).remote_freed.fetch_add(1, Release);
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let c = current();
+        if !c.is_null() && (*c).shared_ptr == owner {
+            (*c).freed.set((*c).freed.get() + 1);
+        } else {
+            (*owner).remote_freed.fetch_add(1, Release);
+        }
     }
 }
 
 pub(crate) unsafe fn unlink_owned(h: TaskRef) {
-    // Tasks complete only while their own core runs them, so the core is
-    // always there.
-    if let Some(core) = current_core_ref() {
-        core.owned.remove(h);
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        // Tasks complete only while their own core runs them, so the core is
+        // always there.
+        if let Some(core) = current_core_ref() {
+            core.owned.remove(h);
+        }
     }
 }
 
@@ -325,22 +334,28 @@ impl Core {
 
     /// Become the owner of an unstarted, unbound task and queue it.
     unsafe fn adopt(&self, h: TaskRef) {
-        (*h).owner.store(self.shared_ptr as *mut Shared, Relaxed);
-        self.spawned.set(self.spawned.get() + 1);
-        self.queue.push(h);
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            (*h).owner.store(self.shared_ptr as *mut Shared, Relaxed);
+            self.spawned.set(self.spawned.get() + 1);
+            self.queue.push(h);
+        }
     }
 
     /// Queue an unstarted task for whichever core is free first, and wake
     /// one sleeping core to take it.
     unsafe fn inject(&self, h: TaskRef) {
-        if !self.injector.push(h) {
-            self.adopt(h);
-            return;
-        }
-        for s in self.siblings.iter() {
-            if !ptr::eq(Arc::as_ptr(s), self.shared_ptr) && s.sleeping.load(SeqCst) {
-                s.unpark();
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            if !self.injector.push(h) {
+                self.adopt(h);
                 return;
+            }
+            for s in self.siblings.iter() {
+                if !ptr::eq(Arc::as_ptr(s), self.shared_ptr) && s.sleeping.load(SeqCst) {
+                    s.unpark();
+                    return;
+                }
             }
         }
     }
@@ -567,29 +582,41 @@ fn main_waker(shared: &Arc<Shared>) -> Waker {
 }
 
 unsafe fn main_waker_clone(p: *const ()) -> RawWaker {
-    Arc::increment_strong_count(p as *const Shared);
-    RawWaker::new(p, &MAIN_WAKER_VTABLE)
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        Arc::increment_strong_count(p as *const Shared);
+        RawWaker::new(p, &MAIN_WAKER_VTABLE)
+    }
 }
 
 unsafe fn main_waker_wake(p: *const ()) {
-    main_waker_wake_by_ref(p);
-    main_waker_drop(p);
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        main_waker_wake_by_ref(p);
+        main_waker_drop(p);
+    }
 }
 
 unsafe fn main_waker_wake_by_ref(p: *const ()) {
-    let shared = &*(p as *const Shared);
-    let c = current();
-    if !c.is_null() && (*c).shared_ptr == p as *const Shared {
-        // Woken from its own core: no other thread to synchronise with.
-        shared.main_woken.store(true, Relaxed);
-    } else {
-        shared.main_woken.store(true, SeqCst);
-        shared.unpark();
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let shared = &*(p as *const Shared);
+        let c = current();
+        if !c.is_null() && (*c).shared_ptr == p as *const Shared {
+            // Woken from its own core: no other thread to synchronise with.
+            shared.main_woken.store(true, Relaxed);
+        } else {
+            shared.main_woken.store(true, SeqCst);
+            shared.unpark();
+        }
     }
 }
 
 unsafe fn main_waker_drop(p: *const ()) {
-    drop(Arc::from_raw(p as *const Shared));
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        drop(Arc::from_raw(p as *const Shared));
+    }
 }
 
 // ---------------------------------------------------------------------------
