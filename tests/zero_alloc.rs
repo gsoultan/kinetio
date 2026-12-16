@@ -172,6 +172,68 @@ fn tcp_round_trips_do_not_allocate() {
     assert_eq!(n, 0, "TCP echo allocated {n} times");
 }
 
+/// The receive path a server uses: one multishot receive into the core's
+/// buffer pool for the life of the connection, and a reply with
+/// `write_all` per request. Arming the stream may allocate once per slot;
+/// the requests after that must not.
+#[test]
+fn recv_stream_round_trips_do_not_allocate() {
+    const WARM: u32 = 200;
+    const COUNTED: u32 = 1000;
+    let rt = kinetio::Builder::new()
+        .buffer_ring(64, 4096)
+        .build()
+        .unwrap();
+    let n = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c = spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (server, _) = listener.accept().await.unwrap();
+        let client = c.await.unwrap();
+        client.set_nodelay(true).unwrap();
+        server.set_nodelay(true).unwrap();
+        let echo = spawn(async move {
+            let mut rx = server.recv_stream().unwrap();
+            let mut sbuf = Vec::with_capacity(64);
+            let mut got = 0;
+            while got < 4 * (WARM + COUNTED) as usize {
+                let data = rx.next().await.unwrap().unwrap();
+                got += data.len();
+                sbuf.clear();
+                sbuf.extend_from_slice(&data);
+                drop(data);
+                let (r, b) = server.write_all(sbuf).await;
+                r.unwrap();
+                sbuf = b;
+            }
+        });
+        let mut out = Vec::with_capacity(64);
+        let mut inb = Vec::with_capacity(64);
+        let mut before = 0;
+        for i in 0..WARM + COUNTED {
+            if i == WARM {
+                before = allocs();
+            }
+            out.clear();
+            out.extend_from_slice(&i.to_le_bytes());
+            let (r, o) = client.write_all(out).await;
+            r.unwrap();
+            out = o;
+            inb.clear();
+            while inb.len() < 4 {
+                let (r, b) = client.read(inb).await;
+                assert!(r.unwrap() > 0);
+                inb = b;
+            }
+            assert_eq!(&inb[..], &i.to_le_bytes());
+        }
+        let n = allocs() - before;
+        echo.await.unwrap();
+        n
+    });
+    assert_eq!(n, 0, "receive-stream echo allocated {n} times");
+}
+
 #[test]
 fn counter_sees_allocations() {
     let before = allocs();

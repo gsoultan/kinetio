@@ -173,6 +173,11 @@ pub(crate) struct Slot {
     /// slot needs it and kept across reuse, so slots that never accept or
     /// connect stay small and steady state allocates nothing.
     scratch: Option<Box<Scratch>>,
+    /// The result queue of the slot's last multishot request, emptied and
+    /// kept for the next one, so a stream that is armed again (each
+    /// receive on epoll, or after the kernel ends a multishot) allocates
+    /// nothing.
+    spare: VecDeque<(i32, u32, u32)>,
     /// The op returns a new fd (accept). If it completes after its future
     /// was dropped, close that fd instead of leaking it.
     pub(crate) result_is_fd: bool,
@@ -200,7 +205,18 @@ pub(crate) struct Scratch {
     pub(crate) afd: UnsafeCell<crate::sys::AFD_POLL_INFO>,
 }
 
+/// Spare multishot queues longer than this are dropped rather than kept.
+const SPARE_QUEUE_MAX: usize = 64;
+
 impl Slot {
+    /// Keep an emptied multishot queue for the slot's next request.
+    fn keep_queue(&mut self, mut queue: VecDeque<(i32, u32, u32)>) {
+        queue.clear();
+        if queue.capacity() <= SPARE_QUEUE_MAX {
+            self.spare = queue;
+        }
+    }
+
     /// This slot's scratch memory, created on first use.
     pub(crate) fn scratch(&mut self) -> &Scratch {
         self.scratch.get_or_insert_with(|| {
@@ -282,6 +298,7 @@ impl Driver {
                     },
                 },
                 scratch: None,
+                spare: VecDeque::new(),
                 result_is_fd: false,
                 sqe: io_uring_sqe::new(0, -1),
                 connecting: false,
@@ -337,7 +354,12 @@ impl Driver {
     #[inline]
     fn free_slot(&mut self, idx: u32) {
         let next = self.free;
-        self.slot(idx).state = SlotState::Free { next };
+        let slot = self.slot(idx);
+        if let SlotState::Multi { queue, .. } =
+            std::mem::replace(&mut slot.state, SlotState::Free { next })
+        {
+            slot.keep_queue(queue);
+        }
         self.free = idx;
         self.in_flight -= 1;
     }
@@ -765,9 +787,9 @@ impl MultiOp {
             let idx = d.alloc_slot();
             let slot = d.slot(idx);
             slot.result_is_fd = result_is_fd;
-            // Allocated on the first result (one allocation per request,
-            // not per message), sized for the usual one or two queued.
-            let queue = VecDeque::new();
+            // The queue of the slot's last request, or allocated on the
+            // first result (then kept with the slot).
+            let queue = std::mem::take(&mut slot.spare);
             slot.state = SlotState::Multi {
                 waker: None,
                 queue,
@@ -840,9 +862,11 @@ impl Drop for MultiOp {
                     return;
                 }
             };
-            for (res, flags, placed) in queue {
+            let mut queue = queue;
+            for (res, flags, placed) in queue.drain(..) {
                 release_item(pool.as_deref(), fd, res, flags, placed);
             }
+            slot.keep_queue(queue);
             if done {
                 d.free_slot(idx);
             } else {
