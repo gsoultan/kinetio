@@ -120,6 +120,25 @@ the clients and loopback TCP; see the notes in the benchmark file. That file
 also has the epoll backend's numbers and a multi-core echo comparison
 (kinetio one core per worker vs Tokio multi-thread vs Monoio per core).
 
+## Signals
+
+`kinetio::signal` delivers `SIGINT`, `SIGTERM` and friends as an async
+stream, through the core's own driver (a `signalfd` on Linux, kqueue's
+`EVFILT_SIGNAL` on macOS), with no handler and no extra thread:
+
+```rust
+use kinetio::signal::{self, Signal, Signals};
+
+// On the main thread, before any other thread starts.
+signal::block(&[Signal::Interrupt, Signal::Terminate])?;
+kinetio::try_block_on(async {
+    let mut signals = Signals::new(&[Signal::Interrupt, Signal::Terminate])?;
+    let sig = signals.recv().await?;
+    println!("stopping on {sig:?}");
+    Ok::<_, std::io::Error>(())
+})??;
+```
+
 ## Multi-core
 
 `Builder::run` starts one pinned thread per CPU, each with its own executor,
