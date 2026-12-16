@@ -68,16 +68,28 @@ impl BufPool {
         if count == 0 || count > 32768 || size == 0 || size > u32::MAX as usize {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
-        let mem_layout = Layout::from_size_align(count * size, 64)
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+        let mem_layout = count
+            .checked_mul(size)
+            .and_then(|bytes| Layout::from_size_align(bytes, 64).ok())
+            .ok_or_else(invalid)?;
         // SAFETY: `mem_layout` is non-zero: `count` and `size` are at least 1 (checked above).
         let mem = unsafe { alloc::alloc(mem_layout) };
         if mem.is_null() {
             alloc::handle_alloc_error(mem_layout);
         }
         let entries = count.next_power_of_two();
-        let ring_layout =
-            Layout::from_size_align(entries * std::mem::size_of::<io_uring_buf>(), 4096).unwrap();
+        let ring_layout = match entries
+            .checked_mul(std::mem::size_of::<io_uring_buf>())
+            .and_then(|bytes| Layout::from_size_align(bytes, 4096).ok())
+        {
+            Some(l) => l,
+            None => {
+                // SAFETY: `mem` came from `alloc` with `mem_layout` just above.
+                unsafe { alloc::dealloc(mem, mem_layout) };
+                return Err(invalid());
+            }
+        };
         // SAFETY: `ring_layout` is non-zero: `entries` is at least 1.
         let ring_mem = unsafe { alloc::alloc_zeroed(ring_layout) };
         if ring_mem.is_null() {
@@ -139,7 +151,10 @@ impl BufPool {
 
     #[inline]
     fn push_ring(&self, bid: u16) {
-        let (ring, _) = self.ring.unwrap();
+        // Only called for a kernel-registered ring, which always has one.
+        let Some((ring, _)) = self.ring else {
+            return;
+        };
         let t = self.tail.get();
         // SAFETY: the masked index is below `entries`, the ring's size, and only this thread
         // writes ring entries.
@@ -154,7 +169,9 @@ impl BufPool {
 
     #[inline]
     fn publish(&self) {
-        let (ring, _) = self.ring.unwrap();
+        let Some((ring, _)) = self.ring else {
+            return;
+        };
         // The tail shares memory with entry 0's `resv` field.
         // SAFETY: offset 14 is entry 0's `resv` field, which the kernel ABI defines as the
         // ring's 16-bit tail; the ring is page-aligned, so the `AtomicU16` is aligned.
