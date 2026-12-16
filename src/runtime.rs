@@ -1186,7 +1186,9 @@ pub struct Stats {
     pub driver: &'static str,
     /// Whether the core's buffer pool is a kernel-registered buffer ring.
     pub buffer_ring: bool,
-    /// Whether small receives share pool buffers (Linux 6.12+).
+    /// Whether small receives share pool buffers. True for the epoll
+    /// driver's pool; false on io_uring, where each receive takes a whole
+    /// buffer.
     pub incremental_buffers: bool,
     /// Whether the core has a registered fixed-buffer pool.
     pub fixed_buffers: bool,
