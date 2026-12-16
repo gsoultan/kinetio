@@ -79,19 +79,17 @@ pub(crate) mod epoll {
     }
 
     impl Driver {
-        pub(in crate::driver) fn epoll_submit(&mut self, _sqe: &io_uring_sqe) {
-            unreachable!("no readiness backend on this platform")
-        }
+        // `Epoll` has no values on this platform, so the driver never has
+        // this backend and these are never called.
+        pub(in crate::driver) fn epoll_submit(&mut self, _sqe: &io_uring_sqe) {}
 
-        pub(in crate::driver) fn epoll_cancel(&mut self, _idx: u32) {
-            unreachable!("no readiness backend on this platform")
-        }
+        pub(in crate::driver) fn epoll_cancel(&mut self, _idx: u32) {}
 
         pub(in crate::driver) fn epoll_wait(
             &mut self,
             _timeout: Option<Duration>,
         ) -> io::Result<()> {
-            unreachable!("no readiness backend on this platform")
+            Ok(())
         }
     }
 }

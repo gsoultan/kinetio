@@ -122,6 +122,11 @@ const UD_IGNORE: u64 = u64::MAX;
 /// The internal eventfd read used for cross-thread wakeups.
 const UD_EVENTFD: u64 = u64::MAX - 1;
 const NONE: u32 = u32::MAX;
+/// An `Op` that was not started because no runtime runs on this thread.
+const NOT_STARTED: u32 = u32::MAX - 1;
+/// Times `flush_full` asks the kernel to take a full submission queue
+/// before it fails the operation instead.
+const FLUSH_ATTEMPTS: u32 = 4;
 /// A multishot result whose data offset the buffer pool works out itself.
 pub(crate) const NO_OFF: u32 = u32::MAX;
 
@@ -228,6 +233,10 @@ pub(crate) struct Driver {
     pub(crate) completions: u64,
     /// Number of `io_uring_enter` calls that waited.
     pub(crate) parks: u64,
+    /// Calls into the kernel's I/O interface that failed.
+    pub(crate) errors: u64,
+    /// The OS error code of the last such failure.
+    pub(crate) last_error: Option<i32>,
 }
 
 impl Driver {
@@ -247,6 +256,8 @@ impl Driver {
             eventfd_armed: false,
             completions: 0,
             parks: 0,
+            errors: 0,
+            last_error: None,
         };
         // Pre-create enough slots that steady state never grows the slab.
         let target = (entries as usize * 2).max(CHUNK);
@@ -302,21 +313,25 @@ impl Driver {
 
     #[inline]
     fn alloc_slot(&mut self) -> u32 {
-        if self.free == NONE {
-            self.grow();
+        loop {
+            if self.free == NONE {
+                self.grow();
+            }
+            let idx = self.free;
+            let slot = self.slot(idx);
+            if let SlotState::Free { next } = slot.state {
+                slot.state = SlotState::Pending { waker: None };
+                slot.result_is_fd = false;
+                slot.connecting = false;
+                self.free = next;
+                self.in_flight += 1;
+                return idx;
+            }
+            // The head of the free list is always free. Should it ever not
+            // be, drop the list and carve a fresh chunk rather than hand out
+            // a slot that is in use.
+            self.free = NONE;
         }
-        let idx = self.free;
-        let slot = self.slot(idx);
-        let next = match slot.state {
-            SlotState::Free { next } => next,
-            _ => unreachable!("corrupt slot free list"),
-        };
-        slot.state = SlotState::Pending { waker: None };
-        slot.result_is_fd = false;
-        slot.connecting = false;
-        self.free = next;
-        self.in_flight += 1;
-        idx
     }
 
     #[inline]
@@ -343,23 +358,77 @@ impl Driver {
         }
     }
 
+    /// The submission queue is full: hand it to the kernel, collect
+    /// completions, and queue `sqe` in the room that frees up.
+    ///
+    /// If the kernel keeps refusing the queue (`io_uring_enter` failing
+    /// for a reason other than "come back later"), this retries a few times
+    /// with a short pause and then completes `sqe` right here with that
+    /// error, so the operation's task sees an error instead of the core
+    /// stopping. Nothing ever panics.
     #[cold]
     fn flush_full(&mut self, sqe: &io_uring_sqe) {
+        let mut failures = 0u32;
         loop {
-            let Backend::Uring(ring) = &mut self.backend else {
-                unreachable!()
+            let r = match &mut self.backend {
+                Backend::Uring(ring) => ring.submit(),
+                // Only the io_uring backend has a queue that can fill up.
+                _ => return self.complete_locally(sqe, sys::EINVAL),
             };
-            if let Err(e) = ring.submit() {
-                panic!("io_uring submit failed: {e}");
-            }
             self.reap();
-            let Backend::Uring(ring) = &mut self.backend else {
-                unreachable!()
-            };
-            if ring.push(sqe) {
-                return;
+            if let Backend::Uring(ring) = &mut self.backend {
+                if ring.push(sqe) {
+                    return;
+                }
+            }
+            if let Err(e) = r {
+                self.note_error(&e);
+                failures += 1;
+                if failures >= FLUSH_ATTEMPTS {
+                    let errno = e.raw_os_error().unwrap_or(sys::ENOMEM);
+                    return self.complete_locally(sqe, errno);
+                }
+                std::thread::sleep(Duration::from_micros(100 << failures));
             }
         }
+    }
+
+    /// Finish an operation that never reached the kernel, with `-errno`,
+    /// exactly as if the kernel had completed it so.
+    #[cold]
+    fn complete_locally(&mut self, sqe: &io_uring_sqe, errno: i32) {
+        match sqe.user_data {
+            UD_EVENTFD => self.eventfd_armed = false,
+            UD_IGNORE => {
+                // A close we could not queue: close now instead, so the
+                // descriptor is not leaked. (A cancellation needs nothing:
+                // its target still completes on its own.)
+                if sqe.opcode == IORING_OP_CLOSE {
+                    sys::close(sqe.fd);
+                }
+            }
+            ud => {
+                let cqe = io_uring_cqe {
+                    user_data: ud,
+                    res: -errno,
+                    flags: 0,
+                };
+                deliver(
+                    &mut self.chunks,
+                    &mut self.free,
+                    &mut self.in_flight,
+                    self.pool.as_deref(),
+                    &cqe,
+                );
+            }
+        }
+    }
+
+    /// Remember that the kernel interface returned an error.
+    #[cold]
+    pub(crate) fn note_error(&mut self, e: &io::Error) {
+        self.errors += 1;
+        self.last_error = e.raw_os_error();
     }
 
     /// Submit what is queued right now (used for cancellations).
@@ -413,16 +482,18 @@ impl Driver {
         match &mut self.backend {
             Backend::Uring(_) => {
                 self.arm_eventfd();
-                let Backend::Uring(ring) = &mut self.backend else {
-                    unreachable!()
-                };
-                if timeout == Some(Duration::ZERO) || ring.has_completions() {
-                    ring.submit()?;
-                } else {
-                    self.parks += 1;
-                    ring.submit_and_wait(timeout)?;
+                let mut r = Ok(());
+                if let Backend::Uring(ring) = &mut self.backend {
+                    if timeout == Some(Duration::ZERO) || ring.has_completions() {
+                        r = ring.submit();
+                    } else {
+                        self.parks += 1;
+                        r = ring.submit_and_wait(timeout);
+                    }
                 }
+                // Collect what did complete even if the call failed.
                 self.reap();
+                r?;
             }
             Backend::Epoll(_) => {
                 if timeout != Some(Duration::ZERO) {
@@ -467,100 +538,10 @@ impl Driver {
         let mut total = 0;
         loop {
             let n = ring.reap(|cqe| {
-                let ud = cqe.user_data;
-                if ud >= UD_EVENTFD {
-                    if ud == UD_EVENTFD {
-                        eventfd_fired = true;
-                    }
-                    return;
+                if cqe.user_data == UD_EVENTFD {
+                    eventfd_fired = true;
                 }
-                let i = ud as usize;
-                // SAFETY: `ud` is below `UD_EVENTFD`, so it is a slot index
-                // we put in the SQE ourselves; slots are never removed.
-                let slot = unsafe {
-                    chunks
-                        .get_unchecked_mut(i / CHUNK)
-                        .get_unchecked_mut(i % CHUNK)
-                };
-                match &mut slot.state {
-                    SlotState::Multi { waker, queue, done } => {
-                        // Work out where the data starts now, in completion
-                        // order: with incremental buffers several receives
-                        // share one buffer, and their tasks may run in any
-                        // order.
-                        let placed = match pool {
-                            Some(p) if cqe.flags & IORING_CQE_F_BUFFER != 0 => p.place(
-                                (cqe.flags >> IORING_CQE_BUFFER_SHIFT) as u16,
-                                cqe.res.max(0) as u32,
-                                cqe.flags & IORING_CQE_F_BUF_MORE != 0,
-                            ),
-                            _ => NO_OFF,
-                        };
-                        queue.push_back((cqe.res, cqe.flags, placed));
-                        if cqe.flags & IORING_CQE_F_MORE == 0 {
-                            *done = true;
-                        }
-                        if let Some(w) = waker.take() {
-                            w.wake();
-                        }
-                        return;
-                    }
-                    SlotState::MultiOrphan => {
-                        release_item(pool, slot.result_is_fd, cqe.res, cqe.flags, NO_OFF);
-                        if cqe.flags & IORING_CQE_F_MORE == 0 {
-                            slot.state = SlotState::Free { next: *free };
-                            *free = ud as u32;
-                            *in_flight -= 1;
-                        }
-                        return;
-                    }
-                    SlotState::ZcWait { res, waker } => {
-                        // The notification: the kernel is done with the buffer.
-                        if cqe.flags & IORING_CQE_F_NOTIF != 0 {
-                            let res = *res;
-                            if let Some(w) = waker.take() {
-                                w.wake();
-                            }
-                            slot.state = SlotState::Done { res, flags: 0 };
-                        }
-                        return;
-                    }
-                    SlotState::Pending { waker } if cqe.flags & IORING_CQE_F_MORE != 0 => {
-                        // First half of a zero-copy send: keep waiting.
-                        let waker = waker.take();
-                        slot.state = SlotState::ZcWait {
-                            res: cqe.res,
-                            waker,
-                        };
-                        return;
-                    }
-                    // An orphaned zero-copy send: wait for the notification.
-                    SlotState::Orphan { .. } if cqe.flags & IORING_CQE_F_MORE != 0 => return,
-                    _ => {}
-                }
-                match std::mem::replace(
-                    &mut slot.state,
-                    SlotState::Done {
-                        res: cqe.res,
-                        flags: cqe.flags,
-                    },
-                ) {
-                    SlotState::Pending { waker } => {
-                        if let Some(w) = waker {
-                            w.wake();
-                        }
-                    }
-                    SlotState::Orphan { .. } => {
-                        if slot.result_is_fd && cqe.res >= 0 {
-                            sys::close(cqe.res);
-                        }
-                        // Nobody waits: release the slot and the kept data.
-                        slot.state = SlotState::Free { next: *free };
-                        *free = ud as u32;
-                        *in_flight -= 1;
-                    }
-                    other => slot.state = other,
-                }
+                deliver(chunks, free, in_flight, pool, cqe);
             });
             total += n;
             if n == 0 {
@@ -775,7 +756,9 @@ impl MultiOp {
         result_is_fd: bool,
         build: impl FnOnce(&mut Slot) -> io_uring_sqe,
     ) -> MultiOp {
-        crate::runtime::with_driver(|d| {
+        // Outside a runtime there is nothing to submit to: the request ends
+        // at once, as an empty stream.
+        crate::runtime::try_with_driver(|d| {
             let idx = d.alloc_slot();
             let slot = d.slot(idx);
             slot.result_is_fd = result_is_fd;
@@ -795,6 +778,10 @@ impl MultiOp {
                 _not_send: PhantomData,
             }
         })
+        .unwrap_or(MultiOp {
+            idx: NONE,
+            _not_send: PhantomData,
+        })
     }
 
     /// The next result, `None` once the request has ended.
@@ -803,7 +790,7 @@ impl MultiOp {
             return Poll::Ready(None);
         }
         let idx = self.idx;
-        let r = crate::runtime::with_driver(|d| match &mut d.slot(idx).state {
+        let r = crate::runtime::try_with_driver(|d| match &mut d.slot(idx).state {
             SlotState::Multi { waker, queue, done } => {
                 if let Some(item) = queue.pop_front() {
                     Poll::Ready(Some(item))
@@ -818,8 +805,12 @@ impl MultiOp {
                     Poll::Pending
                 }
             }
-            _ => unreachable!("multishot slot in invalid state"),
-        });
+            // Never happens: the slot stays `Multi` until we free it. End
+            // the stream rather than read a slot that is not ours.
+            _ => Poll::Ready(None),
+        })
+        // Polled outside its runtime: nothing can complete here.
+        .unwrap_or(Poll::Pending);
         if let Poll::Ready(None) = r {
             self.idx = NONE;
         }
@@ -837,10 +828,14 @@ impl Drop for MultiOp {
             let pool = d.pool.clone();
             let slot = d.slot(idx);
             let fd = slot.result_is_fd;
-            let SlotState::Multi { queue, done, .. } =
-                std::mem::replace(&mut slot.state, SlotState::MultiOrphan)
-            else {
-                unreachable!("multishot slot in invalid state")
+            let (queue, done) = match std::mem::replace(&mut slot.state, SlotState::MultiOrphan) {
+                SlotState::Multi { queue, done, .. } => (queue, done),
+                // Never happens (see `poll_next`); leave a slot that is
+                // not ours as it was.
+                other => {
+                    slot.state = other;
+                    return;
+                }
             };
             for (res, flags, placed) in queue {
                 release_item(pool.as_deref(), fd, res, flags, placed);
@@ -872,8 +867,16 @@ pub(crate) struct Completion {
 }
 
 impl Completion {
+    /// The completion of an operation started outside a runtime.
+    pub(crate) const NO_RUNTIME: Completion = Completion {
+        res: i32::MIN,
+        flags: 0,
+    };
+
     pub(crate) fn result(&self) -> io::Result<u32> {
-        if self.res < 0 {
+        if self.res == i32::MIN {
+            Err(crate::runtime::no_runtime_error())
+        } else if self.res < 0 {
             Err(io::Error::from_raw_os_error(-self.res))
         } else {
             Ok(self.res as u32)
@@ -895,31 +898,57 @@ pub(crate) struct Op<T: 'static> {
 impl<T: 'static> Op<T> {
     /// Allocate a slot, let `build` fill the SQE (it may use the slot's
     /// scratch space), and queue it.
+    ///
+    /// Outside a runtime the operation is not started: awaiting it yields
+    /// an error ("not inside a kinetio runtime") and hands `data` back.
     pub(crate) fn submit(data: T, build: impl FnOnce(&mut T, &mut Slot) -> io_uring_sqe) -> Op<T> {
-        crate::runtime::with_driver(|d| {
+        let mut data = Some(data);
+        let idx = crate::runtime::try_with_driver(|d| {
             let idx = d.alloc_slot();
-            let mut data = data;
-            let mut sqe = build(&mut data, d.slot(idx));
-            sqe.user_data = idx as u64;
-            d.push(&sqe);
-            Op {
-                idx,
-                data: Some(data),
-                _not_send: PhantomData,
+            if let Some(data) = data.as_mut() {
+                let mut sqe = build(data, d.slot(idx));
+                sqe.user_data = idx as u64;
+                d.push(&sqe);
             }
-        })
+            idx
+        });
+        Op {
+            idx: idx.unwrap_or(NOT_STARTED),
+            data,
+            _not_send: PhantomData,
+        }
     }
 
     /// The slot's scratch memory. Slots never move. It stays valid until a later submission
-    /// reuses the slot, so it can be read right after the op completes.
+    /// reuses the slot, so it can be read right after the op completes. Null for an
+    /// operation that was not started (which completes with an error, so callers that read
+    /// the scratch only after a success never look at it).
     pub(crate) fn scratch_ptr(&self) -> *const Scratch {
         let idx = self.idx;
-        crate::runtime::with_driver(|d| d.slot(idx).scratch() as *const Scratch)
+        if idx >= NOT_STARTED {
+            return std::ptr::null();
+        }
+        crate::runtime::try_with_driver(|d| d.slot(idx).scratch() as *const Scratch)
+            .unwrap_or(std::ptr::null())
     }
 
     pub(crate) fn scratch_addr(&self) -> *const SockAddrBuf {
         let idx = self.idx;
-        crate::runtime::with_driver(|d| d.slot(idx).scratch().addr.get() as *const SockAddrBuf)
+        if idx >= NOT_STARTED {
+            return std::ptr::null();
+        }
+        crate::runtime::try_with_driver(|d| d.slot(idx).scratch().addr.get() as *const SockAddrBuf)
+            .unwrap_or(std::ptr::null())
+    }
+
+    /// The result of an operation that was not started.
+    fn not_started(&mut self) -> Option<(Completion, T)> {
+        if self.idx != NOT_STARTED {
+            return None;
+        }
+        let data = self.data.take()?;
+        self.idx = NONE;
+        Some((Completion::NO_RUNTIME, data))
     }
 }
 
@@ -933,15 +962,18 @@ impl<T: 'static> Op<T> {
     /// when it does.
     pub(crate) fn try_take(&mut self) -> Option<(Completion, T)> {
         let idx = self.idx;
-        let c = crate::runtime::with_driver(|d| match d.slot(idx).state {
+        if idx >= NOT_STARTED {
+            return self.not_started();
+        }
+        let c = crate::runtime::try_with_driver(|d| match d.slot(idx).state {
             SlotState::Done { res, flags } => {
                 d.free_slot(idx);
                 Some(Completion { res, flags })
             }
             _ => None,
-        })?;
+        })??;
         self.idx = NONE;
-        Some((c, self.data.take().expect("op polled after completion")))
+        Some((c, self.data.take()?))
     }
 }
 
@@ -951,7 +983,15 @@ impl<T: 'static> Future for Op<T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let idx = this.idx;
-        let done = crate::runtime::with_driver(|d| {
+        if idx >= NOT_STARTED {
+            // Not started (ready at once), or already finished (a future
+            // polled again after completing stays pending).
+            return match this.not_started() {
+                Some(r) => Poll::Ready(r),
+                None => Poll::Pending,
+            };
+        }
+        let done = crate::runtime::try_with_driver(|d| {
             let slot = d.slot(idx);
             match &mut slot.state {
                 SlotState::Done { res, flags } => {
@@ -969,22 +1009,32 @@ impl<T: 'static> Future for Op<T> {
                     }
                     None
                 }
-                _ => unreachable!("op polled in invalid state"),
+                // Never happens: only this op frees or orphans its slot.
+                // Report it as cancelled without touching the slot.
+                _ => Some(Completion {
+                    res: -sys::ECANCELED,
+                    flags: 0,
+                }),
             }
-        });
-        match done {
-            Some(c) => {
+        })
+        // Polled outside its runtime: nothing can complete here.
+        .flatten();
+        match (done, this.data.take()) {
+            (Some(c), Some(data)) => {
                 this.idx = NONE;
-                Poll::Ready((c, this.data.take().expect("op polled after completion")))
+                Poll::Ready((c, data))
             }
-            None => Poll::Pending,
+            (_, data) => {
+                this.data = data;
+                Poll::Pending
+            }
         }
     }
 }
 
 impl<T: 'static> Drop for Op<T> {
     fn drop(&mut self) {
-        if self.idx == NONE {
+        if self.idx >= NOT_STARTED {
             return;
         }
         let idx = self.idx;
@@ -1025,6 +1075,108 @@ impl<T: 'static> Drop for Op<T> {
     }
 }
 
+/// Hand one completion to the operation in its slot: wake the task that
+/// waits for it, queue it for a multishot request, or release an orphaned
+/// operation's resources.
+fn deliver(
+    chunks: &mut [Box<[Slot]>],
+    free: &mut u32,
+    in_flight: &mut usize,
+    pool: Option<&BufPool>,
+    cqe: &io_uring_cqe,
+) {
+    let ud = cqe.user_data;
+    if ud >= UD_EVENTFD {
+        return;
+    }
+    let i = ud as usize;
+    // `ud` is a slot index we put in the SQE ourselves and slots are never
+    // removed, so this always finds the slot; the checked lookup costs a
+    // compare and keeps a stray completion from touching other memory.
+    let Some(slot) = chunks.get_mut(i / CHUNK).and_then(|c| c.get_mut(i % CHUNK)) else {
+        return;
+    };
+    match &mut slot.state {
+        SlotState::Multi { waker, queue, done } => {
+            // Work out where the data starts now, in completion
+            // order: with incremental buffers several receives
+            // share one buffer, and their tasks may run in any
+            // order.
+            let placed = match pool {
+                Some(p) if cqe.flags & IORING_CQE_F_BUFFER != 0 => p.place(
+                    (cqe.flags >> IORING_CQE_BUFFER_SHIFT) as u16,
+                    cqe.res.max(0) as u32,
+                    cqe.flags & IORING_CQE_F_BUF_MORE != 0,
+                ),
+                _ => NO_OFF,
+            };
+            queue.push_back((cqe.res, cqe.flags, placed));
+            if cqe.flags & IORING_CQE_F_MORE == 0 {
+                *done = true;
+            }
+            if let Some(w) = waker.take() {
+                w.wake();
+            }
+            return;
+        }
+        SlotState::MultiOrphan => {
+            release_item(pool, slot.result_is_fd, cqe.res, cqe.flags, NO_OFF);
+            if cqe.flags & IORING_CQE_F_MORE == 0 {
+                slot.state = SlotState::Free { next: *free };
+                *free = ud as u32;
+                *in_flight -= 1;
+            }
+            return;
+        }
+        SlotState::ZcWait { res, waker } => {
+            // The notification: the kernel is done with the buffer.
+            if cqe.flags & IORING_CQE_F_NOTIF != 0 {
+                let res = *res;
+                if let Some(w) = waker.take() {
+                    w.wake();
+                }
+                slot.state = SlotState::Done { res, flags: 0 };
+            }
+            return;
+        }
+        SlotState::Pending { waker } if cqe.flags & IORING_CQE_F_MORE != 0 => {
+            // First half of a zero-copy send: keep waiting.
+            let waker = waker.take();
+            slot.state = SlotState::ZcWait {
+                res: cqe.res,
+                waker,
+            };
+            return;
+        }
+        // An orphaned zero-copy send: wait for the notification.
+        SlotState::Orphan { .. } if cqe.flags & IORING_CQE_F_MORE != 0 => return,
+        _ => {}
+    }
+    match std::mem::replace(
+        &mut slot.state,
+        SlotState::Done {
+            res: cqe.res,
+            flags: cqe.flags,
+        },
+    ) {
+        SlotState::Pending { waker } => {
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+        SlotState::Orphan { .. } => {
+            if slot.result_is_fd && cqe.res >= 0 {
+                sys::close(cqe.res);
+            }
+            // Nobody waits: release the slot and the kept data.
+            slot.state = SlotState::Free { next: *free };
+            *free = ud as u32;
+            *in_flight -= 1;
+        }
+        other => slot.state = other,
+    }
+}
+
 /// Close a file descriptor through the ring, batched with other submissions.
 /// Falls back to a direct `close` outside a runtime.
 pub(crate) fn close_fd(fd: i32) {
@@ -1036,5 +1188,63 @@ pub(crate) fn close_fd(fd: i32) {
     });
     if queued.is_none() {
         sys::close(fd);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// An operation the kernel never received is finished locally with the
+    /// error, as a completion would, so its task wakes with an error.
+    #[test]
+    fn complete_locally_finishes_the_slot_with_the_error() {
+        for kind in [DriverKind::IoUring, DriverKind::Epoll] {
+            let efd = sys::notifier().unwrap();
+            let Ok(mut d) = Driver::new(64, efd, kind) else {
+                continue; // io_uring blocked here
+            };
+            let idx = d.alloc_slot();
+            let in_flight = d.in_flight();
+            let mut sqe = io_uring_sqe::new(IORING_OP_NOP, -1);
+            sqe.user_data = idx as u64;
+            d.complete_locally(&sqe, sys::ENOMEM);
+            match d.slot(idx).state {
+                SlotState::Done { res, .. } => assert_eq!(res, -sys::ENOMEM),
+                _ => panic!("slot not completed"),
+            }
+            // Freed by its owner, as `Op::poll` would.
+            d.free_slot(idx);
+            assert_eq!(d.in_flight(), in_flight - 1);
+
+            // An eventfd read that could not be queued is simply re-armed later.
+            d.eventfd_armed = true;
+            let mut ev = io_uring_sqe::new(IORING_OP_READ, efd);
+            ev.user_data = UD_EVENTFD;
+            d.complete_locally(&ev, sys::ENOMEM);
+            assert!(!d.eventfd_armed);
+
+            d.note_error(&io::Error::from_raw_os_error(sys::ENOMEM));
+            assert_eq!(d.errors, 1);
+            assert_eq!(d.last_error, Some(sys::ENOMEM));
+            drop(d);
+            sys::close(efd);
+        }
+    }
+
+    /// The free list is never corrupt, but if its head were in use the
+    /// slab grows instead of handing that slot out twice.
+    #[test]
+    fn alloc_slot_skips_a_bad_free_list() {
+        let efd = sys::notifier().unwrap();
+        let mut d = Driver::new(64, efd, DriverKind::Epoll).unwrap();
+        let head = d.free;
+        d.slot(head).state = SlotState::Pending { waker: None };
+        let chunks = d.chunks.len();
+        let idx = d.alloc_slot();
+        assert_ne!(idx, head);
+        assert_eq!(d.chunks.len(), chunks + 1);
+        drop(d);
+        sys::close(efd);
     }
 }

@@ -11,6 +11,10 @@ dependencies, not even `libc` or `windows-sys`.
   submission; registered buffers (`FixedBuf`) skip per-operation page pinning.
 * **Zero allocation on hot paths.** Spawning, waking, timers and socket I/O
   allocate nothing after warmup (`tests/zero_alloc.rs` proves it).
+* **No panics.** Failures are errors, never panics: a kernel that refuses
+  I/O is retried with backoff and reported (`Stats::io_errors`,
+  `Builder::on_io_error`), and misuse returns an error (see
+  [Errors, not panics](docs/DESIGN.md#errors-not-panics)).
 * **Low CPU.** No busy polling: an idle core sleeps in the kernel until I/O, a
   timer, or a cross-thread wake.
 * **CPU-bound work handled.** `spawn_blocking` keeps heavy or blocking work

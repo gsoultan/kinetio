@@ -482,7 +482,8 @@ async fn statx(dirfd: i32, path: &[u8], flags: u32) -> io::Result<Metadata> {
         stack[..path.len()].copy_from_slice(path);
         stack.as_ptr()
     } else {
-        heap = CString::new(path).expect("checked for NUL above");
+        heap = CString::new(path)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL"))?;
         heap.as_ptr().cast::<u8>()
     };
     let mask = sys::STATX_BASIC_STATS | sys::STATX_BTIME;
@@ -548,9 +549,26 @@ impl Metadata {
     #[cfg(target_os = "linux")]
     fn from_statx(s: &Statx) -> Metadata {
         let b = &s.0;
-        let u16_at = |o: usize| u16::from_ne_bytes([b[o], b[o + 1]]);
-        let u32_at = |o: usize| u32::from_ne_bytes(b[o..o + 4].try_into().unwrap());
-        let u64_at = |o: usize| u64::from_ne_bytes(b[o..o + 8].try_into().unwrap());
+        // Fixed offsets inside the 256-byte `struct statx`; a field out of
+        // range (never, for these offsets) reads as zero.
+        let field = |o: usize| -> [u8; 8] {
+            let mut out = [0u8; 8];
+            if let Some(src) = b.get(o..o + 8) {
+                out.copy_from_slice(src);
+            } else if let Some(src) = b.get(o..o + 4) {
+                out[..4].copy_from_slice(src);
+            }
+            out
+        };
+        let u16_at = |o: usize| {
+            let f = field(o);
+            u16::from_ne_bytes([f[0], f[1]])
+        };
+        let u32_at = |o: usize| {
+            let f = field(o);
+            u32::from_ne_bytes([f[0], f[1], f[2], f[3]])
+        };
+        let u64_at = |o: usize| u64::from_ne_bytes(field(o));
         let ts = |o: usize| (u64_at(o) as i64, u32_at(o + 8));
         let mask = u32_at(0);
         Metadata {

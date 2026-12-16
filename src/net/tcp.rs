@@ -259,7 +259,7 @@ impl TcpListener {
         Incoming {
             listener: self,
             op: None,
-            multishot: crate::runtime::with_driver(|d| d.is_uring()),
+            multishot: crate::runtime::try_with_driver(|d| d.is_uring()).unwrap_or(false),
             delivered: 0,
         }
     }
@@ -289,16 +289,15 @@ impl Incoming<'_> {
             if !self.multishot {
                 return self.listener.accept().await.map(|(s, _)| s);
             }
-            if self.op.is_none() {
-                let fd = self.listener.fd.0;
-                self.op = Some(MultiOp::submit(true, |_| {
+            let fd = self.listener.fd.0;
+            let op = self.op.get_or_insert_with(|| {
+                MultiOp::submit(true, |_| {
                     let mut sqe = io_uring_sqe::new(IORING_OP_ACCEPT, fd);
                     sqe.op_flags = sys::SOCK_CLOEXEC as u32;
                     sqe.ioprio = IORING_ACCEPT_MULTISHOT;
                     sqe
-                }));
-            }
-            let op = self.op.as_mut().unwrap();
+                })
+            });
             match std::future::poll_fn(|cx| op.poll_next(cx)).await {
                 // The request ended (after an error, or a kernel limit):
                 // arm a new one.
@@ -389,14 +388,16 @@ pub(crate) struct RecvCore {
 
 impl RecvCore {
     pub(crate) fn new() -> io::Result<RecvCore> {
-        let pool = crate::runtime::with_driver(|d| d.pool().cloned()).ok_or_else(|| {
+        let (pool, uring) = crate::runtime::try_with_driver(|d| (d.pool().cloned(), d.is_uring()))
+            .ok_or_else(crate::runtime::no_runtime_error)?;
+        let pool = pool.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
                 "no buffer pool: build the runtime with Builder::buffer_ring",
             )
         })?;
         Ok(RecvCore {
-            uring: crate::runtime::with_driver(|d| d.is_uring()),
+            uring,
             multishot: pool.kernel_mode(),
             pool,
             op: None,
@@ -422,17 +423,19 @@ impl RecvCore {
                 return self.poll_user(cx, fd);
             }
             if self.op.is_none() {
-                let multishot = self.multishot;
-                self.op = Some(MultiOp::submit(false, |_| {
+                self.delivered = 0;
+            }
+            let multishot = self.multishot;
+            let op = self.op.get_or_insert_with(|| {
+                MultiOp::submit(false, |_| {
                     let mut sqe = io_uring_sqe::new(IORING_OP_RECV, fd);
                     sqe.flags = IOSQE_BUFFER_SELECT;
                     sqe.buf_index = BGID;
                     sqe.ioprio = if multishot { IORING_RECV_MULTISHOT } else { 0 };
                     sqe
-                }));
-                self.delivered = 0;
-            }
-            let item = match self.op.as_mut().unwrap().poll_next(cx) {
+                })
+            });
+            let item = match op.poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(item) => item,
             };
@@ -505,7 +508,11 @@ impl RecvCore {
                 sqe
             }));
         }
-        let (c, mut lent) = match Pin::new(self.user_op.as_mut().unwrap()).poll(cx) {
+        // Set just above when it was not.
+        let Some(op) = self.user_op.as_mut() else {
+            return Poll::Pending;
+        };
+        let (c, mut lent) = match Pin::new(op).poll(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(r) => r,
         };

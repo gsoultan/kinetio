@@ -289,6 +289,51 @@ per call holds the closure, result and waker.
 * Miri cannot run kinetio's tests, since every one of them makes raw
   syscalls through inline assembly.
 
+## Errors, not panics
+
+kinetio never panics. Clippy denies `unwrap`, `expect`, `panic!`,
+`unreachable!`, `todo!` and `unimplemented!` in the library, so this is
+checked on every build, and `tests/no_panic.rs` exercises the paths that
+used to panic.
+
+* **The kernel refuses I/O.** `io_uring_enter` and `epoll_wait` already
+  treat "interrupted", "try again" and "busy" as success. Any other failure
+  is counted (`Stats::io_errors`, `Stats::last_io_error`), passed to the
+  `Builder::on_io_error` hook, and the core pauses briefly before trying
+  again: 200 µs, doubling up to 10 ms while failures continue, back to
+  nothing on the first success. A core never stops.
+* **The submission queue is full and the kernel won't take it.** After a few
+  attempts with a short pause, the operation that did not fit is completed
+  with the kernel's error, exactly as if the kernel had failed it, so its
+  task sees an `Err` and everything else keeps running. A close that cannot
+  be queued is done directly; a cancellation needs nothing.
+* **Used outside a runtime.** `spawn`, `spawn_on` and `spawn_balanced` return
+  a handle that yields `JoinError::Rejected`; so does `spawn_on` with a core
+  index that does not exist. I/O returns an error ("not inside a kinetio
+  runtime") and hands the buffer back. `stats()` reports zeros,
+  `current_core()` and `num_cores()` return 0, and a sleep never ends.
+* **Nested runtimes.** `try_block_on` (free function and `Runtime` method)
+  returns an error instead of deadlocking. `block_on` is the one-line
+  convenience that panics in that case, and says so; servers use
+  `try_block_on`. `#[kinetio::main]` prints the error and exits with
+  status 1 instead of panicking.
+* **Polled after completion.** `JoinHandle`, `spawn_blocking`'s handle, I/O
+  futures and channel sends stay pending instead of panicking.
+* **Starting cores.** If `Builder::run` cannot start a core's thread, the
+  other cores run as normal, work sent to the missing core is cancelled
+  (its handles yield `JoinError::Cancelled`), and `run` returns the error
+  when they finish. If the blocking pool cannot start any thread, the job
+  runs on the caller instead of waiting forever. A poisoned lock is used as
+  is: every update under it is a single step.
+* **Internal invariants** (a free list whose head is in use, a slot in an
+  unexpected state) are checked and handled: a fresh slot is used instead,
+  or the operation reports `ECANCELED`, rather than stopping the core.
+
+Panics that come from the application are not kinetio's: a task's panic is
+caught and returned as `JoinError::Panic`; a `spawn_blocking` closure's panic
+is resumed in the task that awaits it, as `std::thread::JoinHandle::join`
+would report it. Out-of-memory aborts as everywhere in Rust.
+
 ## Known limits
 
 * Linux (x86_64 or aarch64), macOS and Windows. io_uring needs Linux 5.11+

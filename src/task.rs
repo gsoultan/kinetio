@@ -152,9 +152,10 @@ impl<F: Future + 'static> TaskCell<F> {
     unsafe fn read_output(h: TaskRef, dst: *mut ()) {
         let stage = Self::stage(h);
         let out = dst as *mut Option<Result<F::Output, JoinError>>;
-        match std::mem::replace(stage, Stage::Consumed) {
-            Stage::Finished(v) => *out = Some(v),
-            _ => panic!("JoinHandle polled after completion"),
+        // Anything but `Finished` (the output was already read) leaves
+        // `out` empty; `JoinHandle::poll` never asks twice.
+        if let Stage::Finished(v) = std::mem::replace(stage, Stage::Consumed) {
+            *out = Some(v);
         }
     }
 
@@ -324,6 +325,7 @@ where
         JoinHandle {
             raw: h,
             taken: false,
+            rejected: "",
             _p: PhantomData,
         },
     )
@@ -468,11 +470,15 @@ pub(crate) unsafe fn reject(h: TaskRef) {
 // ---------------------------------------------------------------------------
 
 /// Why a task did not produce its output.
+#[non_exhaustive]
 pub enum JoinError {
     /// The task was aborted, or its runtime shut down first.
     Cancelled,
     /// The task panicked. The payload is kept so it can be resumed.
     Panic(Box<dyn Any + Send + 'static>),
+    /// The task was never started: it was spawned outside a kinetio
+    /// runtime, or onto a core that does not exist. The text says which.
+    Rejected(&'static str),
 }
 
 impl JoinError {
@@ -492,6 +498,7 @@ impl JoinError {
         match self {
             JoinError::Panic(p) => p,
             JoinError::Cancelled => Box::new("task was cancelled"),
+            JoinError::Rejected(why) => Box::new(why),
         }
     }
 }
@@ -501,6 +508,7 @@ impl fmt::Debug for JoinError {
         match self {
             JoinError::Cancelled => f.write_str("JoinError::Cancelled"),
             JoinError::Panic(_) => f.write_str("JoinError::Panic(..)"),
+            JoinError::Rejected(why) => write!(f, "JoinError::Rejected({why:?})"),
         }
     }
 }
@@ -510,6 +518,7 @@ impl fmt::Display for JoinError {
         match self {
             JoinError::Cancelled => f.write_str("task was cancelled"),
             JoinError::Panic(_) => f.write_str("task panicked"),
+            JoinError::Rejected(why) => write!(f, "task was not started: {why}"),
         }
     }
 }
@@ -522,19 +531,36 @@ impl std::error::Error for JoinError {}
 /// on the core that spawned the task (it is not `Send`), which lets local
 /// joins skip atomic waker exchange entirely.
 pub struct JoinHandle<T> {
+    /// Null for a task that was never started (see [`JoinHandle::rejected`]).
     raw: TaskRef,
     /// The output was already moved out.
     taken: bool,
+    /// Why the task was not started, for a null `raw`.
+    rejected: &'static str,
     _p: PhantomData<(T, *const ())>,
 }
 
 impl<T> Unpin for JoinHandle<T> {}
 
 impl<T> JoinHandle<T> {
+    /// A handle for a task that could not be started: awaiting it yields
+    /// [`JoinError::Rejected`] with `why`.
+    pub(crate) fn rejected(why: &'static str) -> JoinHandle<T> {
+        JoinHandle {
+            raw: ptr::null(),
+            taken: false,
+            rejected: why,
+            _p: PhantomData,
+        }
+    }
+
     /// Request cancellation. The future is dropped on its own core the next
     /// time that core runs, and awaiting the handle yields `JoinError::Cancelled`.
     pub fn abort(&self) {
         let h = self.raw;
+        if h.is_null() {
+            return;
+        }
         // SAFETY: the handle holds a reference, so the task memory is alive.
         unsafe {
             let state = &(*h).state;
@@ -563,6 +589,9 @@ impl<T> JoinHandle<T> {
 
     /// Whether the task has finished (with output, panic or cancellation).
     pub fn is_finished(&self) -> bool {
+        if self.raw.is_null() {
+            return true;
+        }
         // SAFETY: the handle holds a reference, so the task memory is alive.
         unsafe { (*self.raw).state.load(Acquire) & COMPLETE != 0 }
     }
@@ -573,6 +602,14 @@ impl<T> Future for JoinHandle<T> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let h = self.raw;
+        if self.taken {
+            // Polled again after it finished: there is nothing more to give.
+            return Poll::Pending;
+        }
+        if h.is_null() {
+            self.taken = true;
+            return Poll::Ready(Err(JoinError::Rejected(self.rejected)));
+        }
         // SAFETY: the handle holds a reference, so the task is alive. `local_join_waker` is
         // touched only on the owner thread, which is this one for a local task (`JoinHandle` is
         // `!Send`), and `read_output` writes an `Option<Result<T, JoinError>>`, the type of
@@ -597,7 +634,12 @@ impl<T> Future for JoinHandle<T> {
             let mut out: Option<Result<T, JoinError>> = None;
             ((*h).vtable.read_output)(h, &mut out as *mut _ as *mut ());
             self.taken = true;
-            Poll::Ready(out.unwrap())
+            match out {
+                Some(out) => Poll::Ready(out),
+                // `read_output` always fills `out` for a finished task that
+                // was not read before, which `taken` guarantees.
+                None => Poll::Pending,
+            }
         }
     }
 }
@@ -605,6 +647,9 @@ impl<T> Future for JoinHandle<T> {
 impl<T> Drop for JoinHandle<T> {
     fn drop(&mut self) {
         let h = self.raw;
+        if h.is_null() {
+            return;
+        }
         // SAFETY: the handle's reference keeps the task alive until the `ref_dec` or `dealloc`
         // below, which consume it.
         unsafe {
