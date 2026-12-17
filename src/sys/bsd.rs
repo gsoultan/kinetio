@@ -88,6 +88,7 @@ extern "C" {
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn openat(dirfd: c_int, path: *const u8, flags: c_int, ...) -> c_int;
     fn fsync(fd: c_int) -> c_int;
+    fn lseek(fd: c_int, off: i64, whence: c_int) -> i64;
     #[link_name = "socket"]
     fn c_socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
     #[link_name = "socketpair"]
@@ -380,6 +381,14 @@ pub fn notify(notifier: i32) {
 
 pub fn close_notifier(notifier: i32) {
     close(notifier);
+}
+
+/// Whether `fd` has a file offset: true for regular files, false for
+/// sockets, pipes and kqueues.
+pub fn is_seekable(fd: i32) -> bool {
+    const SEEK_CUR: c_int = 1;
+    // SAFETY: `lseek` only reads the descriptor's offset; a bad fd fails.
+    unsafe { lseek(fd, 0, SEEK_CUR) >= 0 }
 }
 
 /// Apply `changes` to the kqueue `kq`, without collecting events.

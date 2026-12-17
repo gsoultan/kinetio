@@ -8,6 +8,12 @@ fn main() {
     use kinetio::{Builder, DriverKind};
 
     signal::block(&[Signal::User1, Signal::User2, Signal::Hangup]).unwrap();
+    // Fail with a message rather than hang until the CI job times out.
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        eprintln!("signal test still running after 60 s: a wait never woke");
+        std::process::exit(1);
+    });
     fn send(name: &str) {
         let pid = std::process::id().to_string();
         let ok = std::process::Command::new("kill")
