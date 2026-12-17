@@ -139,17 +139,24 @@ impl Timers {
         let state = EntryState::Armed {
             waker: Some(waker.clone()),
         };
-        let idx = if self.free != NONE {
-            let idx = self.free;
-            let e = &mut self.entries[idx as usize];
-            self.free = match e.state {
-                EntryState::Free { next } => next,
-                _ => unreachable!(),
-            };
+        // The head of the free list is always free. Should it ever not be,
+        // drop the list (its entries are then never reused, rather than
+        // reused while armed) and add a new entry.
+        let head = self.free;
+        let reuse = match self.entries.get_mut(head as usize) {
+            Some(e) => match e.state {
+                EntryState::Free { next } => Some((e, next)),
+                _ => None,
+            },
+            None => None,
+        };
+        let idx = if let Some((e, next)) = reuse {
             e.state = state;
             e.when = when;
-            idx
+            self.free = next;
+            head
         } else {
+            self.free = NONE;
             self.entries.push(Entry {
                 gen: 0,
                 state,
@@ -348,7 +355,9 @@ impl Future for Sleep {
                 // Compare against the time the core last read instead of
                 // reading the clock again: if the deadline passed after
                 // that, the timer simply fires at the next tick.
-                let entry = crate::runtime::with_timers(|t| {
+                // Outside a runtime no timer can fire, so the sleep never
+                // ends there (it cannot be woken).
+                let entry = crate::runtime::try_with_timers(|t| {
                     if deadline <= t.last_now {
                         None
                     } else {
@@ -356,21 +365,23 @@ impl Future for Sleep {
                     }
                 });
                 match entry {
-                    None => Poll::Ready(()),
-                    Some(e) => {
+                    Some(None) => Poll::Ready(()),
+                    Some(Some(e)) => {
                         this.entry = Some(e);
                         Poll::Pending
                     }
+                    None => Poll::Pending,
                 }
             }
             Some((idx, _)) => {
-                let fired = crate::runtime::with_timers(|t| {
+                let fired = crate::runtime::try_with_timers(|t| {
                     let fired = t.poll_entry(idx, cx.waker());
                     if fired {
                         t.release(idx);
                     }
                     fired
-                });
+                })
+                .unwrap_or(false);
                 if fired {
                     this.entry = None;
                     // Make a second poll return Ready immediately.
@@ -477,7 +488,7 @@ impl Interval {
             Some(s) => Pin::new(s).reset(at),
             None => self.sleep = Some(sleep_until(at)),
         }
-        let s = self.sleep.as_mut().expect("sleep was just set");
+        let s = self.sleep.get_or_insert_with(|| sleep_until(at));
         s.await;
         let now = Instant::now();
         self.next = at + self.period;

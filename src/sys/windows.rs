@@ -1185,48 +1185,58 @@ fn raw_wsa(ret: i32) -> isize {
 /// `recv` on a non-blocking socket: the byte count or `-error`.
 #[inline(always)]
 pub unsafe fn raw_recv(fd: i32, buf: *mut u8, len: usize, flags: u32) -> isize {
-    raw_wsa(recv(
-        sock(fd),
-        buf,
-        len.min(i32::MAX as usize) as i32,
-        flags as i32,
-    ))
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw_wsa(recv(
+            sock(fd),
+            buf,
+            len.min(i32::MAX as usize) as i32,
+            flags as i32,
+        ))
+    }
 }
 
 #[inline(always)]
 pub unsafe fn raw_send(fd: i32, buf: *const u8, len: usize, flags: u32) -> isize {
-    raw_wsa(send(
-        sock(fd),
-        buf,
-        len.min(i32::MAX as usize) as i32,
-        flags as i32,
-    ))
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw_wsa(send(
+            sock(fd),
+            buf,
+            len.min(i32::MAX as usize) as i32,
+            flags as i32,
+        ))
+    }
 }
 
 /// Send the vectors of `msg` on a connected socket, without waiting.
 #[inline(always)]
 pub unsafe fn raw_sendmsg(fd: i32, msg: *const msghdr, flags: u32) -> isize {
-    let m = &*msg;
-    let mut sent = 0u32;
-    let r = WSASend(
-        sock(fd),
-        m.msg_iov as *const WSABUF,
-        m.msg_iovlen as u32,
-        &mut sent,
-        flags,
-        std::ptr::null_mut(),
-        std::ptr::null(),
-    );
-    if r == 0 {
-        sent as isize
-    } else {
-        -(wsa_error() as isize)
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let m = &*msg;
+        let mut sent = 0u32;
+        let r = WSASend(
+            sock(fd),
+            m.msg_iov as *const WSABUF,
+            m.msg_iovlen as u32,
+            &mut sent,
+            flags,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        if r == 0 {
+            sent as isize
+        } else {
+            -(wsa_error() as isize)
+        }
     }
 }
 
 #[inline(always)]
 pub unsafe fn raw_connect(fd: i32, addr: *const u8, len: u32) -> isize {
-    raw_wsa(connect(sock(fd), addr, len as i32))
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw_wsa(connect(sock(fd), addr, len as i32)) }
 }
 
 // ---------------------------------------------------------------------------

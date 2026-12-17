@@ -38,11 +38,21 @@
 //! });
 //! ```
 
-#![warn(
-    missing_docs,
-    missing_debug_implementations,
-    rust_2018_idioms,
-    clippy::undocumented_unsafe_blocks
+#![warn(missing_docs, missing_debug_implementations, rust_2018_idioms)]
+#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
+// The library never panics: every failure is an error value, and the
+// one-line conveniences that do panic on misuse (`block_on`) say so in their
+// docs and have a `try_` twin. Tests may unwrap.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
 )]
 
 mod atomic_waker;
@@ -56,6 +66,8 @@ pub mod io;
 pub mod net;
 mod pool;
 mod runtime;
+#[cfg(unix)]
+pub mod signal;
 pub mod sync;
 #[doc(hidden)]
 pub mod sys;
@@ -66,8 +78,8 @@ pub mod topology;
 pub use blocking::{spawn_blocking, BlockingHandle};
 pub use driver::DriverKind;
 pub use runtime::{
-    block_on, current_core, num_cores, spawn, spawn_balanced, spawn_on, stats, yield_now, Builder,
-    Runtime, Stats, YieldNow,
+    block_on, current_core, num_cores, spawn, spawn_balanced, spawn_on, stats, try_block_on,
+    yield_now, Builder, Runtime, Stats, YieldNow,
 };
 pub use task::{JoinError, JoinHandle};
 

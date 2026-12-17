@@ -1,7 +1,7 @@
 # kinetio
 
-A thread-per-core async runtime for Linux, macOS and Windows, built on
-io_uring (with kqueue and IOCP backends) and written from scratch: no
+A thread-per-core async runtime for Linux, macOS, FreeBSD and Windows, built
+on io_uring (with epoll, kqueue and IOCP backends) and written from scratch: no
 dependencies, not even `libc` or `windows-sys`.
 
 * **Thread-per-core, shared-nothing.** Each core is one pinned thread with its
@@ -11,6 +11,10 @@ dependencies, not even `libc` or `windows-sys`.
   submission; registered buffers (`FixedBuf`) skip per-operation page pinning.
 * **Zero allocation on hot paths.** Spawning, waking, timers and socket I/O
   allocate nothing after warmup (`tests/zero_alloc.rs` proves it).
+* **No panics.** Failures are errors, never panics: a kernel that refuses
+  I/O is retried with backoff and reported (`Stats::io_errors`,
+  `Builder::on_io_error`), and misuse returns an error (see
+  [Errors, not panics](docs/DESIGN.md#errors-not-panics)).
 * **Low CPU.** No busy polling: an idle core sleeps in the kernel until I/O, a
   timer, or a cross-thread wake.
 * **CPU-bound work handled.** `spawn_blocking` keeps heavy or blocking work
@@ -116,6 +120,25 @@ the clients and loopback TCP; see the notes in the benchmark file. That file
 also has the epoll backend's numbers and a multi-core echo comparison
 (kinetio one core per worker vs Tokio multi-thread vs Monoio per core).
 
+## Signals
+
+`kinetio::signal` delivers `SIGINT`, `SIGTERM` and friends as an async
+stream, through the core's own driver (a `signalfd` on Linux, kqueue's
+`EVFILT_SIGNAL` on macOS and FreeBSD), with no handler and no extra thread:
+
+```rust
+use kinetio::signal::{self, Signal, Signals};
+
+// On the main thread, before any other thread starts.
+signal::block(&[Signal::Interrupt, Signal::Terminate])?;
+kinetio::try_block_on(async {
+    let mut signals = Signals::new(&[Signal::Interrupt, Signal::Terminate])?;
+    let sig = signals.recv().await?;
+    println!("stopping on {sig:?}");
+    Ok::<_, std::io::Error>(())
+})??;
+```
+
 ## Multi-core
 
 `Builder::run` starts one pinned thread per CPU, each with its own executor,
@@ -185,16 +208,19 @@ Phase 3 adds the ecosystem: hyper and axum run on kinetio through
 `kinetio::stats()`, thread and park hooks, and `kinetio::topology` (NUMA
 nodes, `Builder::cpus`) help with monitoring and placement.
 
-Every change is tested on x86_64 and aarch64, on both drivers, with
-randomised cross-thread stress tests, and under AddressSanitizer and
-ThreadSanitizer (see [docs/DESIGN.md](docs/DESIGN.md#testing-and-correctness)).
+Every change is tested on Linux x86_64 and aarch64 on both drivers, on
+riscv64 under emulation, on macOS, FreeBSD and Windows, with randomised
+cross-thread stress tests, under AddressSanitizer and ThreadSanitizer, with
+the oldest supported Rust (1.80), and against the published API with
+`cargo semver-checks` (see [docs/DESIGN.md](docs/DESIGN.md#testing-and-correctness)).
 
-Requires Linux 5.11+ for io_uring (x86_64 or aarch64). Where io_uring is
+Requires Linux 5.11+ for io_uring, on x86_64, aarch64, riscv64 or
+loongarch64. Where io_uring is
 missing or blocked (older kernels, Docker's default seccomp profile) the
 runtime falls back to epoll automatically. Pick one explicitly with
 `Builder::driver(DriverKind::Epoll)` or `KINETIO_DRIVER=epoll`.
 
-macOS runs on kqueue and Windows on I/O completion ports, behind the same
+macOS and FreeBSD (12 or later) run on kqueue and Windows on I/O completion ports, behind the same
 API. Unix sockets are Unix-only, and `bind_reuseport` is not available on
 Windows; see [Known limits](docs/DESIGN.md#known-limits).
 

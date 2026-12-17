@@ -184,7 +184,9 @@ impl Driver {
     fn io(&mut self) -> &mut Iocp {
         match &mut self.backend {
             Backend::Iocp(p) => p,
-            _ => unreachable!("IOCP call on another backend"),
+            // Neither other backend has values on Windows.
+            Backend::Uring(r) => match *r {},
+            Backend::Epoll(e) => match *e {},
         }
     }
 

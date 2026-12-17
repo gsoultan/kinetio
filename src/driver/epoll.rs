@@ -99,7 +99,7 @@ mod os {
 /// kqueue: read and write filters per fd, both `EV_CLEAR` (edge-triggered).
 /// The kqueue is the core's notifier, which already carries the
 /// `EVFILT_USER` wakeup event, so it belongs to the runtime, not to us.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 mod os {
     use super::Ready;
     use crate::sys::{self, kevent};
@@ -233,13 +233,21 @@ impl Epoll {
         self.ticks % POLL_EVERY == 0
     }
 
+    /// The entry for `fd`, growing the table to hold it. `None` for a
+    /// negative fd, which no operation can wait on.
     #[inline]
-    fn entry(&mut self, fd: i32) -> &mut FdEntry {
-        let i = fd as usize;
+    fn entry(&mut self, fd: i32) -> Option<&mut FdEntry> {
+        let i = usize::try_from(fd).ok()?;
         if i >= self.fds.len() {
             self.fds.resize((i + 1).next_power_of_two(), EMPTY);
         }
-        &mut self.fds[i]
+        self.fds.get_mut(i)
+    }
+
+    /// A copy of `fd`'s entry, if it has one.
+    #[inline]
+    fn get(&self, fd: i32) -> Option<FdEntry> {
+        self.fds.get(usize::try_from(fd).ok()?).copied()
     }
 
     /// Make `fd` non-blocking and add it to the epoll set, once.
@@ -250,7 +258,9 @@ impl Epoll {
             return false;
         }
         let epfd = self.epfd;
-        let e = self.entry(fd);
+        let Some(e) = self.entry(fd) else {
+            return false;
+        };
         match e.state {
             FdState::Registered => true,
             FdState::Unpollable => false,
@@ -275,7 +285,10 @@ impl Epoll {
 impl Epoll {
     #[inline]
     fn is_ready(&self, fd: i32, write: bool) -> bool {
-        let e = &self.fds[fd as usize];
+        // Unknown fds count as ready: the operation is simply tried.
+        let Some(e) = self.get(fd) else {
+            return true;
+        };
         if write {
             e.writable
         } else {
@@ -285,7 +298,9 @@ impl Epoll {
 
     #[inline]
     fn set_ready(&mut self, fd: i32, write: bool, ready: bool) {
-        let e = &mut self.fds[fd as usize];
+        let Some(e) = usize::try_from(fd).ok().and_then(|i| self.fds.get_mut(i)) else {
+            return;
+        };
         if write {
             e.writable = ready;
         } else {
@@ -318,12 +333,32 @@ fn wants_write(sqe: &io_uring_sqe) -> bool {
 }
 
 impl Driver {
+    /// The readiness backend. Every caller runs on that backend (they are
+    /// reached only from its arms in `driver/mod.rs`), so this is never
+    /// `None` in practice; if it were, the helpers below do nothing.
     #[inline]
-    fn ep(&mut self) -> &mut Epoll {
+    fn ep(&mut self) -> Option<&mut Epoll> {
         match &mut self.backend {
-            Backend::Epoll(e) => e,
-            Backend::Uring(_) => unreachable!("epoll call on an io_uring driver"),
+            Backend::Epoll(e) => Some(e),
+            _ => None,
         }
+    }
+
+    #[inline]
+    fn ep_set_ready(&mut self, fd: i32, write: bool, ready: bool) {
+        if let Some(ep) = self.ep() {
+            ep.set_ready(fd, write, ready);
+        }
+    }
+
+    #[inline]
+    fn ep_entry(&mut self, fd: i32) -> Option<&mut FdEntry> {
+        self.ep()?.entry(fd)
+    }
+
+    #[inline]
+    fn ep_get(&mut self, fd: i32) -> Option<FdEntry> {
+        self.ep()?.get(fd)
     }
 
     /// Run one submitted operation now, or queue it until its fd is ready.
@@ -356,15 +391,18 @@ impl Driver {
                 let idx = ud as u32;
                 let fd = sqe.fd;
                 self.slot(idx).sqe = *sqe;
-                let pollable = self.ep().ensure(fd);
+                let pollable = self.ep().is_some_and(|ep| ep.ensure(fd));
                 let write = wants_write(sqe);
-                if pollable && sqe.opcode != IORING_OP_CONNECT && !self.ep().is_ready(fd, write) {
+                if pollable
+                    && sqe.opcode != IORING_OP_CONNECT
+                    && !self.ep().map_or(true, |ep| ep.is_ready(fd, write))
+                {
                     self.epoll_enqueue(idx);
                     return;
                 }
                 let res = self.epoll_attempt(idx);
                 if res == -sys::EAGAIN && pollable {
-                    self.ep().set_ready(fd, write, false);
+                    self.ep_set_ready(fd, write, false);
                     self.epoll_enqueue(idx);
                 } else {
                     self.epoll_complete(idx, res);
@@ -483,7 +521,7 @@ impl Driver {
                     // epoll edge sets it again.
                     IORING_OP_POLL_ADD => {
                         let write = s.op_flags & POLLOUT != 0;
-                        self.ep().set_ready(fd, write, false);
+                        self.ep_set_ready(fd, write, false);
                         (if write { POLLOUT } else { POLLIN }) as isize
                     }
                     // Files are not pollable: these run right away.
@@ -521,7 +559,9 @@ impl Driver {
                 continue;
             }
             if s.opcode == IORING_OP_ACCEPT && r >= 0 {
-                self.ep().entry(r as i32).state = FdState::NonBlocking;
+                if let Some(e) = self.ep_entry(r as i32) {
+                    e.state = FdState::NonBlocking;
+                }
             }
             return r as i32;
         }
@@ -533,7 +573,10 @@ impl Driver {
             slot.next_waiter = NONE;
             (slot.sqe.fd, wants_write(&slot.sqe))
         };
-        let e = self.ep().entry(fd);
+        let Some(e) = self.ep_entry(fd) else {
+            // Only pollable (non-negative) fds wait; fail anything else.
+            return self.epoll_complete(idx, -sys::EBADF);
+        };
         let (head, tail) = if write {
             (&mut e.write_head, &mut e.write_tail)
         } else {
@@ -618,9 +661,8 @@ impl Driver {
             let s = &self.slot(idx).sqe;
             (s.fd, wants_write(s))
         };
-        if fd >= 0 && (fd as usize) < self.ep().fds.len() {
+        if let Some(e) = self.ep_get(fd) {
             // Walk the fd's list to find the predecessor.
-            let e = self.ep().fds[fd as usize];
             let (mut cur, head_is_write) = if write {
                 (e.write_head, true)
             } else {
@@ -636,17 +678,18 @@ impl Driver {
                 if prev != NONE {
                     self.slot(prev).next_waiter = next;
                 }
-                let e = self.ep().entry(fd);
-                let (head, tail) = if head_is_write {
-                    (&mut e.write_head, &mut e.write_tail)
-                } else {
-                    (&mut e.read_head, &mut e.read_tail)
-                };
-                if prev == NONE {
-                    *head = next;
-                }
-                if *tail == idx {
-                    *tail = prev;
+                if let Some(e) = self.ep_entry(fd) {
+                    let (head, tail) = if head_is_write {
+                        (&mut e.write_head, &mut e.write_tail)
+                    } else {
+                        (&mut e.read_head, &mut e.read_tail)
+                    };
+                    if prev == NONE {
+                        *head = next;
+                    }
+                    if *tail == idx {
+                        *tail = prev;
+                    }
                 }
             }
         }
@@ -656,10 +699,13 @@ impl Driver {
     /// The fd is being closed: fail its waiters and forget its registration
     /// (the kernel drops it from the epoll set on close).
     fn epoll_forget(&mut self, fd: i32) {
-        if fd < 0 || fd as usize >= self.ep().fds.len() {
+        let Some(slot) = self
+            .ep()
+            .and_then(|ep| ep.fds.get_mut(usize::try_from(fd).ok()?))
+        else {
             return;
-        }
-        let e = std::mem::replace(&mut self.ep().fds[fd as usize], EMPTY);
+        };
+        let e = std::mem::replace(slot, EMPTY);
         for mut cur in [e.read_head, e.write_head] {
             while cur != NONE {
                 let next = self.slot(cur).next_waiter;
@@ -672,18 +718,22 @@ impl Driver {
     /// Retry the waiters of one direction until one would block again.
     fn epoll_retry(&mut self, fd: i32, write: bool) {
         loop {
-            let e = self.ep().fds[fd as usize];
+            let Some(e) = self.ep_get(fd) else {
+                return;
+            };
             let head = if write { e.write_head } else { e.read_head };
             if head == NONE {
                 return;
             }
             let res = self.epoll_attempt(head);
             if res == -sys::EAGAIN {
-                self.ep().set_ready(fd, write, false);
+                self.ep_set_ready(fd, write, false);
                 return;
             }
             let next = self.slot(head).next_waiter;
-            let e = self.ep().entry(fd);
+            let Some(e) = self.ep_entry(fd) else {
+                return self.epoll_complete(head, res);
+            };
             if write {
                 e.write_head = next;
                 if next == NONE {
@@ -703,27 +753,33 @@ impl Driver {
     /// became possible.
     pub(super) fn epoll_wait(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
         loop {
-            let ep = self.ep();
+            let Some(ep) = self.ep() else {
+                return Ok(());
+            };
             let n = match os::wait(ep.epfd, &mut ep.events, timeout, &mut ep.have_pwait2) {
                 Ok(n) => n,
                 Err(e) if e.raw_os_error() == Some(sys::EINTR) => 0,
                 Err(e) => return Err(e),
             };
             for i in 0..n {
-                let ep = self.ep();
-                let Ready::Fd { fd, read, write } = os::decode(&ep.events[i], ep.eventfd) else {
+                let Some(ep) = self.ep() else {
+                    return Ok(());
+                };
+                let Some(ev) = ep.events.get(i) else {
+                    break;
+                };
+                let Ready::Fd { fd, read, write } = os::decode(ev, ep.eventfd) else {
                     continue;
                 };
-                if (fd as usize) >= ep.fds.len() || ep.fds[fd as usize].state != FdState::Registered
-                {
+                if ep.get(fd).map_or(true, |e| e.state != FdState::Registered) {
                     continue;
                 }
                 if read {
-                    self.ep().set_ready(fd, false, true);
+                    self.ep_set_ready(fd, false, true);
                     self.epoll_retry(fd, false);
                 }
                 if write {
-                    self.ep().set_ready(fd, true, true);
+                    self.ep_set_ready(fd, true, true);
                     self.epoll_retry(fd, true);
                 }
             }

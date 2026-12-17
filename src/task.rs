@@ -110,57 +110,71 @@ impl<F: Future + 'static> TaskCell<F> {
     };
 
     unsafe fn stage<'a>(h: TaskRef) -> &'a mut Stage<F> {
-        &mut *(*(h as *const TaskCell<F>)).stage.get()
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe { &mut *(*(h as *const TaskCell<F>)).stage.get() }
     }
 
     unsafe fn poll(h: TaskRef) -> bool {
-        let stage = Self::stage(h);
-        let res = {
-            let fut = match stage {
-                Stage::Running(f) => Pin::new_unchecked(f),
-                _ => return true,
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            let stage = Self::stage(h);
+            let res = {
+                let fut = match stage {
+                    Stage::Running(f) => Pin::new_unchecked(f),
+                    _ => return true,
+                };
+                let waker = ManuallyDrop::new(Waker::from_raw(RawWaker::new(
+                    h as *const (),
+                    &WAKER_VTABLE,
+                )));
+                let mut cx = Context::from_waker(&waker);
+                catch_unwind(AssertUnwindSafe(|| fut.poll(&mut cx)))
             };
-            let waker = ManuallyDrop::new(Waker::from_raw(RawWaker::new(
-                h as *const (),
-                &WAKER_VTABLE,
-            )));
-            let mut cx = Context::from_waker(&waker);
-            catch_unwind(AssertUnwindSafe(|| fut.poll(&mut cx)))
-        };
-        match res {
-            Ok(Poll::Pending) => false,
-            Ok(Poll::Ready(v)) => {
-                *stage = Stage::Finished(Ok(v));
-                true
-            }
-            Err(p) => {
-                *stage = Stage::Finished(Err(JoinError::Panic(p)));
-                true
+            match res {
+                Ok(Poll::Pending) => false,
+                Ok(Poll::Ready(v)) => {
+                    *stage = Stage::Finished(Ok(v));
+                    true
+                }
+                Err(p) => {
+                    *stage = Stage::Finished(Err(JoinError::Panic(p)));
+                    true
+                }
             }
         }
     }
 
     unsafe fn cancel(h: TaskRef) {
-        let stage = Self::stage(h);
-        if let Stage::Running(_) = stage {
-            // Dropping a future can panic; contain it like a poll would.
-            let _ = catch_unwind(AssertUnwindSafe(|| *stage = Stage::Consumed));
-            *stage = Stage::Finished(Err(JoinError::Cancelled));
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            let stage = Self::stage(h);
+            if let Stage::Running(_) = stage {
+                // Dropping a future can panic; contain it like a poll would.
+                let _ = catch_unwind(AssertUnwindSafe(|| *stage = Stage::Consumed));
+                *stage = Stage::Finished(Err(JoinError::Cancelled));
+            }
         }
     }
 
     unsafe fn read_output(h: TaskRef, dst: *mut ()) {
-        let stage = Self::stage(h);
-        let out = dst as *mut Option<Result<F::Output, JoinError>>;
-        match std::mem::replace(stage, Stage::Consumed) {
-            Stage::Finished(v) => *out = Some(v),
-            _ => panic!("JoinHandle polled after completion"),
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            let stage = Self::stage(h);
+            let out = dst as *mut Option<Result<F::Output, JoinError>>;
+            // Anything but `Finished` (the output was already read) leaves
+            // `out` empty; `JoinHandle::poll` never asks twice.
+            if let Stage::Finished(v) = std::mem::replace(stage, Stage::Consumed) {
+                *out = Some(v);
+            }
         }
     }
 
     unsafe fn drop_stage(h: TaskRef) {
-        let stage = Self::stage(h);
-        let _ = catch_unwind(AssertUnwindSafe(|| *stage = Stage::Consumed));
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            let stage = Self::stage(h);
+            let _ = catch_unwind(AssertUnwindSafe(|| *stage = Stage::Consumed));
+        }
     }
 
     /// Allocate a task in the recycler and return its header.
@@ -199,99 +213,129 @@ impl<F: Future + 'static> TaskCell<F> {
 
 #[inline]
 pub(crate) unsafe fn ref_inc(h: TaskRef) {
-    let prev = (*h).state.fetch_add(REF_ONE, Relaxed);
-    if prev > (usize::MAX >> 1) {
-        std::process::abort();
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let prev = (*h).state.fetch_add(REF_ONE, Relaxed);
+        if prev > (usize::MAX >> 1) {
+            std::process::abort();
+        }
     }
 }
 
 #[inline]
 pub(crate) unsafe fn ref_dec(h: TaskRef) {
-    ref_dec_n(h, 1);
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        ref_dec_n(h, 1);
+    }
 }
 
 /// Drop `n` references in one atomic step.
 #[inline]
 unsafe fn ref_dec_n(h: TaskRef, n: usize) {
-    let prev = (*h).state.fetch_sub(n * REF_ONE, AcqRel);
-    debug_assert!(prev & REF_MASK >= n * REF_ONE);
-    if prev & REF_MASK == n * REF_ONE {
-        dealloc(h);
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let prev = (*h).state.fetch_sub(n * REF_ONE, AcqRel);
+        debug_assert!(prev & REF_MASK >= n * REF_ONE);
+        if prev & REF_MASK == n * REF_ONE {
+            dealloc(h);
+        }
     }
 }
 
 unsafe fn dealloc(h: TaskRef) {
-    let vtable = (*h).vtable;
-    (vtable.drop_stage)(h);
-    let owner = (*h).owner.load(Relaxed) as *const Shared;
-    ptr::drop_in_place(h as *mut Header);
-    crate::pool::deallocate(h as *mut u8, vtable.layout);
-    // Last: tell the owner this task is gone (it may then free itself).
-    crate::runtime::task_freed(owner);
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let vtable = (*h).vtable;
+        (vtable.drop_stage)(h);
+        let owner = (*h).owner.load(Relaxed) as *const Shared;
+        ptr::drop_in_place(h as *mut Header);
+        crate::pool::deallocate(h as *mut u8, vtable.layout);
+        // Last: tell the owner this task is gone (it may then free itself).
+        crate::runtime::task_freed(owner);
+    }
 }
 
 /// Wake whoever awaits the task's `JoinHandle`.
 #[inline]
 unsafe fn wake_join(h: TaskRef) {
-    if (*h).remote_join {
-        (*h).join_waker.wake();
-    } else if let Some(w) = (*(*h).local_join_waker.get()).take() {
-        w.wake();
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        if (*h).remote_join {
+            (*h).join_waker.wake();
+        } else if let Some(w) = (*(*h).local_join_waker.get()).take() {
+            w.wake();
+        }
     }
 }
 
 /// Mark the task notified and schedule it, unless it already is.
 #[inline]
 pub(crate) unsafe fn wake_by_ref(h: TaskRef) {
-    let state = &(*h).state;
-    let mut cur = state.load(Acquire);
-    loop {
-        if cur & (NOTIFIED | COMPLETE | CANCELLED) != 0 {
-            return;
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let state = &(*h).state;
+        let mut cur = state.load(Acquire);
+        loop {
+            if cur & (NOTIFIED | COMPLETE | CANCELLED) != 0 {
+                return;
+            }
+            // Take a reference for the queue entry in the same step.
+            match state.compare_exchange_weak(cur, (cur | NOTIFIED) + REF_ONE, AcqRel, Acquire) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
-        // Take a reference for the queue entry in the same step.
-        match state.compare_exchange_weak(cur, (cur | NOTIFIED) + REF_ONE, AcqRel, Acquire) {
-            Ok(_) => break,
-            Err(actual) => cur = actual,
-        }
+        crate::runtime::schedule(h);
     }
-    crate::runtime::schedule(h);
 }
 
 static WAKER_VTABLE: RawWakerVTable =
     RawWakerVTable::new(waker_clone, waker_wake, waker_wake_by_ref, waker_drop);
 
 unsafe fn waker_clone(p: *const ()) -> RawWaker {
-    ref_inc(p as TaskRef);
-    RawWaker::new(p, &WAKER_VTABLE)
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        ref_inc(p as TaskRef);
+        RawWaker::new(p, &WAKER_VTABLE)
+    }
 }
 
 /// Wake by value: the waker's reference becomes the run queue entry's, so
 /// the common case is one atomic step instead of two.
 unsafe fn waker_wake(p: *const ()) {
-    let h = p as TaskRef;
-    let state = &(*h).state;
-    let mut cur = state.load(Acquire);
-    loop {
-        if cur & (NOTIFIED | COMPLETE | CANCELLED) != 0 {
-            // Nothing to queue: just let go of the waker's reference.
-            ref_dec(h);
-            return;
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let h = p as TaskRef;
+        let state = &(*h).state;
+        let mut cur = state.load(Acquire);
+        loop {
+            if cur & (NOTIFIED | COMPLETE | CANCELLED) != 0 {
+                // Nothing to queue: just let go of the waker's reference.
+                ref_dec(h);
+                return;
+            }
+            match state.compare_exchange_weak(cur, cur | NOTIFIED, AcqRel, Acquire) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
-        match state.compare_exchange_weak(cur, cur | NOTIFIED, AcqRel, Acquire) {
-            Ok(_) => break,
-            Err(actual) => cur = actual,
-        }
+        crate::runtime::schedule(h);
     }
-    crate::runtime::schedule(h);
 }
 
 unsafe fn waker_wake_by_ref(p: *const ()) {
-    wake_by_ref(p as TaskRef);
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        wake_by_ref(p as TaskRef);
+    }
 }
 
 unsafe fn waker_drop(p: *const ()) {
-    ref_dec(p as TaskRef);
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        ref_dec(p as TaskRef);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -324,6 +368,7 @@ where
         JoinHandle {
             raw: h,
             taken: false,
+            rejected: "",
             _p: PhantomData,
         },
     )
@@ -332,36 +377,39 @@ where
 /// Poll a task taken off a run queue. Consumes the queue's reference.
 /// Must run on the owner thread with the owner's context installed.
 pub(crate) unsafe fn run(h: TaskRef, bind: impl FnOnce(TaskRef)) {
-    // BOUND is only ever set on this thread, so a plain load sees it.
-    if (*h).state.load(Relaxed) & BOUND != 0 {
-        return run_bound(h);
-    }
-    let state = (*h).state.fetch_and(!NOTIFIED, AcqRel);
-    if state & COMPLETE != 0 {
-        ref_dec(h);
-        return;
-    }
-    (*h).state.fetch_or(BOUND, Relaxed);
-    bind(h);
-    if state & CANCELLED != 0 {
-        ((*h).vtable.cancel)(h);
-        complete(h);
-        // The queue's reference and the task list's, together.
-        ref_dec_n(h, 2);
-        return;
-    }
-    (*h).running.set(true);
-    let done = ((*h).vtable.poll)(h);
-    (*h).running.set(false);
-    if done {
-        complete(h);
-        ref_dec_n(h, 2);
-    } else if (*h).state.load(Acquire) & CANCELLED != 0 {
-        ((*h).vtable.cancel)(h);
-        complete(h);
-        ref_dec_n(h, 2);
-    } else {
-        ref_dec(h);
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        // BOUND is only ever set on this thread, so a plain load sees it.
+        if (*h).state.load(Relaxed) & BOUND != 0 {
+            return run_bound(h);
+        }
+        let state = (*h).state.fetch_and(!NOTIFIED, AcqRel);
+        if state & COMPLETE != 0 {
+            ref_dec(h);
+            return;
+        }
+        (*h).state.fetch_or(BOUND, Relaxed);
+        bind(h);
+        if state & CANCELLED != 0 {
+            ((*h).vtable.cancel)(h);
+            complete(h);
+            // The queue's reference and the task list's, together.
+            ref_dec_n(h, 2);
+            return;
+        }
+        (*h).running.set(true);
+        let done = ((*h).vtable.poll)(h);
+        (*h).running.set(false);
+        if done {
+            complete(h);
+            ref_dec_n(h, 2);
+        } else if (*h).state.load(Acquire) & CANCELLED != 0 {
+            ((*h).vtable.cancel)(h);
+            complete(h);
+            ref_dec_n(h, 2);
+        } else {
+            ref_dec(h);
+        }
     }
 }
 
@@ -371,29 +419,32 @@ pub(crate) unsafe fn run(h: TaskRef, bind: impl FnOnce(TaskRef)) {
 /// one atomic operation per poll instead of two.
 #[inline]
 unsafe fn run_bound(h: TaskRef) {
-    let state = (*h).state.fetch_sub(NOTIFIED + REF_ONE, AcqRel);
-    debug_assert!(state & NOTIFIED != 0);
-    if state & COMPLETE != 0 {
-        // The task list let go already; ours may have been the last one.
-        if state & REF_MASK == REF_ONE {
-            dealloc(h);
-        }
-        return;
-    }
-    if state & CANCELLED == 0 {
-        (*h).running.set(true);
-        let done = ((*h).vtable.poll)(h);
-        (*h).running.set(false);
-        if done {
-            complete_and_release(h);
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let state = (*h).state.fetch_sub(NOTIFIED + REF_ONE, AcqRel);
+        debug_assert!(state & NOTIFIED != 0);
+        if state & COMPLETE != 0 {
+            // The task list let go already; ours may have been the last one.
+            if state & REF_MASK == REF_ONE {
+                dealloc(h);
+            }
             return;
         }
-        if (*h).state.load(Acquire) & CANCELLED == 0 {
-            return;
+        if state & CANCELLED == 0 {
+            (*h).running.set(true);
+            let done = ((*h).vtable.poll)(h);
+            (*h).running.set(false);
+            if done {
+                complete_and_release(h);
+                return;
+            }
+            if (*h).state.load(Acquire) & CANCELLED == 0 {
+                return;
+            }
         }
+        ((*h).vtable.cancel)(h);
+        complete_and_release(h);
     }
-    ((*h).vtable.cancel)(h);
-    complete_and_release(h);
 }
 
 /// `complete` followed by dropping the task list's reference. When a
@@ -402,65 +453,77 @@ unsafe fn run_bound(h: TaskRef) {
 /// dropped in one atomic step.
 #[inline]
 unsafe fn complete_and_release(h: TaskRef) {
-    // Only this thread clears JOIN_INTEREST of a task joined locally.
-    if !(*h).remote_join && (*h).state.load(Relaxed) & JOIN_INTEREST != 0 {
-        // COMPLETE is clear, so adding it sets it.
-        let prev = (*h).state.fetch_add(COMPLETE.wrapping_sub(REF_ONE), AcqRel);
-        debug_assert!(prev & COMPLETE == 0 && prev & REF_MASK >= 2 * REF_ONE);
-        wake_join(h);
-        crate::runtime::unlink_owned(h);
-        return;
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        // Only this thread clears JOIN_INTEREST of a task joined locally.
+        if !(*h).remote_join && (*h).state.load(Relaxed) & JOIN_INTEREST != 0 {
+            // COMPLETE is clear, so adding it sets it.
+            let prev = (*h).state.fetch_add(COMPLETE.wrapping_sub(REF_ONE), AcqRel);
+            debug_assert!(prev & COMPLETE == 0 && prev & REF_MASK >= 2 * REF_ONE);
+            wake_join(h);
+            crate::runtime::unlink_owned(h);
+            return;
+        }
+        complete(h);
+        ref_dec(h);
     }
-    complete(h);
-    ref_dec(h);
 }
 
 /// Publish the stored output and unlink the task from its owner's list.
 /// The caller then drops the task-list reference.
 unsafe fn complete(h: TaskRef) {
-    let prev = (*h).state.fetch_or(COMPLETE, AcqRel);
-    debug_assert!(prev & COMPLETE == 0);
-    if prev & JOIN_INTEREST == 0 {
-        ((*h).vtable.drop_stage)(h);
-    } else {
-        wake_join(h);
-    }
-    crate::runtime::unlink_owned(h);
-}
-
-/// Cancel a task during core shutdown. The caller has unlinked it.
-pub(crate) unsafe fn shutdown(h: TaskRef) {
-    if (*h).state.load(Acquire) & COMPLETE == 0 {
-        ((*h).vtable.cancel)(h);
-        let prev = (*h).state.fetch_or(COMPLETE | CANCELLED, AcqRel);
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let prev = (*h).state.fetch_or(COMPLETE, AcqRel);
+        debug_assert!(prev & COMPLETE == 0);
         if prev & JOIN_INTEREST == 0 {
             ((*h).vtable.drop_stage)(h);
         } else {
             wake_join(h);
         }
+        crate::runtime::unlink_owned(h);
     }
-    ref_dec(h);
+}
+
+/// Cancel a task during core shutdown. The caller has unlinked it.
+pub(crate) unsafe fn shutdown(h: TaskRef) {
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        if (*h).state.load(Acquire) & COMPLETE == 0 {
+            ((*h).vtable.cancel)(h);
+            let prev = (*h).state.fetch_or(COMPLETE | CANCELLED, AcqRel);
+            if prev & JOIN_INTEREST == 0 {
+                ((*h).vtable.drop_stage)(h);
+            } else {
+                wake_join(h);
+            }
+        }
+        ref_dec(h);
+    }
 }
 
 /// A scheduled task could not be queued because its core has shut down.
 /// Consumes the queue reference.
 pub(crate) unsafe fn reject(h: TaskRef) {
-    if (*h).state.load(Acquire) & BOUND != 0 {
-        // The core already cancelled it during shutdown.
-        ref_dec(h);
-        return;
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        if (*h).state.load(Acquire) & BOUND != 0 {
+            // The core already cancelled it during shutdown.
+            ref_dec(h);
+            return;
+        }
+        // A task sent with `spawn_on` that never reached its core. Its future is
+        // `Send`, so it is safe to drop it here.
+        ((*h).vtable.cancel)(h);
+        let prev = (*h).state.fetch_or(COMPLETE | CANCELLED | BOUND, AcqRel);
+        if prev & JOIN_INTEREST == 0 {
+            ((*h).vtable.drop_stage)(h);
+        } else {
+            wake_join(h);
+        }
+        // The task-list reference it never got to use, and the queue's.
+        ref_dec_n(h, 2);
     }
-    // A task sent with `spawn_on` that never reached its core. Its future is
-    // `Send`, so it is safe to drop it here.
-    ((*h).vtable.cancel)(h);
-    let prev = (*h).state.fetch_or(COMPLETE | CANCELLED | BOUND, AcqRel);
-    if prev & JOIN_INTEREST == 0 {
-        ((*h).vtable.drop_stage)(h);
-    } else {
-        wake_join(h);
-    }
-    // The task-list reference it never got to use, and the queue's.
-    ref_dec_n(h, 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -468,11 +531,15 @@ pub(crate) unsafe fn reject(h: TaskRef) {
 // ---------------------------------------------------------------------------
 
 /// Why a task did not produce its output.
+#[non_exhaustive]
 pub enum JoinError {
     /// The task was aborted, or its runtime shut down first.
     Cancelled,
     /// The task panicked. The payload is kept so it can be resumed.
     Panic(Box<dyn Any + Send + 'static>),
+    /// The task was never started: it was spawned outside a kinetio
+    /// runtime, or onto a core that does not exist. The text says which.
+    Rejected(&'static str),
 }
 
 impl JoinError {
@@ -492,6 +559,7 @@ impl JoinError {
         match self {
             JoinError::Panic(p) => p,
             JoinError::Cancelled => Box::new("task was cancelled"),
+            JoinError::Rejected(why) => Box::new(why),
         }
     }
 }
@@ -501,6 +569,7 @@ impl fmt::Debug for JoinError {
         match self {
             JoinError::Cancelled => f.write_str("JoinError::Cancelled"),
             JoinError::Panic(_) => f.write_str("JoinError::Panic(..)"),
+            JoinError::Rejected(why) => write!(f, "JoinError::Rejected({why:?})"),
         }
     }
 }
@@ -510,6 +579,7 @@ impl fmt::Display for JoinError {
         match self {
             JoinError::Cancelled => f.write_str("task was cancelled"),
             JoinError::Panic(_) => f.write_str("task panicked"),
+            JoinError::Rejected(why) => write!(f, "task was not started: {why}"),
         }
     }
 }
@@ -522,19 +592,36 @@ impl std::error::Error for JoinError {}
 /// on the core that spawned the task (it is not `Send`), which lets local
 /// joins skip atomic waker exchange entirely.
 pub struct JoinHandle<T> {
+    /// Null for a task that was never started (see [`JoinHandle::rejected`]).
     raw: TaskRef,
     /// The output was already moved out.
     taken: bool,
+    /// Why the task was not started, for a null `raw`.
+    rejected: &'static str,
     _p: PhantomData<(T, *const ())>,
 }
 
 impl<T> Unpin for JoinHandle<T> {}
 
 impl<T> JoinHandle<T> {
+    /// A handle for a task that could not be started: awaiting it yields
+    /// [`JoinError::Rejected`] with `why`.
+    pub(crate) fn rejected(why: &'static str) -> JoinHandle<T> {
+        JoinHandle {
+            raw: ptr::null(),
+            taken: false,
+            rejected: why,
+            _p: PhantomData,
+        }
+    }
+
     /// Request cancellation. The future is dropped on its own core the next
     /// time that core runs, and awaiting the handle yields `JoinError::Cancelled`.
     pub fn abort(&self) {
         let h = self.raw;
+        if h.is_null() {
+            return;
+        }
         // SAFETY: the handle holds a reference, so the task memory is alive.
         unsafe {
             let state = &(*h).state;
@@ -563,6 +650,9 @@ impl<T> JoinHandle<T> {
 
     /// Whether the task has finished (with output, panic or cancellation).
     pub fn is_finished(&self) -> bool {
+        if self.raw.is_null() {
+            return true;
+        }
         // SAFETY: the handle holds a reference, so the task memory is alive.
         unsafe { (*self.raw).state.load(Acquire) & COMPLETE != 0 }
     }
@@ -573,6 +663,14 @@ impl<T> Future for JoinHandle<T> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let h = self.raw;
+        if self.taken {
+            // Polled again after it finished: there is nothing more to give.
+            return Poll::Pending;
+        }
+        if h.is_null() {
+            self.taken = true;
+            return Poll::Ready(Err(JoinError::Rejected(self.rejected)));
+        }
         // SAFETY: the handle holds a reference, so the task is alive. `local_join_waker` is
         // touched only on the owner thread, which is this one for a local task (`JoinHandle` is
         // `!Send`), and `read_output` writes an `Option<Result<T, JoinError>>`, the type of
@@ -597,7 +695,12 @@ impl<T> Future for JoinHandle<T> {
             let mut out: Option<Result<T, JoinError>> = None;
             ((*h).vtable.read_output)(h, &mut out as *mut _ as *mut ());
             self.taken = true;
-            Poll::Ready(out.unwrap())
+            match out {
+                Some(out) => Poll::Ready(out),
+                // `read_output` always fills `out` for a finished task that
+                // was not read before, which `taken` guarantees.
+                None => Poll::Pending,
+            }
         }
     }
 }
@@ -605,6 +708,9 @@ impl<T> Future for JoinHandle<T> {
 impl<T> Drop for JoinHandle<T> {
     fn drop(&mut self) {
         let h = self.raw;
+        if h.is_null() {
+            return;
+        }
         // SAFETY: the handle's reference keeps the task alive until the `ref_dec` or `dealloc`
         // below, which consume it.
         unsafe {
@@ -660,15 +766,18 @@ impl LocalQueue {
 
     #[inline]
     pub(crate) unsafe fn push(&self, h: TaskRef) {
-        *(*h).queue_next.get() = ptr::null();
-        let tail = self.tail.get();
-        if tail.is_null() {
-            self.head.set(h);
-        } else {
-            *(*tail).queue_next.get() = h;
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            *(*h).queue_next.get() = ptr::null();
+            let tail = self.tail.get();
+            if tail.is_null() {
+                self.head.set(h);
+            } else {
+                *(*tail).queue_next.get() = h;
+            }
+            self.tail.set(h);
+            self.len.set(self.len.get() + 1);
         }
-        self.tail.set(h);
-        self.len.set(self.len.get() + 1);
     }
 
     #[inline]
@@ -719,18 +828,21 @@ impl RemoteQueue {
 
     /// Push a task. Returns false if the queue is closed.
     pub(crate) unsafe fn push(&self, h: TaskRef) -> bool {
-        let mut cur = self.head.load(Relaxed);
-        loop {
-            if std::ptr::eq(cur, CLOSED) {
-                return false;
-            }
-            *(*h).queue_next.get() = cur;
-            match self
-                .head
-                .compare_exchange_weak(cur, h as *mut Header, Release, Relaxed)
-            {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            let mut cur = self.head.load(Relaxed);
+            loop {
+                if std::ptr::eq(cur, CLOSED) {
+                    return false;
+                }
+                *(*h).queue_next.get() = cur;
+                match self
+                    .head
+                    .compare_exchange_weak(cur, h as *mut Header, Release, Relaxed)
+                {
+                    Ok(_) => return true,
+                    Err(actual) => cur = actual,
+                }
             }
         }
     }
@@ -743,41 +855,50 @@ impl RemoteQueue {
 
     /// Move everything into `local` in arrival order.
     pub(crate) unsafe fn drain_into(&self, local: &LocalQueue) -> usize {
-        if self.head.load(Relaxed).is_null() {
-            return 0;
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            if self.head.load(Relaxed).is_null() {
+                return 0;
+            }
+            let top = self.head.swap(ptr::null_mut(), Acquire) as TaskRef;
+            self.splice(top, local)
         }
-        let top = self.head.swap(ptr::null_mut(), Acquire) as TaskRef;
-        self.splice(top, local)
     }
 
     /// Close the queue and move what was in it into `local`.
     pub(crate) unsafe fn close_into(&self, local: &LocalQueue) -> usize {
-        let top = self.head.swap(CLOSED as *mut Header, Acquire) as TaskRef;
-        if top == CLOSED {
-            return 0;
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            let top = self.head.swap(CLOSED as *mut Header, Acquire) as TaskRef;
+            if top == CLOSED {
+                return 0;
+            }
+            self.splice(top, local)
         }
-        self.splice(top, local)
     }
 
     unsafe fn splice(&self, top: TaskRef, local: &LocalQueue) -> usize {
-        // Reverse the LIFO chain.
-        let mut prev: TaskRef = ptr::null();
-        let mut cur = top;
-        let mut n = 0;
-        while !cur.is_null() {
-            let next = *(*cur).queue_next.get();
-            *(*cur).queue_next.get() = prev;
-            prev = cur;
-            cur = next;
-            n += 1;
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            // Reverse the LIFO chain.
+            let mut prev: TaskRef = ptr::null();
+            let mut cur = top;
+            let mut n = 0;
+            while !cur.is_null() {
+                let next = *(*cur).queue_next.get();
+                *(*cur).queue_next.get() = prev;
+                prev = cur;
+                cur = next;
+                n += 1;
+            }
+            let mut cur = prev;
+            while !cur.is_null() {
+                let next = *(*cur).queue_next.get();
+                local.push(cur);
+                cur = next;
+            }
+            n
         }
-        let mut cur = prev;
-        while !cur.is_null() {
-            let next = *(*cur).queue_next.get();
-            local.push(cur);
-            cur = next;
-        }
-        n
     }
 }
 
@@ -822,19 +943,22 @@ impl Injector {
     /// Queue a task. Returns false once every core has shut down; the caller
     /// then keeps the task itself.
     pub(crate) unsafe fn push(&self, h: TaskRef) -> bool {
-        *(*h).queue_next.get() = ptr::null();
-        let mut q = self.lock();
-        if q.active == 0 {
-            return false;
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            *(*h).queue_next.get() = ptr::null();
+            let mut q = self.lock();
+            if q.active == 0 {
+                return false;
+            }
+            if q.tail.is_null() {
+                q.head = h;
+            } else {
+                *(*q.tail).queue_next.get() = h;
+            }
+            q.tail = h;
+            self.len.fetch_add(1, Release);
+            true
         }
-        if q.tail.is_null() {
-            q.head = h;
-        } else {
-            *(*q.tail).queue_next.get() = h;
-        }
-        q.tail = h;
-        self.len.fetch_add(1, Release);
-        true
     }
 
     #[inline]
@@ -907,30 +1031,36 @@ impl OwnedList {
     }
 
     pub(crate) unsafe fn push(&self, h: TaskRef) {
-        let head = self.head.get();
-        (*h).owned_prev.set(ptr::null());
-        (*h).owned_next.set(head);
-        if !head.is_null() {
-            (*head).owned_prev.set(h);
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            let head = self.head.get();
+            (*h).owned_prev.set(ptr::null());
+            (*h).owned_next.set(head);
+            if !head.is_null() {
+                (*head).owned_prev.set(h);
+            }
+            self.head.set(h);
+            self.len.set(self.len.get() + 1);
         }
-        self.head.set(h);
-        self.len.set(self.len.get() + 1);
     }
 
     pub(crate) unsafe fn remove(&self, h: TaskRef) {
-        let prev = (*h).owned_prev.get();
-        let next = (*h).owned_next.get();
-        if prev.is_null() {
-            self.head.set(next);
-        } else {
-            (*prev).owned_next.set(next);
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            let prev = (*h).owned_prev.get();
+            let next = (*h).owned_next.get();
+            if prev.is_null() {
+                self.head.set(next);
+            } else {
+                (*prev).owned_next.set(next);
+            }
+            if !next.is_null() {
+                (*next).owned_prev.set(prev);
+            }
+            (*h).owned_prev.set(ptr::null());
+            (*h).owned_next.set(ptr::null());
+            self.len.set(self.len.get() - 1);
         }
-        if !next.is_null() {
-            (*next).owned_prev.set(prev);
-        }
-        (*h).owned_prev.set(ptr::null());
-        (*h).owned_next.set(ptr::null());
-        self.len.set(self.len.get() - 1);
     }
 
     pub(crate) fn pop(&self) -> Option<TaskRef> {

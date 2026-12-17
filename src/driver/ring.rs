@@ -67,88 +67,91 @@ impl Ring {
     /// `fd` must be an io_uring fd and `p` the parameters `io_uring_setup`
     /// returned for it; the ring takes ownership of `fd`.
     unsafe fn map(fd: i32, p: io_uring_params) -> io::Result<Ring> {
-        let fail = |e| {
-            sys::close(fd);
-            e
-        };
-        if p.features & IORING_FEAT_EXT_ARG == 0 {
-            sys::close(fd);
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "kinetio needs io_uring with IORING_FEAT_EXT_ARG (Linux 5.11 or newer)",
-            ));
-        }
-        let sq_len = p.sq_off.array as usize + p.sq_entries as usize * 4;
-        let cq_len =
-            p.cq_off.cqes as usize + p.cq_entries as usize * std::mem::size_of::<io_uring_cqe>();
-        let single = p.features & IORING_FEAT_SINGLE_MMAP != 0;
-        let (sq_len, cq_len) = if single {
-            (sq_len.max(cq_len), sq_len.max(cq_len))
-        } else {
-            (sq_len, cq_len)
-        };
-        let rw = sys::PROT_READ | sys::PROT_WRITE;
-        let flags = sys::MAP_SHARED | sys::MAP_POPULATE;
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            let fail = |e| {
+                sys::close(fd);
+                e
+            };
+            if p.features & IORING_FEAT_EXT_ARG == 0 {
+                sys::close(fd);
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "kinetio needs io_uring with IORING_FEAT_EXT_ARG (Linux 5.11 or newer)",
+                ));
+            }
+            let sq_len = p.sq_off.array as usize + p.sq_entries as usize * 4;
+            let cq_len = p.cq_off.cqes as usize
+                + p.cq_entries as usize * std::mem::size_of::<io_uring_cqe>();
+            let single = p.features & IORING_FEAT_SINGLE_MMAP != 0;
+            let (sq_len, cq_len) = if single {
+                (sq_len.max(cq_len), sq_len.max(cq_len))
+            } else {
+                (sq_len, cq_len)
+            };
+            let rw = sys::PROT_READ | sys::PROT_WRITE;
+            let flags = sys::MAP_SHARED | sys::MAP_POPULATE;
 
-        let sq_ptr = sys::mmap(sq_len, rw, flags, fd, IORING_OFF_SQ_RING).map_err(fail)?;
-        let cq_ptr = if single {
-            sq_ptr
-        } else {
-            match sys::mmap(cq_len, rw, flags, fd, IORING_OFF_CQ_RING) {
+            let sq_ptr = sys::mmap(sq_len, rw, flags, fd, IORING_OFF_SQ_RING).map_err(fail)?;
+            let cq_ptr = if single {
+                sq_ptr
+            } else {
+                match sys::mmap(cq_len, rw, flags, fd, IORING_OFF_CQ_RING) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        sys::munmap(sq_ptr, sq_len);
+                        return Err(fail(e));
+                    }
+                }
+            };
+            let sqe_len = p.sq_entries as usize * std::mem::size_of::<io_uring_sqe>();
+            let sqes = match sys::mmap(sqe_len, rw, flags, fd, IORING_OFF_SQES) {
                 Ok(p) => p,
                 Err(e) => {
                     sys::munmap(sq_ptr, sq_len);
+                    if !single {
+                        sys::munmap(cq_ptr, cq_len);
+                    }
                     return Err(fail(e));
                 }
-            }
-        };
-        let sqe_len = p.sq_entries as usize * std::mem::size_of::<io_uring_sqe>();
-        let sqes = match sys::mmap(sqe_len, rw, flags, fd, IORING_OFF_SQES) {
-            Ok(p) => p,
-            Err(e) => {
-                sys::munmap(sq_ptr, sq_len);
-                if !single {
-                    sys::munmap(cq_ptr, cq_len);
-                }
-                return Err(fail(e));
-            }
-        };
+            };
 
-        let at = |base: *mut u8, off: u32| base.add(off as usize);
-        let sq_mask = *(at(sq_ptr, p.sq_off.ring_mask) as *const u32);
-        let cq_mask = *(at(cq_ptr, p.cq_off.ring_mask) as *const u32);
+            let at = |base: *mut u8, off: u32| base.add(off as usize);
+            let sq_mask = *(at(sq_ptr, p.sq_off.ring_mask) as *const u32);
+            let cq_mask = *(at(cq_ptr, p.cq_off.ring_mask) as *const u32);
 
-        // Identity-map the indirection array once; we always fill SQEs in order.
-        let array = at(sq_ptr, p.sq_off.array) as *mut u32;
-        for i in 0..p.sq_entries {
-            *array.add(i as usize) = i;
+            // Identity-map the indirection array once; we always fill SQEs in order.
+            let array = at(sq_ptr, p.sq_off.array) as *mut u32;
+            for i in 0..p.sq_entries {
+                *array.add(i as usize) = i;
+            }
+
+            let sq_ktail = at(sq_ptr, p.sq_off.tail) as *const AtomicU32;
+            let mut ring = Ring {
+                fd,
+                enter_fd: fd,
+                enter_flags: 0,
+                setup_flags: p.flags,
+                sq_khead: at(sq_ptr, p.sq_off.head) as *const AtomicU32,
+                sq_ktail,
+                sq_kflags: at(sq_ptr, p.sq_off.flags) as *const AtomicU32,
+                sq_mask,
+                sq_entries: p.sq_entries,
+                sqes: sqes as *mut io_uring_sqe,
+                sq_tail: (*sq_ktail).load(Relaxed),
+                cq_khead: at(cq_ptr, p.cq_off.head) as *const AtomicU32,
+                cq_ktail: at(cq_ptr, p.cq_off.tail) as *const AtomicU32,
+                cq_mask,
+                cqes: at(cq_ptr, p.cq_off.cqes) as *const io_uring_cqe,
+                maps: [
+                    (sq_ptr, sq_len),
+                    (if single { ptr::null_mut() } else { cq_ptr }, cq_len),
+                    (sqes, sqe_len),
+                ],
+            };
+            ring.register_ring_fd();
+            Ok(ring)
         }
-
-        let sq_ktail = at(sq_ptr, p.sq_off.tail) as *const AtomicU32;
-        let mut ring = Ring {
-            fd,
-            enter_fd: fd,
-            enter_flags: 0,
-            setup_flags: p.flags,
-            sq_khead: at(sq_ptr, p.sq_off.head) as *const AtomicU32,
-            sq_ktail,
-            sq_kflags: at(sq_ptr, p.sq_off.flags) as *const AtomicU32,
-            sq_mask,
-            sq_entries: p.sq_entries,
-            sqes: sqes as *mut io_uring_sqe,
-            sq_tail: (*sq_ktail).load(Relaxed),
-            cq_khead: at(cq_ptr, p.cq_off.head) as *const AtomicU32,
-            cq_ktail: at(cq_ptr, p.cq_off.tail) as *const AtomicU32,
-            cq_mask,
-            cqes: at(cq_ptr, p.cq_off.cqes) as *const io_uring_cqe,
-            maps: [
-                (sq_ptr, sq_len),
-                (if single { ptr::null_mut() } else { cq_ptr }, cq_len),
-                (sqes, sqe_len),
-            ],
-        };
-        ring.register_ring_fd();
-        Ok(ring)
     }
 
     /// Register the ring fd with itself so each `io_uring_enter` skips the
@@ -340,13 +343,16 @@ impl Ring {
     /// # Safety
     /// The memory each iovec describes must stay valid until the ring closes.
     pub(crate) unsafe fn register_buffers(&self, iovecs: &[iovec]) -> io::Result<()> {
-        register(
-            self.fd,
-            IORING_REGISTER_BUFFERS,
-            iovecs.as_ptr() as *const u8,
-            iovecs.len() as u32,
-        )
-        .map(|_| ())
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            register(
+                self.fd,
+                IORING_REGISTER_BUFFERS,
+                iovecs.as_ptr() as *const u8,
+                iovecs.len() as u32,
+            )
+            .map(|_| ())
+        }
     }
 
     /// Register a provided-buffer ring (Linux 5.19+).
@@ -361,20 +367,23 @@ impl Ring {
         bgid: u16,
         flags: u16,
     ) -> io::Result<()> {
-        let reg = io_uring_buf_reg {
-            ring_addr: addr as u64,
-            ring_entries: entries,
-            bgid,
-            flags,
-            resv: [0; 3],
-        };
-        register(
-            self.fd,
-            IORING_REGISTER_PBUF_RING,
-            &reg as *const _ as *const u8,
-            1,
-        )
-        .map(|_| ())
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            let reg = io_uring_buf_reg {
+                ring_addr: addr as u64,
+                ring_entries: entries,
+                bgid,
+                flags,
+                resv: [0; 3],
+            };
+            register(
+                self.fd,
+                IORING_REGISTER_PBUF_RING,
+                &reg as *const _ as *const u8,
+                1,
+            )
+            .map(|_| ())
+        }
     }
 }
 
@@ -396,8 +405,19 @@ impl Drop for Ring {
 mod tests {
     use super::*;
 
-    fn run(cancel_reap_first: bool) -> Vec<(u64, i32)> {
-        let mut ring = Ring::new(64).unwrap();
+    fn run(cancel_reap_first: bool) -> Option<Vec<(u64, i32)>> {
+        // Without io_uring (an old kernel, seccomp, or qemu user mode) there
+        // is nothing to test.
+        let mut ring = match Ring::new(64) {
+            Ok(r) => r,
+            Err(e)
+                if e.raw_os_error() == Some(sys::ENOSYS)
+                    || e.raw_os_error() == Some(sys::EPERM) =>
+            {
+                return None
+            }
+            Err(e) => panic!("{e}"),
+        };
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         use std::os::fd::AsRawFd;
@@ -435,7 +455,7 @@ mod tests {
                 .unwrap();
             ring.reap(|q| seen.push((q.user_data, q.res)));
         }
-        seen
+        Some(seen)
     }
 
     /// A cancelled accept must not hold up the next accept on the same
@@ -443,7 +463,7 @@ mod tests {
     #[test]
     fn accept_after_cancel() {
         for reap_first in [true, false] {
-            let seen = run(reap_first);
+            let Some(seen) = run(reap_first) else { return };
             assert!(
                 seen.iter().any(|&(ud, res)| ud == 2 && res >= 0),
                 "reap_first={reap_first}: {seen:?}"

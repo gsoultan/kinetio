@@ -125,8 +125,8 @@ mod tests {
         let mut all: Vec<usize> = numa_nodes().into_iter().flat_map(|n| n.cpus).collect();
         all.sort_unstable();
         assert_eq!(all, cpus());
-        // macOS does not say which CPU a thread runs on.
-        #[cfg(not(target_os = "macos"))]
+        // macOS and FreeBSD do not say which CPU a thread runs on.
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
         assert!(current_cpu().is_ok());
     }
 }

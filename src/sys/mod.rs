@@ -26,10 +26,10 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "macos")]
-pub use macos::*;
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+mod bsd;
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+pub use bsd::*;
 
 #[cfg(windows)]
 mod windows;
@@ -38,8 +38,13 @@ pub use windows::*;
 
 pub mod uring;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-compile_error!("kinetio supports Linux, macOS and Windows");
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+)))]
+compile_error!("kinetio supports Linux, macOS, FreeBSD and Windows");
 
 /// The standard trait for "has a raw socket": `AsRawFd` on Unix,
 /// `AsRawSocket` on Windows. `io::PollStream` takes either.

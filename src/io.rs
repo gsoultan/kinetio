@@ -128,7 +128,7 @@ impl<S: AsRawSource> PollStream<S> {
                         // instead of paying for a recv that returns EAGAIN.
                         self.drained = r > 0
                             && (r as usize) < dst.len()
-                            && crate::runtime::with_driver(|d| d.level_poll());
+                            && crate::runtime::try_with_driver(|d| d.level_poll()).unwrap_or(false);
                         return Poll::Ready(Ok(r as usize));
                     }
                     r if r == -(sys::EINTR as isize) => continue,
@@ -297,7 +297,7 @@ impl<S: AsRawSource> RingStream<S> {
             sending: None,
             sent: 0,
             spare: Vec::new(),
-            lazy: crate::runtime::with_driver(|d| d.is_uring()),
+            lazy: crate::runtime::try_with_driver(|d| d.is_uring()).unwrap_or(false),
             inner,
         })
     }
@@ -328,26 +328,26 @@ impl<S: AsRawSource> RingStream<S> {
         if dst.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if self.cur.is_none() {
-            match ready!(self.recv.poll_next(cx, sys::raw_source(&self.inner))) {
+        let buf = match self.cur.take() {
+            Some(buf) => buf,
+            None => match ready!(self.recv.poll_next(cx, sys::raw_source(&self.inner))) {
                 None => return Poll::Ready(Ok(0)),
                 Some(Err(e)) => return Poll::Ready(Err(e)),
                 Some(Ok(buf)) => {
-                    self.cur = Some(buf);
                     self.cur_off = 0;
+                    buf
                 }
-            }
-        }
-        let buf = self.cur.as_ref().unwrap();
-        let rest = &buf[self.cur_off..];
+            },
+        };
+        let rest = buf.get(self.cur_off..).unwrap_or_default();
         let n = rest.len().min(dst.len());
         // SAFETY: `rest` holds at least `n` initialised bytes, `dst` has room for `n`, and the
         // pool's memory never overlaps the caller's slice.
         unsafe { std::ptr::copy_nonoverlapping(rest.as_ptr(), dst.as_mut_ptr() as *mut u8, n) };
         self.cur_off += n;
-        if self.cur_off == buf.len() {
-            // Hand the pool its buffer back as soon as it is empty.
-            self.cur = None;
+        // Hand the pool its buffer back as soon as it is empty.
+        if self.cur_off < buf.len() {
+            self.cur = Some(buf);
         }
         Poll::Ready(Ok(n))
     }

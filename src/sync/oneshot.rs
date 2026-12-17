@@ -67,16 +67,19 @@ pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
 /// and `prev` the state the `fetch_or` that set it returned. The caller
 /// must not touch the block afterwards.
 unsafe fn release<T>(inner: NonNull<Inner<T>>, prev: usize, mine: usize) {
-    let other = (TX_GONE | RX_GONE) & !mine;
-    if prev & other == 0 {
-        return;
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let other = (TX_GONE | RX_GONE) & !mine;
+        if prev & other == 0 {
+            return;
+        }
+        let p = inner.as_ptr();
+        if prev & VALUE != 0 {
+            ptr::drop_in_place((*(*p).value.get()).as_mut_ptr());
+        }
+        ptr::drop_in_place(p);
+        crate::pool::deallocate(p as *mut u8, Layout::new::<Inner<T>>());
     }
-    let p = inner.as_ptr();
-    if prev & VALUE != 0 {
-        ptr::drop_in_place((*(*p).value.get()).as_mut_ptr());
-    }
-    ptr::drop_in_place(p);
-    crate::pool::deallocate(p as *mut u8, Layout::new::<Inner<T>>());
 }
 
 /// Sends the value. Can be moved to another thread.
