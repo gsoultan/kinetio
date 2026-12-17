@@ -195,6 +195,13 @@ buffer ring, same 4 MiB pool cut four ways (`POOL=count:size`):
 
 #### Packing small messages into one buffer
 
+> **Update:** io_uring no longer registers the ring with
+> `IOU_PBUF_RING_INC`. The kernel does not say where in a shared buffer a
+> receive landed, and inferring it from completion order corrupted data
+> when many connections received at once
+> (`tests/recv_integrity.rs`). On io_uring each receive now takes a whole
+> buffer; epoll still packs. The io_uring row below predates the change.
+
 A whole buffer per receive wastes most of it on small messages. The pool
 now packs receives: on io_uring 6.12+ the buffer ring is registered with
 `IOU_PBUF_RING_INC`, so the kernel keeps writing into the same buffer

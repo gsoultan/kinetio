@@ -178,11 +178,11 @@ fn dropping_streams_releases_everything() {
 #[test]
 fn small_messages_share_a_buffer() {
     use kinetio::DriverKind;
-    // With incremental buffers, many small receives fit in one buffer; a
-    // pool of 2 x 4 KiB then serves 100 held messages. Without them each
-    // message needs a buffer, so only run the check where it applies.
+    // The epoll driver packs small receives into one buffer; a pool of
+    // 2 x 4 KiB then serves 100 held messages. (io_uring gives each receive
+    // a whole buffer, so the check does not apply there.)
     let Ok(rt) = Builder::new()
-        .driver(DriverKind::IoUring)
+        .driver(DriverKind::Epoll)
         .buffer_ring(2, 4096)
         .build()
     else {

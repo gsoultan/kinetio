@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -56,7 +56,9 @@ where
 {
     fn run(&self) {
         // SAFETY: only the one pool thread that dequeued this job runs it, once.
-        let f = unsafe { (*self.func.get()).take() }.expect("blocking job ran twice");
+        let Some(f) = (unsafe { (*self.func.get()).take() }) else {
+            return;
+        };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         // SAFETY: the handle does not read `result` until `state` is `DONE`, which we set after
         // this write.
@@ -72,16 +74,24 @@ where
     T: Send,
 {
     fn poll_output(&self, cx: &mut Context<'_>) -> Poll<std::thread::Result<T>> {
-        if self.state.load(Acquire) != DONE {
-            self.waker.register(cx.waker());
-            if self.state.load(Acquire) != DONE {
-                return Poll::Pending;
+        match self.state.load(Acquire) {
+            DONE => {}
+            // Polled again after it returned the result: nothing more comes.
+            TAKEN => return Poll::Pending,
+            _ => {
+                self.waker.register(cx.waker());
+                if self.state.load(Acquire) != DONE {
+                    return Poll::Pending;
+                }
             }
         }
         self.state.store(TAKEN, Relaxed);
         // SAFETY: we saw `DONE` (Acquire), so the pool thread's write to `result` is visible
         // and finished; only this handle reads it.
-        Poll::Ready(unsafe { (*self.result.get()).take() }.expect("blocking result taken twice"))
+        match unsafe { (*self.result.get()).take() } {
+            Some(r) => Poll::Ready(r),
+            None => Poll::Pending,
+        }
     }
 }
 
@@ -108,19 +118,29 @@ fn pool() -> &'static Pool {
     })
 }
 
+/// Lock the pool's state. A job's panic is caught before it can poison the
+/// lock, but should it ever be poisoned the state is still consistent (every
+/// update is a single step), so carry on with it.
+fn lock(pool: &Pool) -> MutexGuard<'_, State> {
+    pool.state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn worker() {
     let pool = pool();
-    let mut st = pool.state.lock().unwrap();
+    let mut st = lock(pool);
     loop {
         if let Some(job) = st.queue.pop_front() {
             drop(st);
             job.run();
             drop(job);
-            st = pool.state.lock().unwrap();
+            st = lock(pool);
             continue;
         }
         st.idle += 1;
-        let (guard, timeout) = pool.cond.wait_timeout(st, KEEP_ALIVE).unwrap();
+        let (guard, timeout) = pool
+            .cond
+            .wait_timeout(st, KEEP_ALIVE)
+            .unwrap_or_else(PoisonError::into_inner);
         st = guard;
         st.idle -= 1;
         if timeout.timed_out() && st.queue.is_empty() {
@@ -150,9 +170,9 @@ where
     });
     let job: Arc<dyn Job> = cell.clone();
     let pool = pool();
-    let mut st = pool.state.lock().unwrap();
+    let mut st = lock(pool);
     st.queue.push_back(job);
-    if st.idle > st.queue.len() - 1 {
+    if st.idle >= st.queue.len() {
         drop(st);
         pool.cond.notify_one();
     } else if st.threads < MAX_THREADS {
@@ -162,7 +182,17 @@ where
             .name("kinetio-blocking".into())
             .spawn(worker);
         if spawned.is_err() {
-            pool.state.lock().unwrap().threads -= 1;
+            let mut st = lock(pool);
+            st.threads -= 1;
+            if st.threads == 0 {
+                // No thread could be started and none is running: nobody
+                // would ever take the job, so run it right here instead.
+                let job = st.queue.pop_back();
+                drop(st);
+                if let Some(job) = job {
+                    job.run();
+                }
+            }
         }
     }
     BlockingHandle { inner: cell }
