@@ -118,17 +118,20 @@ mod os {
 
     pub(super) fn destroy(_kqueue: i32) {}
 
-    /// Watch `fd` in both directions, edge-triggered. Fails for files that
-    /// cannot be watched for writing (regular files); the read filter,
-    /// which kqueue does accept for them, is taken off again.
+    /// Watch `fd` in both directions, edge-triggered. A descriptor that
+    /// cannot be watched for writing but can be read without an offset (a
+    /// kqueue, as `kinetio::signal` uses) is watched for reading only.
+    /// Fails for regular files: kqueue would call them readable whenever
+    /// the offset is short of the end, so they are not watched at all.
     pub(super) fn register(kq: i32, fd: i32) -> io::Result<()> {
         let flags = sys::EV_ADD | sys::EV_CLEAR;
-        let changes = [
-            kevent::new(fd as usize, sys::EVFILT_READ, flags, 0),
-            kevent::new(fd as usize, sys::EVFILT_WRITE, flags, 0),
-        ];
+        let read = kevent::new(fd as usize, sys::EVFILT_READ, flags, 0);
+        let changes = [read, kevent::new(fd as usize, sys::EVFILT_WRITE, flags, 0)];
         let r = sys::kevent_change(kq, &changes);
         if r.is_err() {
+            if !sys::is_seekable(fd) && sys::kevent_change(kq, &[read]).is_ok() {
+                return Ok(());
+            }
             let del = kevent::new(fd as usize, sys::EVFILT_READ, sys::EV_DELETE, 0);
             let _ = sys::kevent_change(kq, &[del]);
         }
