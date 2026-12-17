@@ -160,6 +160,10 @@ impl Signals {
                 std::future::poll_fn(|cx| std::future::Future::poll(Pin::new(&mut *op), cx)).await;
             self.wait = None;
             c.result()?;
+            // Let other tasks run before looking again: should a wait ever
+            // complete at once with nothing to take, this loop still cannot
+            // keep the core to itself. Signals are rare; this costs little.
+            crate::yield_now().await;
         }
     }
 }
