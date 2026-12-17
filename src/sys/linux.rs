@@ -70,9 +70,17 @@ mod nr {
     pub const EPOLL_CTL: usize = 233;
     pub const EPOLL_PWAIT: usize = 281;
     pub const EPOLL_PWAIT2: usize = 441;
+    pub const RT_SIGPROCMASK: usize = 14;
+    pub const SIGNALFD4: usize = 289;
 }
 
-#[cfg(target_arch = "aarch64")]
+// aarch64, riscv64 and loongarch64 all use the kernel's generic system call
+// table (asm-generic/unistd.h), so they share these numbers.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64"
+))]
 mod nr {
     pub const READ: usize = 63;
     pub const WRITE: usize = 64;
@@ -113,10 +121,17 @@ mod nr {
     pub const EPOLL_CTL: usize = 21;
     pub const EPOLL_PWAIT: usize = 22;
     pub const EPOLL_PWAIT2: usize = 441;
+    pub const RT_SIGPROCMASK: usize = 135;
+    pub const SIGNALFD4: usize = 74;
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-compile_error!("kinetio supports Linux on x86_64 and aarch64 only");
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64"
+)))]
+compile_error!("kinetio supports Linux on x86_64, aarch64, riscv64 and loongarch64");
 
 // ---------------------------------------------------------------------------
 // Raw syscall entry
@@ -133,21 +148,24 @@ unsafe fn raw6(
     a5: usize,
     a6: usize,
 ) -> isize {
-    let ret: isize;
-    std::arch::asm!(
-        "syscall",
-        inlateout("rax") n as isize => ret,
-        in("rdi") a1,
-        in("rsi") a2,
-        in("rdx") a3,
-        in("r10") a4,
-        in("r8") a5,
-        in("r9") a6,
-        lateout("rcx") _,
-        lateout("r11") _,
-        options(nostack),
-    );
-    ret
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let ret: isize;
+        std::arch::asm!(
+            "syscall",
+            inlateout("rax") n as isize => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
+            in("r8") a5,
+            in("r9") a6,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+        ret
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -161,19 +179,90 @@ unsafe fn raw6(
     a5: usize,
     a6: usize,
 ) -> isize {
-    let ret: isize;
-    std::arch::asm!(
-        "svc 0",
-        in("x8") n,
-        inlateout("x0") a1 as isize => ret,
-        in("x1") a2,
-        in("x2") a3,
-        in("x3") a4,
-        in("x4") a5,
-        in("x5") a6,
-        options(nostack),
-    );
-    ret
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let ret: isize;
+        std::arch::asm!(
+            "svc 0",
+            in("x8") n,
+            inlateout("x0") a1 as isize => ret,
+            in("x1") a2,
+            in("x2") a3,
+            in("x3") a4,
+            in("x4") a5,
+            in("x5") a6,
+            options(nostack),
+        );
+        ret
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+unsafe fn raw6(
+    n: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> isize {
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let ret: isize;
+        std::arch::asm!(
+            "ecall",
+            in("a7") n,
+            inlateout("a0") a1 as isize => ret,
+            in("a1") a2,
+            in("a2") a3,
+            in("a3") a4,
+            in("a4") a5,
+            in("a5") a6,
+            options(nostack),
+        );
+        ret
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
+#[inline(always)]
+unsafe fn raw6(
+    n: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> isize {
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let ret: isize;
+        // The kernel may clobber the temporaries $t0-$t8 across a system call.
+        std::arch::asm!(
+            "syscall 0",
+            in("$a7") n,
+            inlateout("$a0") a1 as isize => ret,
+            in("$a1") a2,
+            in("$a2") a3,
+            in("$a3") a4,
+            in("$a4") a5,
+            in("$a5") a6,
+            out("$t0") _,
+            out("$t1") _,
+            out("$t2") _,
+            out("$t3") _,
+            out("$t4") _,
+            out("$t5") _,
+            out("$t6") _,
+            out("$t7") _,
+            out("$t8") _,
+            options(nostack),
+        );
+        ret
+    }
 }
 
 /// Convert a raw kernel return value (`-errno` on failure) into a `Result`.
@@ -196,7 +285,8 @@ unsafe fn syscall(
     a5: usize,
     a6: usize,
 ) -> io::Result<usize> {
-    check(raw6(n, a1, a2, a3, a4, a5, a6))
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { check(raw6(n, a1, a2, a3, a4, a5, a6)) }
 }
 
 // ---------------------------------------------------------------------------
@@ -239,15 +329,21 @@ pub unsafe fn mmap(
     fd: i32,
     off: u64,
 ) -> io::Result<*mut u8> {
-    let p = syscall(nr::MMAP, 0, len, prot, flags, fd as usize, off as usize)?;
-    if p > MAP_FAILED_MAX {
-        return Err(io::Error::from_raw_os_error(ENOMEM));
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let p = syscall(nr::MMAP, 0, len, prot, flags, fd as usize, off as usize)?;
+        if p > MAP_FAILED_MAX {
+            return Err(io::Error::from_raw_os_error(ENOMEM));
+        }
+        Ok(p as *mut u8)
     }
-    Ok(p as *mut u8)
 }
 
 pub unsafe fn munmap(ptr: *mut u8, len: usize) {
-    let _ = syscall(nr::MUNMAP, ptr as usize, len, 0, 0, 0, 0);
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let _ = syscall(nr::MUNMAP, ptr as usize, len, 0, 0, 0, 0);
+    }
 }
 
 pub fn close(fd: i32) {
@@ -259,11 +355,13 @@ pub fn close(fd: i32) {
 }
 
 pub unsafe fn read(fd: i32, buf: *mut u8, len: usize) -> io::Result<usize> {
-    syscall(nr::READ, fd as usize, buf as usize, len, 0, 0, 0)
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { syscall(nr::READ, fd as usize, buf as usize, len, 0, 0, 0) }
 }
 
 pub unsafe fn write(fd: i32, buf: *const u8, len: usize) -> io::Result<usize> {
-    syscall(nr::WRITE, fd as usize, buf as usize, len, 0, 0, 0)
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { syscall(nr::WRITE, fd as usize, buf as usize, len, 0, 0, 0) }
 }
 
 pub const EFD_CLOEXEC: usize = 0o2000000;
@@ -852,15 +950,18 @@ pub mod uring_sys {
         arg: *const u8,
         argsz: usize,
     ) -> io::Result<usize> {
-        syscall(
-            nr::IO_URING_ENTER,
-            fd as usize,
-            to_submit as usize,
-            min_complete as usize,
-            flags as usize,
-            arg as usize,
-            argsz,
-        )
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            syscall(
+                nr::IO_URING_ENTER,
+                fd as usize,
+                to_submit as usize,
+                min_complete as usize,
+                flags as usize,
+                arg as usize,
+                argsz,
+            )
+        }
     }
 
     pub unsafe fn register(
@@ -869,15 +970,18 @@ pub mod uring_sys {
         arg: *const u8,
         nr_args: u32,
     ) -> io::Result<usize> {
-        syscall(
-            nr::IO_URING_REGISTER,
-            fd as usize,
-            opcode as usize,
-            arg as usize,
-            nr_args as usize,
-            0,
-            0,
-        )
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe {
+            syscall(
+                nr::IO_URING_REGISTER,
+                fd as usize,
+                opcode as usize,
+                arg as usize,
+                nr_args as usize,
+                0,
+                0,
+            )
+        }
     }
 }
 
@@ -907,149 +1011,184 @@ pub fn set_nonblocking(fd: i32) -> io::Result<()> {
 /// Raw result of a syscall: the value, or `-errno`.
 #[inline(always)]
 pub unsafe fn raw_recv(fd: i32, buf: *mut u8, len: usize, flags: u32) -> isize {
-    raw6(
-        nr::RECVFROM,
-        fd as usize,
-        buf as usize,
-        len,
-        flags as usize,
-        0,
-        0,
-    )
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::RECVFROM,
+            fd as usize,
+            buf as usize,
+            len,
+            flags as usize,
+            0,
+            0,
+        )
+    }
 }
 
 #[inline(always)]
 pub unsafe fn raw_send(fd: i32, buf: *const u8, len: usize, flags: u32) -> isize {
-    raw6(
-        nr::SENDTO,
-        fd as usize,
-        buf as usize,
-        len,
-        flags as usize,
-        0,
-        0,
-    )
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::SENDTO,
+            fd as usize,
+            buf as usize,
+            len,
+            flags as usize,
+            0,
+            0,
+        )
+    }
 }
 
 #[inline(always)]
 pub unsafe fn raw_read(fd: i32, buf: *mut u8, len: usize) -> isize {
-    raw6(nr::READ, fd as usize, buf as usize, len, 0, 0, 0)
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw6(nr::READ, fd as usize, buf as usize, len, 0, 0, 0) }
 }
 
 #[inline(always)]
 pub unsafe fn raw_write(fd: i32, buf: *const u8, len: usize) -> isize {
-    raw6(nr::WRITE, fd as usize, buf as usize, len, 0, 0, 0)
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw6(nr::WRITE, fd as usize, buf as usize, len, 0, 0, 0) }
 }
 
 #[inline(always)]
 pub unsafe fn raw_sendmsg(fd: i32, msg: *const msghdr, flags: u32) -> isize {
-    raw6(
-        nr::SENDMSG,
-        fd as usize,
-        msg as usize,
-        flags as usize,
-        0,
-        0,
-        0,
-    )
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::SENDMSG,
+            fd as usize,
+            msg as usize,
+            flags as usize,
+            0,
+            0,
+            0,
+        )
+    }
 }
 
 #[inline(always)]
 pub unsafe fn raw_recvmsg(fd: i32, msg: *mut msghdr, flags: u32) -> isize {
-    raw6(
-        nr::RECVMSG,
-        fd as usize,
-        msg as usize,
-        flags as usize,
-        0,
-        0,
-        0,
-    )
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::RECVMSG,
+            fd as usize,
+            msg as usize,
+            flags as usize,
+            0,
+            0,
+            0,
+        )
+    }
 }
 
 #[inline(always)]
 pub unsafe fn raw_pread(fd: i32, buf: *mut u8, len: usize, off: u64) -> isize {
-    raw6(
-        nr::PREAD64,
-        fd as usize,
-        buf as usize,
-        len,
-        off as usize,
-        0,
-        0,
-    )
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::PREAD64,
+            fd as usize,
+            buf as usize,
+            len,
+            off as usize,
+            0,
+            0,
+        )
+    }
 }
 
 #[inline(always)]
 pub unsafe fn raw_pwrite(fd: i32, buf: *const u8, len: usize, off: u64) -> isize {
-    raw6(
-        nr::PWRITE64,
-        fd as usize,
-        buf as usize,
-        len,
-        off as usize,
-        0,
-        0,
-    )
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::PWRITE64,
+            fd as usize,
+            buf as usize,
+            len,
+            off as usize,
+            0,
+            0,
+        )
+    }
 }
 
 #[inline(always)]
 pub unsafe fn raw_openat(dirfd: i32, path: *const u8, flags: u32, mode: u32) -> isize {
-    raw6(
-        nr::OPENAT,
-        dirfd as isize as usize,
-        path as usize,
-        flags as usize,
-        mode as usize,
-        0,
-        0,
-    )
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::OPENAT,
+            dirfd as isize as usize,
+            path as usize,
+            flags as usize,
+            mode as usize,
+            0,
+            0,
+        )
+    }
 }
 
 /// `statx(2)`. `buf` must point to 256 writable bytes.
 #[inline(always)]
 pub unsafe fn raw_statx(dirfd: i32, path: *const u8, flags: u32, mask: u32, buf: *mut u8) -> isize {
-    raw6(
-        nr::STATX,
-        dirfd as isize as usize,
-        path as usize,
-        flags as usize,
-        mask as usize,
-        buf as usize,
-        0,
-    )
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::STATX,
+            dirfd as isize as usize,
+            path as usize,
+            flags as usize,
+            mask as usize,
+            buf as usize,
+            0,
+        )
+    }
 }
 
 #[inline(always)]
 pub unsafe fn raw_fsync(fd: i32, datasync: bool) -> isize {
-    let n = if datasync { nr::FDATASYNC } else { nr::FSYNC };
-    raw6(n, fd as usize, 0, 0, 0, 0, 0)
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let n = if datasync { nr::FDATASYNC } else { nr::FSYNC };
+        raw6(n, fd as usize, 0, 0, 0, 0, 0)
+    }
 }
 
 #[inline(always)]
 pub unsafe fn raw_accept4(fd: i32, addr: *mut u8, addrlen: *mut u32, flags: u32) -> isize {
-    raw6(
-        nr::ACCEPT4,
-        fd as usize,
-        addr as usize,
-        addrlen as usize,
-        flags as usize,
-        0,
-        0,
-    )
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::ACCEPT4,
+            fd as usize,
+            addr as usize,
+            addrlen as usize,
+            flags as usize,
+            0,
+            0,
+        )
+    }
 }
 
 #[inline(always)]
 pub unsafe fn raw_connect(fd: i32, addr: *const u8, len: u32) -> isize {
-    raw6(
-        nr::CONNECT,
-        fd as usize,
-        addr as usize,
-        len as usize,
-        0,
-        0,
-        0,
-    )
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::CONNECT,
+            fd as usize,
+            addr as usize,
+            len as usize,
+            0,
+            0,
+            0,
+        )
+    }
 }
 
 pub const EPOLLIN: u32 = 0x001;
@@ -1144,4 +1283,93 @@ pub fn epoll_wait(
     };
     // SAFETY: as above; `events` holds `max` entries.
     unsafe { syscall(nr::EPOLL_PWAIT, epfd as usize, ptr, max, ms as usize, 0, 8) }
+}
+
+// ---------------------------------------------------------------------------
+// Signals: blocked on every thread and read from a signalfd
+// ---------------------------------------------------------------------------
+
+pub const SIGHUP: i32 = 1;
+pub const SIGINT: i32 = 2;
+pub const SIGQUIT: i32 = 3;
+pub const SIGUSR1: i32 = 10;
+pub const SIGUSR2: i32 = 12;
+pub const SIGPIPE: i32 = 13;
+pub const SIGTERM: i32 = 15;
+pub const SIGCHLD: i32 = 17;
+pub const SIGWINCH: i32 = 28;
+
+const SIG_BLOCK: usize = 0;
+const SFD_NONBLOCK: usize = 0o4000;
+const SFD_CLOEXEC: usize = 0o2000000;
+
+/// The kernel's signal set: one bit per signal, signal `n` at bit `n - 1`.
+fn sigset(signals: &[i32]) -> io::Result<u64> {
+    let mut set = 0u64;
+    for &s in signals {
+        if !(1..=64).contains(&s) {
+            return Err(io::Error::from_raw_os_error(EINVAL));
+        }
+        set |= 1 << (s - 1);
+    }
+    Ok(set)
+}
+
+/// Block `signals` on the calling thread; threads it starts afterwards
+/// inherit the mask. Blocked signals stay pending for a signalfd to read.
+pub fn block_signals(signals: &[i32]) -> io::Result<()> {
+    let set = sigset(signals)?;
+    // SAFETY: `set` is a live 8-byte signal set, the size passed; the old mask is not asked
+    // for.
+    unsafe {
+        syscall(
+            nr::RT_SIGPROCMASK,
+            SIG_BLOCK,
+            &set as *const u64 as usize,
+            0,
+            8,
+            0,
+            0,
+        )
+    }
+    .map(|_| ())
+}
+
+/// A non-blocking descriptor that becomes readable when one of `signals`
+/// is pending.
+pub fn signal_source(signals: &[i32]) -> io::Result<i32> {
+    let set = sigset(signals)?;
+    // SAFETY: `set` is a live 8-byte signal set, the size passed.
+    unsafe {
+        syscall(
+            nr::SIGNALFD4,
+            usize::MAX, // -1: a new signalfd
+            &set as *const u64 as usize,
+            8,
+            SFD_NONBLOCK | SFD_CLOEXEC,
+            0,
+            0,
+        )
+    }
+    .map(|fd| fd as i32)
+}
+
+/// Take one pending signal from `source`, if any.
+pub fn signal_take(source: i32) -> io::Result<Option<i32>> {
+    // `struct signalfd_siginfo` is 128 bytes; `ssi_signo` is its first field.
+    let mut info = [0u8; 128];
+    loop {
+        // SAFETY: `info` is a live, writable 128-byte buffer, the length passed.
+        match unsafe { read(source, info.as_mut_ptr(), info.len()) } {
+            Ok(n) if n >= 4 => {
+                return Ok(Some(i32::from_ne_bytes([
+                    info[0], info[1], info[2], info[3],
+                ])));
+            }
+            Ok(_) => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(EINTR) => continue,
+            Err(e) if e.raw_os_error() == Some(EAGAIN) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
 }

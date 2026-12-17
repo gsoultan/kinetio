@@ -7,8 +7,10 @@
 //! Arguments:
 //! - none: the body runs with `kinetio::block_on` on the calling thread.
 //! - `workers = N`: the body runs on one core of an `N`-core runtime
-//!   (`Builder::new().workers(N).build()?.block_on(..)`), so it can use
+//!   (`Builder::new().workers(N).build()?.try_block_on(..)`), so it can use
 //!   `spawn_balanced` and `spawn_on` across the other cores.
+
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use proc_macro::{Delimiter, Group, Ident, Punct, Spacing, Span, TokenStream, TokenTree};
 
@@ -67,28 +69,54 @@ fn expand(args: TokenStream, item: TokenStream, is_test: bool) -> TokenStream {
     };
     tokens.remove(async_pos);
 
-    // Build `<runtime call>(async move <body>)`, keeping the user's body
-    // tokens as they are so errors and panics point at the user's lines.
-    let mut arg: TokenStream = "async move".parse().expect("tokens parse");
-    arg.extend([TokenTree::Group(body)]);
-    let mut new_body: TokenStream = match workers {
-        None => "::kinetio::block_on".parse(),
-        Some(n) => format!(
-            "::kinetio::Builder::new().workers({n}).build()\
-             .expect(\"kinetio runtime\").block_on"
-        )
-        .parse(),
-    }
-    .expect("tokens parse");
-    new_body.extend([TokenTree::Group(Group::new(Delimiter::Parenthesis, arg))]);
+    // Build
+    //     let __kinetio_fut = async move <body>;
+    //     match <runtime>.and_then(|rt| rt.try_block_on(__kinetio_fut)) {
+    //         Ok(v) => v,
+    //         Err(e) => <on error>,
+    //     }
+    // keeping the user's body tokens as they are so errors and panics point
+    // at the user's lines.
+    //
+    // For `main` the generated code never panics: if the runtime cannot be
+    // created it prints the error and exits with status 1. For a test, a
+    // runtime that cannot start fails the test, which a panic reports.
+    let make_rt = match workers {
+        None => "::kinetio::Runtime::new()".to_string(),
+        Some(n) => format!("::kinetio::Builder::new().workers({n}).build()"),
+    };
+    let on_err = if is_test {
+        "::core::panic!(\"kinetio runtime: {}\", e)"
+    } else {
+        "{ ::std::eprintln!(\"kinetio runtime: {}\", e); ::std::process::exit(1) }"
+    };
+    let run = format!(
+        "match {make_rt}.and_then(|rt| rt.try_block_on(__kinetio_fut)) {{ \
+         ::core::result::Result::Ok(v) => v, \
+         ::core::result::Result::Err(e) => {on_err}, }}"
+    );
+    let (Ok(head), Ok(run)) = (
+        "let __kinetio_fut = async move".parse::<TokenStream>(),
+        run.parse::<TokenStream>(),
+    ) else {
+        return error(
+            Span::call_site(),
+            "kinetio: could not build the runtime call",
+        );
+    };
+    let mut new_body = head;
+    new_body.extend([
+        TokenTree::Group(body),
+        TokenTree::Punct(Punct::new(';', Spacing::Alone)),
+    ]);
+    new_body.extend(run);
 
     let mut out = TokenStream::new();
     if is_test {
-        out.extend(
-            "#[::core::prelude::v1::test]"
-                .parse::<TokenStream>()
-                .unwrap(),
-        );
+        match "#[::core::prelude::v1::test]".parse::<TokenStream>() {
+            Ok(attr) => out.extend(attr),
+            Err(_) => return error(Span::call_site(), "kinetio: could not build #[test]"),
+        }
     }
     out.extend(tokens);
     out.extend([TokenTree::Group(Group::new(Delimiter::Brace, new_body))]);
