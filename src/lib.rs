@@ -62,7 +62,9 @@ pub mod buf_ring;
 pub mod compat;
 mod driver;
 pub mod fs;
+pub mod future;
 pub mod io;
+mod join_set;
 pub mod net;
 mod pool;
 mod runtime;
@@ -77,6 +79,7 @@ pub mod topology;
 
 pub use blocking::{spawn_blocking, BlockingHandle};
 pub use driver::DriverKind;
+pub use join_set::JoinSet;
 pub use runtime::{
     block_on, current_core, num_cores, spawn, spawn_balanced, spawn_on, stats, try_block_on,
     yield_now, Builder, Runtime, Stats, YieldNow,
