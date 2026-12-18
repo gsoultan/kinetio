@@ -174,6 +174,24 @@ impl TcpStream {
         Ok(stream)
     }
 
+    /// Resolve `host` without blocking the core (see [`lookup_host`]) and
+    /// connect to the first address that accepts, trying them in order.
+    /// `connect` with a host name resolves on the calling thread; prefer
+    /// this for names.
+    ///
+    /// [`lookup_host`]: crate::net::lookup_host
+    pub async fn connect_host(host: &str, port: u16) -> io::Result<TcpStream> {
+        let addrs = super::dns::lookup_host(host, port).await?;
+        let mut last = io::Error::new(io::ErrorKind::NotFound, "no address to connect to");
+        for a in addrs {
+            match TcpStream::connect(a).await {
+                Ok(s) => return Ok(s),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
     /// Read into the uninitialised tail of `buf` (for a `Vec`, from `len()` up
     /// to `capacity()`). Returns the bytes read; 0 means end of stream.
     pub async fn read<B: IoBufMut>(&self, buf: B) -> BufResult<usize, B> {

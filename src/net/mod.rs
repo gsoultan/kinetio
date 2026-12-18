@@ -1,11 +1,13 @@
 //! Networking: TCP, UDP and Unix sockets over io_uring (or epoll).
 
+pub mod dns;
 mod stream;
 mod tcp;
 mod udp;
 #[cfg(unix)]
 mod unix;
 
+pub use dns::{lookup_host, lookup_mx, Mx, Resolver};
 pub(crate) use tcp::RecvCore;
 pub use tcp::{Incoming, RecvStream, TcpListener, TcpStream};
 #[cfg(target_os = "linux")]
