@@ -289,17 +289,36 @@ impl<S: AsRawSource> RingStream<S> {
     /// Wrap a connected stream socket. Fails if the runtime was built
     /// without [`Builder::buffer_ring`](crate::Builder::buffer_ring).
     pub fn new(inner: S) -> io::Result<Self> {
-        Ok(RingStream {
-            recv: RecvCore::new()?,
-            cur: None,
-            cur_off: 0,
-            wbuf: Vec::new(),
-            sending: None,
-            sent: 0,
-            spare: Vec::new(),
-            lazy: crate::runtime::try_with_driver(|d| d.is_uring()).unwrap_or(false),
-            inner,
-        })
+        RingStream::try_new(inner).map_err(|(e, _)| e)
+    }
+
+    /// Like [`new`](RingStream::new), but hands the socket back on
+    /// failure so the caller can fall back to a [`PollStream`]:
+    ///
+    /// ```no_run
+    /// # use kinetio::io::{PollStream, RingStream};
+    /// # fn f(tcp: kinetio::net::TcpStream) {
+    /// match RingStream::try_new(tcp) {
+    ///     Ok(ring) => { /* io_uring receive queue */ }
+    ///     Err((_, tcp)) => { let _poll = PollStream::new(tcp); }
+    /// }
+    /// # }
+    /// ```
+    pub fn try_new(inner: S) -> Result<Self, (io::Error, S)> {
+        match RecvCore::new() {
+            Ok(recv) => Ok(RingStream {
+                recv,
+                cur: None,
+                cur_off: 0,
+                wbuf: Vec::new(),
+                sending: None,
+                sent: 0,
+                spare: Vec::new(),
+                lazy: crate::runtime::try_with_driver(|d| d.is_uring()).unwrap_or(false),
+                inner,
+            }),
+            Err(e) => Err((e, inner)),
+        }
     }
 
     /// The wrapped socket.
@@ -491,3 +510,268 @@ impl<S: AsRawSource> RingStream<S> {
 }
 
 impl<S: AsRawSource> Unpin for RingStream<S> {}
+
+/// Poll-style reading, implemented by kinetio's stream adapters and by
+/// [`BufStream`], so protocol code can be written once over any of them.
+pub trait AsyncRead {
+    /// Read into `dst`. `Ok(0)` means end of stream (or an empty `dst`).
+    fn poll_read(&mut self, cx: &mut Context<'_>, dst: &mut [u8]) -> Poll<io::Result<usize>>;
+}
+
+/// Poll-style writing; see [`AsyncRead`].
+pub trait AsyncWrite {
+    /// Write some of `src`; returns how much was taken.
+    fn poll_write(&mut self, cx: &mut Context<'_>, src: &[u8]) -> Poll<io::Result<usize>>;
+    /// Push buffered bytes to the socket.
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+    /// Flush, then shut down the write half.
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+}
+
+macro_rules! adapter_traits {
+    ($t:ident) => {
+        impl<S: AsRawSource> AsyncRead for $t<S> {
+            fn poll_read(
+                &mut self,
+                cx: &mut Context<'_>,
+                dst: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                $t::poll_read(self, cx, dst)
+            }
+        }
+        impl<S: AsRawSource> AsyncWrite for $t<S> {
+            fn poll_write(&mut self, cx: &mut Context<'_>, src: &[u8]) -> Poll<io::Result<usize>> {
+                $t::poll_write(self, cx, src)
+            }
+            fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                $t::poll_flush(self, cx)
+            }
+            fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                $t::poll_shutdown(self, cx)
+            }
+        }
+    };
+}
+adapter_traits!(PollStream);
+adapter_traits!(RingStream);
+
+/// Default size of each [`BufStream`] buffer.
+const BUF_DEFAULT: usize = 8 * 1024;
+
+/// Buffered reading and writing over any [`AsyncRead`] + [`AsyncWrite`]
+/// stream, with line reads for text protocols (SMTP, IMAP, POP3).
+///
+/// Writes collect in a buffer until it fills or [`flush`](Self::flush) is
+/// called, so a pipelined batch of commands leaves in one send. Both
+/// buffers are allocated once and reused.
+#[derive(Debug)]
+pub struct BufStream<S> {
+    inner: S,
+    rbuf: Vec<u8>,
+    rpos: usize,
+    wbuf: Vec<u8>,
+    cap: usize,
+}
+
+impl<S: AsyncRead + AsyncWrite> BufStream<S> {
+    /// Wrap `inner` with 8 KiB buffers.
+    pub fn new(inner: S) -> Self {
+        Self::with_capacity(BUF_DEFAULT, inner)
+    }
+
+    /// Wrap `inner` with buffers of `cap` bytes each (at least 64).
+    pub fn with_capacity(cap: usize, inner: S) -> Self {
+        let cap = cap.max(64);
+        BufStream {
+            inner,
+            rbuf: Vec::with_capacity(cap),
+            rpos: 0,
+            wbuf: Vec::with_capacity(cap),
+            cap,
+        }
+    }
+
+    /// The wrapped stream.
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
+    /// The wrapped stream, mutably. Reading or writing it directly skips
+    /// whatever is buffered here.
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
+
+    /// Unwrap, discarding buffered input and unflushed output.
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+
+    /// Bytes read from the stream but not consumed yet.
+    pub fn buffer(&self) -> &[u8] {
+        self.rbuf.get(self.rpos..).unwrap_or_default()
+    }
+
+    /// Poll until some input is buffered; returns it (empty at end of
+    /// stream).
+    pub fn poll_fill_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+        if self.rpos >= self.rbuf.len() {
+            self.rbuf.clear();
+            self.rpos = 0;
+            self.rbuf.resize(self.cap, 0);
+            let r = self.inner.poll_read(cx, &mut self.rbuf);
+            let n = match r {
+                Poll::Ready(Ok(n)) => n,
+                Poll::Ready(Err(e)) => {
+                    self.rbuf.clear();
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => {
+                    self.rbuf.clear();
+                    return Poll::Pending;
+                }
+            };
+            self.rbuf.truncate(n);
+        }
+        Poll::Ready(Ok(self.buffer()))
+    }
+
+    /// Mark `n` buffered bytes as used.
+    pub fn consume(&mut self, n: usize) {
+        self.rpos = usize::min(self.rpos + n, self.rbuf.len());
+    }
+
+    /// Append bytes up to and including `delim` to `out`. Returns how many
+    /// were appended; 0 means end of stream. Fails with `InvalidData` if
+    /// `limit` bytes pass without `delim`, so a peer cannot make the line
+    /// grow without bound.
+    pub async fn read_until(
+        &mut self,
+        delim: u8,
+        out: &mut Vec<u8>,
+        limit: usize,
+    ) -> io::Result<usize> {
+        let mut total = 0usize;
+        loop {
+            std::future::poll_fn(|cx| self.poll_fill_buf(cx).map(|r| r.map(|_| ()))).await?;
+            let buf = self.buffer();
+            if buf.is_empty() {
+                return Ok(total);
+            }
+            let (take, done) = match buf.iter().position(|&c| c == delim) {
+                Some(i) => (i + 1, true),
+                None => (buf.len(), false),
+            };
+            if total + take > limit {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+            }
+            out.extend_from_slice(buf.get(..take).unwrap_or_default());
+            total += take;
+            self.consume(take);
+            if done {
+                return Ok(total);
+            }
+        }
+    }
+
+    /// Append one line, including its `\n`, to `out`; see
+    /// [`read_until`](Self::read_until).
+    pub async fn read_line(&mut self, out: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
+        self.read_until(b'\n', out, limit).await
+    }
+
+    /// Read into `dst`, from the buffer first.
+    pub async fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        std::future::poll_fn(|cx| AsyncRead::poll_read(self, cx, dst)).await
+    }
+
+    /// Fill all of `dst`; `UnexpectedEof` if the stream ends first.
+    pub async fn read_exact(&mut self, mut dst: &mut [u8]) -> io::Result<()> {
+        while !dst.is_empty() {
+            let n = self.read(dst).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            dst = dst.get_mut(n..).unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    /// Buffer all of `src`, sending full buffers as they fill.
+    pub async fn write_all(&mut self, mut src: &[u8]) -> io::Result<()> {
+        while !src.is_empty() {
+            let n = std::future::poll_fn(|cx| AsyncWrite::poll_write(self, cx, src)).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            src = src.get(n..).unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    /// Send everything buffered.
+    pub async fn flush(&mut self) -> io::Result<()> {
+        std::future::poll_fn(|cx| AsyncWrite::poll_flush(self, cx)).await
+    }
+
+    /// Flush and shut down the write half.
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        std::future::poll_fn(|cx| AsyncWrite::poll_shutdown(self, cx)).await
+    }
+
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut sent = 0;
+        let r = loop {
+            let Some(rest) = self.wbuf.get(sent..).filter(|r| !r.is_empty()) else {
+                break Poll::Ready(Ok(()));
+            };
+            match self.inner.poll_write(cx, rest) {
+                Poll::Ready(Ok(0)) => break Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(n)) => sent += n,
+                Poll::Ready(Err(e)) => break Poll::Ready(Err(e)),
+                Poll::Pending => break Poll::Pending,
+            }
+        };
+        self.wbuf.drain(..sent);
+        r
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite> AsyncRead for BufStream<S> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, dst: &mut [u8]) -> Poll<io::Result<usize>> {
+        // A large read with nothing buffered skips the copy.
+        if self.rpos >= self.rbuf.len() && dst.len() >= self.cap {
+            return self.inner.poll_read(cx, dst);
+        }
+        let buf = ready!(self.poll_fill_buf(cx))?;
+        let n = usize::min(buf.len(), dst.len());
+        if let (Some(d), Some(s)) = (dst.get_mut(..n), buf.get(..n)) {
+            d.copy_from_slice(s);
+        }
+        self.consume(n);
+        Poll::Ready(Ok(n))
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite> AsyncWrite for BufStream<S> {
+    fn poll_write(&mut self, cx: &mut Context<'_>, src: &[u8]) -> Poll<io::Result<usize>> {
+        if self.wbuf.len() + src.len() > self.cap {
+            ready!(self.poll_drain(cx))?;
+        }
+        if src.len() >= self.cap {
+            return self.inner.poll_write(cx, src);
+        }
+        self.wbuf.extend_from_slice(src);
+        Poll::Ready(Ok(src.len()))
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_drain(cx))?;
+        self.inner.poll_flush(cx)
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_flush(cx))?;
+        self.inner.poll_shutdown(cx)
+    }
+}
