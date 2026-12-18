@@ -289,17 +289,36 @@ impl<S: AsRawSource> RingStream<S> {
     /// Wrap a connected stream socket. Fails if the runtime was built
     /// without [`Builder::buffer_ring`](crate::Builder::buffer_ring).
     pub fn new(inner: S) -> io::Result<Self> {
-        Ok(RingStream {
-            recv: RecvCore::new()?,
-            cur: None,
-            cur_off: 0,
-            wbuf: Vec::new(),
-            sending: None,
-            sent: 0,
-            spare: Vec::new(),
-            lazy: crate::runtime::try_with_driver(|d| d.is_uring()).unwrap_or(false),
-            inner,
-        })
+        RingStream::try_new(inner).map_err(|(e, _)| e)
+    }
+
+    /// Like [`new`](RingStream::new), but hands the socket back on
+    /// failure so the caller can fall back to a [`PollStream`]:
+    ///
+    /// ```no_run
+    /// # use kinetio::io::{PollStream, RingStream};
+    /// # fn f(tcp: kinetio::net::TcpStream) {
+    /// match RingStream::try_new(tcp) {
+    ///     Ok(ring) => { /* io_uring receive queue */ }
+    ///     Err((_, tcp)) => { let _poll = PollStream::new(tcp); }
+    /// }
+    /// # }
+    /// ```
+    pub fn try_new(inner: S) -> Result<Self, (io::Error, S)> {
+        match RecvCore::new() {
+            Ok(recv) => Ok(RingStream {
+                recv,
+                cur: None,
+                cur_off: 0,
+                wbuf: Vec::new(),
+                sending: None,
+                sent: 0,
+                spare: Vec::new(),
+                lazy: crate::runtime::try_with_driver(|d| d.is_uring()).unwrap_or(false),
+                inner,
+            }),
+            Err(e) => Err((e, inner)),
+        }
     }
 
     /// The wrapped socket.
