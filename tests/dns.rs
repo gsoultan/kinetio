@@ -3,9 +3,11 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use kinetio::net::{Mx, Resolver};
+use kinetio::net::{Mx, Resolver, Txt};
 
 /// Build an answer for query `q` with the given answer records (rdata
 /// already encoded, owner name = the question via a pointer).
@@ -56,8 +58,42 @@ fn records(q: &[u8]) -> Vec<(u16, Vec<u8>)> {
             (15, vec![0, 10, 4, b'm', b'a', b'i', b'l', 0xc0, 12]),
         ],
         ("big.test", 1) => (1..=40).map(|i| (1, vec![10, 0, 0, i])).collect(),
+        ("test", 16) => vec![(16, txt(&[b"v=spf1 mx -all"]))],
+        ("_dmarc.test", 16) => vec![(16, txt(&[b"v=DMARC1; p=reject"]))],
+        // A 2048-bit DKIM key: two strings, too long for a 512-byte answer.
+        ("s1._domainkey.test", 16) => vec![(16, txt(&[&[b'A'; 255], &[b'B'; 150]]))],
         _ => vec![],
     }
+}
+
+fn txt(strings: &[&[u8]]) -> Vec<u8> {
+    let mut rd = Vec::new();
+    for s in strings {
+        rd.push(s.len() as u8);
+        rd.extend_from_slice(s);
+    }
+    rd
+}
+
+fn nxdomain(q: &[u8]) -> bool {
+    qname(q).starts_with("none.")
+}
+
+/// A UDP server that answers like `fake_server` and counts the questions.
+fn counting_server() -> (SocketAddr, Arc<AtomicUsize>) {
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = udp.local_addr().unwrap();
+    let n = Arc::new(AtomicUsize::new(0));
+    let seen = n.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok((len, from)) = udp.recv_from(&mut buf) {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let q = &buf[..len];
+            let _ = udp.send_to(&reply(q, &records(q), false), from);
+        }
+    });
+    (addr, n)
 }
 
 /// Serve UDP queries (answering `big.test` with TC set) and TCP retries.
@@ -69,8 +105,11 @@ fn fake_server() -> SocketAddr {
         let mut buf = [0u8; 512];
         while let Ok((n, from)) = udp.recv_from(&mut buf) {
             let q = &buf[..n];
-            let big = qname(q) == "big.test";
-            let _ = udp.send_to(&reply(q, &records(q), big), from);
+            let mut r = reply(q, &records(q), q.len() + 16 + 400 > 512);
+            if nxdomain(q) {
+                r[3] |= 3;
+            }
+            let _ = udp.send_to(&r, from);
         }
     });
     std::thread::spawn(move || {
@@ -147,6 +186,40 @@ fn resolves_hosts_mx_and_truncated_answers() {
 }
 
 #[test]
+fn resolves_txt_records() {
+    let server = fake_server();
+    let r = Resolver::with_nameservers(vec![server]).timeout(Duration::from_secs(2));
+    kinetio::block_on(async move {
+        let spf = r.lookup_txt("test.").await.unwrap();
+        assert_eq!(spf, vec![Txt::from_strings(&["v=spf1 mx -all"]).unwrap()]);
+        let dmarc = r.lookup_txt("_dmarc.test").await.unwrap();
+        assert_eq!(dmarc[0].to_string_lossy(), "v=DMARC1; p=reject");
+
+        // Truncated over UDP, completed over TCP.
+        let dkim = r.lookup_txt("s1._domainkey.test").await.unwrap();
+        assert_eq!(dkim.len(), 1);
+        assert_eq!(dkim[0].strings().count(), 2);
+        assert_eq!(dkim[0].data().len(), 405);
+
+        // Exists with no TXT records, versus does not exist.
+        assert_eq!(r.lookup_txt("mail.test").await.unwrap(), vec![]);
+        assert_eq!(
+            r.lookup_txt("none.test").await.unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(r.lookup_txt("bad name").await.is_err());
+    });
+
+    let none = Resolver::with_nameservers(Vec::new());
+    kinetio::block_on(async move {
+        assert_eq!(
+            none.lookup_txt("test").await.unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    });
+}
+
+#[test]
 fn times_out_on_a_silent_server() {
     let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
     let r = Resolver::with_nameservers(vec![silent.local_addr().unwrap()])
@@ -159,4 +232,30 @@ fn times_out_on_a_silent_server() {
         assert!(t.elapsed() < Duration::from_secs(2));
     });
     drop(silent);
+}
+
+#[test]
+fn cached_answers_skip_the_network() {
+    let (server, asked) = counting_server();
+    let r = Resolver::with_nameservers(vec![server]).timeout(Duration::from_secs(2));
+    kinetio::block_on(async move {
+        for _ in 0..3 {
+            assert_eq!(r.lookup_txt("_dmarc.test").await.unwrap().len(), 1);
+            assert_eq!(r.lookup_mx("test").await.unwrap().len(), 2);
+            assert_eq!(r.lookup_host("mail.test", 25).await.unwrap().len(), 2);
+        }
+        // TXT, MX, A and AAAA once each.
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+
+        // A clone shares the cache.
+        let c = r.clone();
+        c.lookup_txt("_dmarc.test").await.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+
+        // With the cache off, every lookup asks.
+        let off = r.clone().max_cache_ttl(Duration::ZERO);
+        off.lookup_txt("_dmarc.test").await.unwrap();
+        off.lookup_txt("_dmarc.test").await.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 6);
+    });
 }
