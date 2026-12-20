@@ -1,0 +1,479 @@
+//! Core-local coordination: [`Semaphore`], [`Notify`] and
+//! [`CancellationToken`].
+//!
+//! On a thread-per-core runtime, tasks that share one of these run on the
+//! same core, so they need no atomics or locks: each is a reference-counted
+//! cell, and none is `Send`. To coordinate across cores, use the channels in
+//! [`sync`](crate::sync).
+//!
+//! Waiting allocates one small record per waiter only when it has to wait.
+//! Waking is FIFO.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::{Rc, Weak};
+use std::task::{Context, Poll, Waker};
+
+/// One parked task.
+#[derive(Debug, Default)]
+struct Waiter {
+    waker: RefCell<Option<Waker>>,
+    /// Set by the waker side: permits granted, or a notification delivered.
+    done: Cell<bool>,
+    /// Permits wanted (semaphores only).
+    want: usize,
+}
+
+impl Waiter {
+    fn wake(&self) {
+        self.done.set(true);
+        if let Some(w) = self.waker.borrow_mut().take() {
+            w.wake();
+        }
+    }
+
+    fn register(&self, cx: &Context<'_>) {
+        let mut slot = self.waker.borrow_mut();
+        match &*slot {
+            Some(w) if w.will_wake(cx.waker()) => {}
+            _ => *slot = Some(cx.waker().clone()),
+        }
+    }
+}
+
+fn remove(q: &RefCell<VecDeque<Rc<Waiter>>>, w: &Rc<Waiter>) {
+    q.borrow_mut().retain(|x| !Rc::ptr_eq(x, w));
+}
+
+// ---------------------------------------------------------------------------
+// Semaphore
+
+/// Returned by [`Semaphore::acquire`] after [`Semaphore::close`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcquireError(());
+
+impl fmt::Display for AcquireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("semaphore closed")
+    }
+}
+
+impl std::error::Error for AcquireError {}
+
+#[derive(Debug)]
+struct SemInner {
+    permits: Cell<usize>,
+    closed: Cell<bool>,
+    waiters: RefCell<VecDeque<Rc<Waiter>>>,
+}
+
+impl SemInner {
+    /// Hand permits to waiters at the front, in order, while they fit.
+    fn grant(&self) {
+        loop {
+            let front = self.waiters.borrow().front().cloned();
+            let Some(w) = front else { return };
+            if w.want > self.permits.get() {
+                return;
+            }
+            self.permits.set(self.permits.get() - w.want);
+            self.waiters.borrow_mut().pop_front();
+            w.wake();
+        }
+    }
+
+    fn release(&self, n: usize) {
+        self.permits.set(self.permits.get().saturating_add(n));
+        self.grant();
+    }
+}
+
+/// A counting semaphore for tasks on one core: limit how many run a section
+/// at once (for example, connections per SMTP server).
+///
+/// Clones share the same permits.
+#[derive(Debug, Clone)]
+pub struct Semaphore {
+    inner: Rc<SemInner>,
+}
+
+/// Permits held from a [`Semaphore`]; returned when dropped.
+#[derive(Debug)]
+#[must_use = "permits are released as soon as this is dropped"]
+pub struct SemaphorePermit {
+    sem: Rc<SemInner>,
+    n: usize,
+}
+
+impl SemaphorePermit {
+    /// Keep the permits: they are not returned on drop.
+    pub fn forget(mut self) {
+        self.n = 0;
+    }
+
+    /// How many permits this holds.
+    pub fn count(&self) -> usize {
+        self.n
+    }
+}
+
+impl Drop for SemaphorePermit {
+    fn drop(&mut self) {
+        if self.n > 0 {
+            self.sem.release(self.n);
+        }
+    }
+}
+
+impl Semaphore {
+    /// A semaphore with `permits` permits.
+    pub fn new(permits: usize) -> Semaphore {
+        Semaphore {
+            inner: Rc::new(SemInner {
+                permits: Cell::new(permits),
+                closed: Cell::new(false),
+                waiters: RefCell::new(VecDeque::new()),
+            }),
+        }
+    }
+
+    /// Permits free right now.
+    pub fn available_permits(&self) -> usize {
+        self.inner.permits.get()
+    }
+
+    /// Add `n` permits.
+    pub fn add_permits(&self, n: usize) {
+        self.inner.release(n);
+    }
+
+    /// Wait for one permit.
+    pub fn acquire(&self) -> Acquire<'_> {
+        self.acquire_many(1)
+    }
+
+    /// Wait for `n` permits, taken together. Waiters are served in order,
+    /// so a large request is not starved by small ones.
+    pub fn acquire_many(&self, n: usize) -> Acquire<'_> {
+        Acquire {
+            sem: self,
+            n,
+            waiter: None,
+        }
+    }
+
+    /// One permit if free now and nobody is waiting.
+    pub fn try_acquire(&self) -> Option<SemaphorePermit> {
+        self.try_acquire_many(1)
+    }
+
+    /// `n` permits if free now and nobody is waiting.
+    pub fn try_acquire_many(&self, n: usize) -> Option<SemaphorePermit> {
+        let s = &self.inner;
+        if s.closed.get() || !s.waiters.borrow().is_empty() || s.permits.get() < n {
+            return None;
+        }
+        s.permits.set(s.permits.get() - n);
+        Some(SemaphorePermit {
+            sem: self.inner.clone(),
+            n,
+        })
+    }
+
+    /// Fail every waiting and future `acquire`. Permits already held still
+    /// return normally.
+    pub fn close(&self) {
+        self.inner.closed.set(true);
+        let waiters: Vec<_> = self.inner.waiters.borrow_mut().drain(..).collect();
+        for w in waiters {
+            w.wake();
+        }
+    }
+
+    /// Whether [`close`](Self::close) was called.
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.get()
+    }
+}
+
+/// Future of [`Semaphore::acquire`].
+#[derive(Debug)]
+#[must_use = "futures do nothing unless awaited"]
+pub struct Acquire<'a> {
+    sem: &'a Semaphore,
+    n: usize,
+    waiter: Option<Rc<Waiter>>,
+}
+
+impl Future for Acquire<'_> {
+    type Output = Result<SemaphorePermit, AcquireError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let s = &this.sem.inner;
+        if let Some(w) = &this.waiter {
+            if w.done.get() {
+                this.waiter = None;
+                if s.closed.get() {
+                    return Poll::Ready(Err(AcquireError(())));
+                }
+                return Poll::Ready(Ok(SemaphorePermit {
+                    sem: s.clone(),
+                    n: this.n,
+                }));
+            }
+            w.register(cx);
+            return Poll::Pending;
+        }
+        if s.closed.get() {
+            return Poll::Ready(Err(AcquireError(())));
+        }
+        if let Some(p) = this.sem.try_acquire_many(this.n) {
+            return Poll::Ready(Ok(p));
+        }
+        let w = Rc::new(Waiter {
+            want: this.n,
+            ..Waiter::default()
+        });
+        w.register(cx);
+        s.waiters.borrow_mut().push_back(w.clone());
+        this.waiter = Some(w);
+        Poll::Pending
+    }
+}
+
+impl Drop for Acquire<'_> {
+    fn drop(&mut self) {
+        let Some(w) = self.waiter.take() else { return };
+        let s = &self.sem.inner;
+        if w.done.get() {
+            // Granted but never taken: give the permits back.
+            if !s.closed.get() {
+                s.release(self.n);
+            }
+        } else {
+            remove(&s.waiters, &w);
+            // A big request leaving the front may unblock smaller ones.
+            s.grant();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Notify
+
+#[derive(Debug, Default)]
+struct NotifyInner {
+    permit: Cell<bool>,
+    waiters: RefCell<VecDeque<Rc<Waiter>>>,
+}
+
+/// Wake one waiting task, or all of them, without passing a value.
+///
+/// [`notify_one`](Self::notify_one) with nobody waiting stores one permit,
+/// so the next [`notified`](Self::notified) returns at once; a wake-up is
+/// never lost between checking a condition and waiting for it.
+#[derive(Debug, Clone, Default)]
+pub struct Notify {
+    inner: Rc<NotifyInner>,
+}
+
+impl Notify {
+    /// A `Notify` with no stored permit.
+    pub fn new() -> Notify {
+        Notify::default()
+    }
+
+    /// Wake the longest waiting task, or store a permit if none waits.
+    pub fn notify_one(&self) {
+        let w = self.inner.waiters.borrow_mut().pop_front();
+        match w {
+            Some(w) => w.wake(),
+            None => self.inner.permit.set(true),
+        }
+    }
+
+    /// Wake every task waiting now. Stores no permit.
+    pub fn notify_waiters(&self) {
+        let ws: Vec<_> = self.inner.waiters.borrow_mut().drain(..).collect();
+        for w in ws {
+            w.wake();
+        }
+    }
+
+    /// Wait for a notification.
+    pub fn notified(&self) -> Notified<'_> {
+        Notified {
+            notify: self,
+            waiter: None,
+        }
+    }
+}
+
+/// Future of [`Notify::notified`].
+#[derive(Debug)]
+#[must_use = "futures do nothing unless awaited"]
+pub struct Notified<'a> {
+    notify: &'a Notify,
+    waiter: Option<Rc<Waiter>>,
+}
+
+impl Future for Notified<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        if let Some(w) = &this.waiter {
+            if w.done.get() {
+                this.waiter = None;
+                return Poll::Ready(());
+            }
+            w.register(cx);
+            return Poll::Pending;
+        }
+        let n = &this.notify.inner;
+        if n.permit.replace(false) {
+            return Poll::Ready(());
+        }
+        let w = Rc::new(Waiter::default());
+        w.register(cx);
+        n.waiters.borrow_mut().push_back(w.clone());
+        this.waiter = Some(w);
+        Poll::Pending
+    }
+}
+
+impl Drop for Notified<'_> {
+    fn drop(&mut self) {
+        let Some(w) = self.waiter.take() else { return };
+        if w.done.get() {
+            // Woken by notify_one but dropped before seeing it: pass it on
+            // so the notification is not lost.
+            self.notify.notify_one();
+        } else {
+            remove(&self.notify.inner.waiters, &w);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CancellationToken
+
+#[derive(Debug, Default)]
+struct Node {
+    cancelled: Cell<bool>,
+    waiters: RefCell<Vec<Waker>>,
+    children: RefCell<Vec<Weak<Node>>>,
+}
+
+impl Node {
+    fn cancel(&self) {
+        if self.cancelled.replace(true) {
+            return;
+        }
+        for w in self.waiters.borrow_mut().drain(..) {
+            w.wake();
+        }
+        let children: Vec<_> = self.children.borrow_mut().drain(..).collect();
+        for c in children.iter().filter_map(Weak::upgrade) {
+            c.cancel();
+        }
+    }
+}
+
+/// Tell a group of tasks to stop. Cancelling a token cancels every child
+/// made from it with [`child_token`](Self::child_token), but not its
+/// parent. Clones are the same token.
+#[derive(Debug, Clone, Default)]
+pub struct CancellationToken {
+    node: Rc<Node>,
+}
+
+impl CancellationToken {
+    /// A token that is not cancelled.
+    pub fn new() -> CancellationToken {
+        CancellationToken::default()
+    }
+
+    /// A token cancelled when this one is (or on its own).
+    pub fn child_token(&self) -> CancellationToken {
+        let child = CancellationToken::new();
+        if self.is_cancelled() {
+            child.node.cancelled.set(true);
+        } else {
+            let mut kids = self.node.children.borrow_mut();
+            // Drop records of children that are gone, so a long-lived
+            // parent does not grow without bound.
+            kids.retain(|w| w.strong_count() > 0);
+            kids.push(Rc::downgrade(&child.node));
+        }
+        child
+    }
+
+    /// Cancel this token and its children, waking every waiter.
+    pub fn cancel(&self) {
+        self.node.cancel();
+    }
+
+    /// Whether this token (or a parent) was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.node.cancelled.get()
+    }
+
+    /// Wait until the token is cancelled.
+    pub fn cancelled(&self) -> Cancelled<'_> {
+        Cancelled { token: self }
+    }
+
+    /// A guard that cancels the token when dropped.
+    pub fn drop_guard(self) -> DropGuard {
+        DropGuard { token: Some(self) }
+    }
+}
+
+/// Future of [`CancellationToken::cancelled`].
+#[derive(Debug)]
+#[must_use = "futures do nothing unless awaited"]
+pub struct Cancelled<'a> {
+    token: &'a CancellationToken,
+}
+
+impl Future for Cancelled<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let n = &self.token.node;
+        if n.cancelled.get() {
+            return Poll::Ready(());
+        }
+        let mut ws = n.waiters.borrow_mut();
+        if !ws.iter().any(|w| w.will_wake(cx.waker())) {
+            ws.push(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+}
+
+/// Cancels its token when dropped, unless [`disarm`](Self::disarm)ed.
+#[derive(Debug)]
+pub struct DropGuard {
+    token: Option<CancellationToken>,
+}
+
+impl DropGuard {
+    /// Take the token back without cancelling it.
+    pub fn disarm(mut self) -> CancellationToken {
+        self.token.take().unwrap_or_default()
+    }
+}
+
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        if let Some(t) = self.token.take() {
+            t.cancel();
+        }
+    }
+}

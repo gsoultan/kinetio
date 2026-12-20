@@ -208,6 +208,15 @@ Phase 3 adds the ecosystem: hyper and axum run on kinetio through
 `kinetio::stats()`, thread and park hooks, and `kinetio::topology` (NUMA
 nodes, `Builder::cpus`) help with monitoring and placement.
 
+For protocol clients (SMTP, IMAP and the like) kinetio now covers what
+they used to take from Tokio: an asynchronous DNS resolver
+(`net::lookup_host`, `net::lookup_mx`, `TcpStream::connect_host`) that reads
+`/etc/resolv.conf` and `/etc/hosts` and never blocks a core; core-local
+`sync::Semaphore`, `sync::Notify` and `sync::CancellationToken`;
+`join!`, `select!` and `JoinSet`; and `io::BufStream` with `read_line`
+over the `io::AsyncRead`/`io::AsyncWrite` traits, which `PollStream` and
+`RingStream` implement.
+
 Every change is tested on Linux x86_64 and aarch64 on both drivers, on
 riscv64 under emulation, on macOS, FreeBSD and Windows, with randomised
 cross-thread stress tests, under AddressSanitizer and ThreadSanitizer, with
