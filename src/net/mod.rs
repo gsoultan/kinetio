@@ -7,7 +7,7 @@ mod udp;
 #[cfg(unix)]
 mod unix;
 
-pub use dns::{lookup_host, lookup_mx, Mx, Resolver};
+pub use dns::{lookup_host, lookup_mx, lookup_txt, Mx, Resolver, Txt, TxtStrings};
 pub(crate) use tcp::RecvCore;
 pub use tcp::{Incoming, RecvStream, TcpListener, TcpStream};
 #[cfg(target_os = "linux")]
