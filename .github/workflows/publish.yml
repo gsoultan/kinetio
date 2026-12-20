@@ -3,11 +3,21 @@ name: Publish
 # Publishes kinetio-macros, then kinetio, to crates.io when a GitHub
 # release is published. Needs a crates.io API token (scope: publish-new,
 # publish-update) stored as the CRATES_IO_TOKEN repository secret.
+#
+# The version comes from the release tag: tagging v0.3.0 publishes 0.3.0,
+# whatever Cargo.toml says. ci/set-version.sh writes it into both
+# manifests and Cargo.lock before publishing; afterwards the bump is
+# committed back to the default branch so the repository stays in step.
 
 on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish, e.g. 0.3.0 (empty: publish Cargo.toml as it is)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -19,21 +29,60 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
-      - name: Check the tag matches the crate versions
-        if: github.event_name == 'release'
+      - name: Pick the version
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          INPUT: ${{ inputs.version }}
         run: |
-          tag="${GITHUB_REF_NAME#v}"
-          for manifest in Cargo.toml macros/Cargo.toml; do
-            version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$manifest" | head -1)
-            if [ "$version" != "$tag" ]; then
-              echo "::error::$manifest is version $version but the release tag is $GITHUB_REF_NAME"
-              exit 1
-            fi
-          done
+          if [ "$GITHUB_EVENT_NAME" = release ]; then v="$TAG"; else v="$INPUT"; fi
+          echo "version=${v#v}" >> "$GITHUB_OUTPUT"
+      - name: Set the crate versions from the tag
+        if: steps.version.outputs.version != ''
+        run: ci/set-version.sh "${{ steps.version.outputs.version }}"
+      # --allow-dirty: set-version.sh has just edited Cargo.toml, macros/Cargo.toml
+      # and Cargo.lock, and those edits are what gets published.
       - name: Publish (kinetio-macros first, then kinetio)
-        run: cargo publish --workspace --locked
+        run: cargo publish --workspace --locked --allow-dirty
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+
+  # Commits the new version to the default branch, so the next release
+  # starts from it and Cargo.toml on main matches crates.io. Runs only
+  # after a successful publish, and never moves main's version backwards
+  # (a v0.2.1 patch released after main reached 0.3.0 leaves main alone).
+  # A failure here does not undo the publish; bump main by hand if it fails,
+  # for example because a branch protection rule refuses the push.
+  sync-version:
+    needs: publish
+    if: needs.publish.outputs.version != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - run: rustup toolchain install stable --profile minimal
+      - name: Commit the version bump
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          current=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          newest=$(printf '%s\n%s\n' "$current" "$VERSION" | sort -V | tail -1)
+          # Pre-releases (0.3.0-rc.1) stay off main; sort -V orders them wrongly anyway.
+          if [ "$current" = "$VERSION" ] || [ "$newest" != "$VERSION" ] || [[ "$VERSION" == *-* ]]; then
+            echo "$BRANCH is at $current; leaving it as it is."
+            exit 0
+          fi
+          ci/set-version.sh "$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Release $VERSION [skip ci]"
+          git push origin "HEAD:$BRANCH"
