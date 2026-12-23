@@ -184,3 +184,45 @@ fn multi_core_on_epoll() {
         .unwrap();
     assert_eq!(out, vec![0, 1]);
 }
+
+#[test]
+fn connect_from_a_port() {
+    let rt = rt();
+    rt.block_on(connect_from_a_chosen_port());
+}
+
+/// `connect_from` binds the port asked for, the server sees it, and a
+/// port another socket holds is refused rather than shared.
+async fn connect_from_a_chosen_port() {
+    use std::net::SocketAddr;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    // A free port to bind: one the system just gave out and took back.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let local: SocketAddr = ([127, 0, 0, 1], port).into();
+    let accept = spawn(async move { listener.accept().await.unwrap() });
+    let c = TcpStream::connect_from(addr, local).await.unwrap();
+    assert_eq!(c.local_addr().unwrap(), local);
+    let (_s, peer) = accept.await.unwrap();
+    assert_eq!(peer, local);
+    // The port is taken now, by this connection and by a listener.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = held.local_addr().unwrap();
+    let err = TcpStream::connect_from(addr, busy).await.err().unwrap();
+    assert!(
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable
+        ),
+        "{err:?}"
+    );
+    // Families must match.
+    let v6: SocketAddr = (std::net::Ipv6Addr::LOCALHOST, 0).into();
+    let err = TcpStream::connect_from(addr, v6).await.err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    drop(c);
+}

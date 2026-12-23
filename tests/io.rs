@@ -178,3 +178,23 @@ fn file_open_errors() {
     });
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn tcp_connect_from_a_port() {
+    use kinetio::net::{TcpListener, TcpStream};
+    kinetio::block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let local: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+        let accept = spawn(async move { listener.accept().await.unwrap() });
+        let c = TcpStream::connect_from(addr, local).await.unwrap();
+        let (_s, peer) = accept.await.unwrap();
+        assert_eq!(peer, local);
+        assert_eq!(c.local_addr().unwrap(), local);
+    });
+}
