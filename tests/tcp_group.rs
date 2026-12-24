@@ -97,7 +97,7 @@ fn group_steers_by_receiving_cpu() {
 }
 
 #[test]
-fn every_core_serves_its_own_connections() {
+fn group_gives_every_core_its_own_connections() {
     const PER_CPU: usize = 4;
     let builder = Builder::new().workers(kinetio::topology::cpus().len().clamp(1, 4));
     let cpus = builder.core_cpus();
