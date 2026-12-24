@@ -113,7 +113,7 @@ jobs:
 
   other-cpus:
     # riscv64 runs under qemu user mode, which has no io_uring and no
-    # SO_ATTACH_REUSEPORT_CBPF: the tests use epoll, and the UDP group
+    # SO_ATTACH_REUSEPORT_CBPF: the tests use epoll, and the socket group
     # tests, which need the BPF program, are skipped. loongarch64 is checked
     # without running.
     runs-on: ubuntu-24.04
