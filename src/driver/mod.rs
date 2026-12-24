@@ -31,13 +31,14 @@ use absent::epoll;
 #[cfg(not(target_os = "linux"))]
 use absent::ring;
 
-use std::any::Any;
+use std::alloc::Layout;
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
+use std::ptr::NonNull;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -130,6 +131,51 @@ const FLUSH_ATTEMPTS: u32 = 4;
 /// A multishot result whose data offset the buffer pool works out itself.
 pub(crate) const NO_OFF: u32 = u32::MAX;
 
+/// A value of any type, held only so that it is dropped later: what an
+/// abandoned operation lent to the kernel. Like `Box<dyn Any>`, but its
+/// memory comes from the task-memory recycler, so a read that times out
+/// allocates nothing after warmup.
+struct Keep {
+    value: NonNull<u8>,
+    /// Drops the value and frees its memory. Called once, by `drop`.
+    release: unsafe fn(NonNull<u8>),
+}
+
+impl Keep {
+    fn new<T: 'static>(value: T) -> Keep {
+        /// # Safety
+        /// `p` must come from `Keep::new::<T>` and not be used again.
+        unsafe fn release<T>(p: NonNull<u8>) {
+            // SAFETY: `p` holds a `T` that `new` wrote, in a block that `allocate` returned
+            // for `T`'s layout. The value is moved out before the block is freed.
+            let value = unsafe {
+                let value = p.cast::<T>().as_ptr().read();
+                crate::pool::deallocate(p.as_ptr(), Layout::new::<T>());
+                value
+            };
+            drop(value);
+        }
+        let p = crate::pool::allocate(Layout::new::<T>());
+        // SAFETY: `allocate` returned a block of `T`'s layout and never returns null (it
+        // aborts through `handle_alloc_error`).
+        let value = unsafe {
+            p.cast::<T>().write(value);
+            NonNull::new_unchecked(p)
+        };
+        Keep {
+            value,
+            release: release::<T>,
+        }
+    }
+}
+
+impl Drop for Keep {
+    fn drop(&mut self) {
+        // SAFETY: `release` is the one `new` paired with this value, and `drop` runs once.
+        unsafe { (self.release)(self.value) }
+    }
+}
+
 enum SlotState {
     Free {
         next: u32,
@@ -144,7 +190,7 @@ enum SlotState {
     /// The future was dropped before completion. Whatever the kernel may
     /// still touch is kept alive here until the CQE arrives.
     Orphan {
-        _keep: Option<Box<dyn Any>>,
+        _keep: Option<Keep>,
     },
     /// A multishot request: every CQE is queued until the owner reads it.
     Multi {
@@ -1015,6 +1061,11 @@ impl<T: 'static> Op<T> {
 impl<T: 'static> Unpin for Op<T> {}
 
 impl<T: 'static> Op<T> {
+    /// What the operation owns, while it is in flight.
+    pub(crate) fn data(&self) -> Option<&T> {
+        self.data.as_ref()
+    }
+
     /// The result if the request has completed, without asking to be woken
     /// when it does.
     pub(crate) fn try_take(&mut self) -> Option<(Completion, T)> {
@@ -1104,10 +1155,10 @@ impl<T: 'static> Drop for Op<T> {
                     drop(data.take());
                 }
                 _ => {
-                    let keep: Option<Box<dyn Any>> = if std::mem::size_of::<T>() == 0 {
+                    let keep = if std::mem::size_of::<T>() == 0 {
                         None
                     } else {
-                        data.take().map(|t| Box::new(t) as Box<dyn Any>)
+                        data.take().map(Keep::new)
                     };
                     slot.state = SlotState::Orphan { _keep: keep };
                     let mut sqe = io_uring_sqe::new(IORING_OP_ASYNC_CANCEL, -1);

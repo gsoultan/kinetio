@@ -275,3 +275,88 @@ fn channels_do_not_allocate_per_message() {
     });
     assert_eq!(n, 0, "channels allocated {n} times");
 }
+
+/// Reads given up on: the buffer moves into the operation's slot until the
+/// kernel lets go of it. The read's own `Vec` is the only allocation.
+#[test]
+fn abandoned_reads_allocate_only_their_buffer() {
+    const N: u64 = 1000;
+    let rt = Runtime::new().unwrap();
+    let (server, _client) = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c = spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (s, _) = listener.accept().await.unwrap();
+        (std::rc::Rc::new(s), c.await.unwrap())
+    });
+    let n = measure(&rt, || {
+        let server = server.clone();
+        async move {
+            for _ in 0..N {
+                let read = kinetio::time::timeout(
+                    Duration::from_micros(1),
+                    server.read(Vec::with_capacity(64)),
+                );
+                assert!(read.await.is_err());
+            }
+        }
+    });
+    assert_eq!(n, N, "abandoned reads allocated {n} times");
+}
+
+/// The pool starts a thread when a call finds none idle, even if one is just
+/// about to be, and starting a thread allocates. Warming up includes having
+/// enough threads, so start several first.
+#[test]
+fn spawn_blocking_does_not_allocate() {
+    const THREADS: usize = 16;
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        let all_running = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let calls: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let b = all_running.clone();
+                kinetio::spawn_blocking(move || b.wait().is_leader())
+            })
+            .collect();
+        for c in calls {
+            c.await;
+        }
+    });
+    let n = measure(&rt, || async {
+        for i in 0..1000u64 {
+            assert_eq!(kinetio::spawn_blocking(move || i + 1).await, i + 1);
+        }
+    });
+    assert_eq!(n, 0, "spawn_blocking allocated {n} times");
+}
+
+#[test]
+fn waiting_on_local_sync_does_not_allocate() {
+    use kinetio::sync::{Notify, Semaphore};
+    let rt = Runtime::new().unwrap();
+    let (sem, notify) = (Semaphore::new(1), Notify::new());
+    let n = measure(&rt, || {
+        let (sem, notify) = (sem.clone(), notify.clone());
+        async move {
+            for i in 0..1000 {
+                let held = sem.acquire().await.unwrap();
+                let (s, n) = (sem.clone(), notify.clone());
+                let waiter = spawn(async move {
+                    drop(s.acquire().await.unwrap());
+                    n.notified().await;
+                });
+                kinetio::yield_now().await;
+                drop(held);
+                kinetio::yield_now().await;
+                if i % 2 == 0 {
+                    notify.notify_waiters();
+                } else {
+                    notify.notify_one();
+                }
+                waiter.await.unwrap();
+            }
+        }
+    });
+    assert_eq!(n, 0, "waiting allocated {n} times");
+}

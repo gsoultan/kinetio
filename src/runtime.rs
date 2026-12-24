@@ -22,6 +22,10 @@ use crate::time::Timers;
 /// cross-thread work again.
 const BUDGET: usize = 64;
 
+/// An idle core polls before sleeping only while its idle gaps average less
+/// than the polling limit ([`Builder::spin`]) divided by this.
+const SPIN_GAP_SHARE: u32 = 2;
+
 // ---------------------------------------------------------------------------
 // Shared state: the part of a core that other threads may touch
 // ---------------------------------------------------------------------------
@@ -384,18 +388,15 @@ impl Core {
             self.shared.sleeping.store(false, Relaxed);
             self.driver.borrow_mut().poll()
         } else {
-            let spun = self.spin_max != 0 && self.spin(timeout);
-            if spun {
+            // The gap starts here: polling and then sleeping are one spell.
+            let t0 = (self.spin_max != 0).then(Instant::now);
+            if t0.is_some_and(|t0| self.spin(timeout, t0)) {
                 self.shared.sleeping.store(false, Relaxed);
                 Ok(())
             } else {
                 if let Some(h) = &self.hooks.park {
                     h();
                 }
-                let t0 = (self.spin_max != 0).then(Instant::now);
-                // (When we spun first, the gap is the spin plus this sleep;
-                // counting only the sleep is close enough and keeps a busy
-                // core polling.)
                 let r = self.driver.borrow_mut().park(timeout);
                 self.shared.sleeping.store(false, Relaxed);
                 if let Some(t0) = t0 {
@@ -445,24 +446,26 @@ impl Core {
         std::thread::sleep(pause);
     }
 
-    /// Before sleeping, poll for work for about as long as this core's
-    /// recent idle gaps, if they were short. Returns whether work arrived.
+    /// Before sleeping, poll for work for up to `spin_max`, if this core's
+    /// recent idle gaps were short. `t0` is when the core ran out of work.
+    /// Returns whether work arrived.
     ///
     /// Waking a sleeping thread costs the waker a few microseconds (an
     /// inter-processor interrupt, and a VM exit on virtual machines), which
     /// under a steady stream of requests is more than the work itself.
     /// When gaps are longer than the limit this does nothing, so an idle
     /// or lightly loaded core still sleeps at once and burns no CPU.
-    fn spin(&self, timeout: Option<Duration>) -> bool {
+    fn spin(&self, timeout: Option<Duration>, t0: Instant) -> bool {
         let gap = self.idle_gap_ns.get();
-        if gap >= self.spin_max {
+        // Polling a gap costs its whole length in CPU and saves one sleep and
+        // wake-up, so it pays only while gaps are short.
+        if gap >= self.spin_max / SPIN_GAP_SHARE {
             return false;
         }
         let mut budget = self.spin_max;
         if let Some(t) = timeout {
             budget = budget.min(t.as_nanos().min(u32::MAX as u128) as u32);
         }
-        let t0 = Instant::now();
         loop {
             for _ in 0..16 {
                 // Cheap when idle: with io_uring this reads two ring
@@ -692,11 +695,12 @@ impl Builder {
     }
 
     /// How long an idle core may poll for new work before it sleeps in the
-    /// kernel. Defaults to 50 µs. The core only polls when its recent idle
-    /// gaps were shorter than this, and for about twice their length, so a
-    /// quiet core sleeps at once; under a steady stream of requests this
+    /// kernel. Defaults to 50 µs. The core only polls while its idle gaps
+    /// have lately averaged less than half of this, so a quiet or lightly
+    /// loaded core sleeps at once; under a steady stream of requests this
     /// saves the cost of waking it for each one. `Duration::ZERO` turns it
-    /// off, for the lowest CPU use at the price of throughput.
+    /// off, for the lowest CPU use at the price of throughput; a larger value
+    /// keeps busier cores polling, for lower latency at the price of CPU.
     pub fn spin(mut self, max: Duration) -> Self {
         self.spin = max;
         self
@@ -769,8 +773,9 @@ impl Builder {
     /// The CPU each core will be pinned to, by core index: the list given
     /// to [`cpus`](Self::cpus) (or the CPUs this process may use), repeated
     /// if there are more workers than CPUs. Pass it to
-    /// [`UdpGroup::bind`](crate::net::UdpGroup::bind) so that each core
-    /// receives the datagrams its own CPU took in.
+    /// [`UdpGroup::bind`](crate::net::UdpGroup::bind) or
+    /// [`TcpGroup::bind`](crate::net::TcpGroup::bind) so that each core
+    /// receives the datagrams or connections its own CPU took in.
     pub fn core_cpus(&self) -> Vec<usize> {
         let cpus = self.cpus.clone().unwrap_or_else(sys::allowed_cpus);
         if cpus.is_empty() {

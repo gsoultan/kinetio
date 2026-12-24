@@ -132,6 +132,89 @@ super::raw_socket_impls!(TcpListener, std::net::TcpListener,
     take: |l| std::mem::replace(&mut l.fd.0, -1),
     make: |fd| TcpListener { fd: Fd(fd) });
 
+/// One TCP listener per core, all on the same port, with each connection
+/// accepted by the core running on the CPU that received it.
+///
+/// [`TcpListener::bind_reuseport`] on every core already shares a port, but
+/// the kernel then picks a listener by hashing the connection's addresses,
+/// so most connections are received on one CPU and served by a core on
+/// another. A group attaches a small classic BPF program that picks the
+/// receiving CPU's listener instead. The choice is made once, when the
+/// connection opens, and lasts for its lifetime.
+///
+/// This helps when a connection's packets keep arriving on one CPU, and
+/// that CPU runs a core: the network card's queues (RSS) must be spread
+/// over the same CPUs as the cores. It can hurt when they are not: if all
+/// packets arrive on one CPU, that core gets every connection, where the
+/// hash would spread them. Connections received on a CPU that no core runs
+/// on fall back to the hash. Measure before adopting it.
+///
+/// The group is built before the cores start, because the kernel numbers
+/// the listeners in the order they start listening; each core then takes
+/// its own:
+///
+/// ```no_run
+/// use kinetio::net::TcpGroup;
+///
+/// let builder = kinetio::Builder::new();
+/// let group = TcpGroup::bind("0.0.0.0:8080", &builder.core_cpus())?;
+/// builder.run(|core| {
+///     let listener = group.take(core).unwrap();
+///     async move {
+///         while let Ok((stream, _)) = listener.accept().await {
+///             kinetio::spawn(async move { /* serve stream on this core */ });
+///         }
+///     }
+/// })?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// Closing a listener of the group renumbers the others (the kernel moves
+/// the last one into the gap), so keep every listener open while the group
+/// serves.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct TcpGroup {
+    group: super::group::FdGroup,
+}
+
+#[cfg(target_os = "linux")]
+impl TcpGroup {
+    /// Start one listener per entry of `cpus` on `addr`, all with
+    /// `SO_REUSEPORT`, and steer connections received on `cpus[i]` to
+    /// listener `i`. Pass [`Builder::core_cpus`](crate::Builder::core_cpus)
+    /// so that listener `i` belongs to core `i`. With port 0 every listener
+    /// gets the same port, chosen by the kernel.
+    pub fn bind(addr: impl ToSocketAddrs, cpus: &[usize]) -> io::Result<TcpGroup> {
+        super::group::FdGroup::bind(addr, cpus, |addr| {
+            let mut l = TcpListener::bind_with(addr, true)?;
+            Ok(std::mem::replace(&mut l.fd.0, -1))
+        })
+        .map(|group| TcpGroup { group })
+    }
+
+    /// Take listener `index`, the one that gets the connections received on
+    /// the group's `cpus[index]`. Each listener can be taken once.
+    pub fn take(&self, index: usize) -> io::Result<TcpListener> {
+        self.group.take(index).map(|fd| TcpListener { fd: Fd(fd) })
+    }
+
+    /// How many listeners the group has.
+    pub fn len(&self) -> usize {
+        self.group.len()
+    }
+
+    /// Always false: a group has at least one listener.
+    pub fn is_empty(&self) -> bool {
+        self.group.len() == 0
+    }
+
+    /// The address every listener of the group is bound to.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.group.local_addr()
+    }
+}
+
 /// A TCP connection.
 ///
 /// Reads and writes take buffers by value and return them with the result,
