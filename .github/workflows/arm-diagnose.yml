@@ -21,17 +21,29 @@ jobs:
           b() { name=$1; shift; "$@" test --release --test stress --no-run --target-dir /tmp/t-$name
                 cp "$(find /tmp/t-$name/release -name 'stress-*' -type f -executable | head -1)" /tmp/stress-$name; }
           export CARGO_PROFILE_RELEASE_DEBUG=1
-          b r1101-new cargo +1.101.0
-          b r1100-new cargo +1.100.1
-          RUSTFLAGS="-C target-feature=-outline-atomics" b llsc-new cargo +1.100.1
+          b plain cargo +1.101.0
+          git checkout db1abd8 -- src/runtime.rs
+          b split cargo +1.101.0
+          RUSTFLAGS="-C target-feature=-outline-atomics" b split-llsc cargo +1.100.1
+          git checkout HEAD -- src
       - name: Time them in turn
         run: |
           for i in $(seq 10); do
-            for b in r1101-new r1100-new llsc-new; do
-              for t in wakes_aborts oneshot_races mpsc_values ""; do
+            for b in plain split split-llsc; do
+              for t in wakes_aborts ""; do
                 s=$(date +%s%N); r=0
-                STRESS_ROUNDS=60 timeout 60 /tmp/stress-$b $t > /tmp/out 2>&1 || r=$?
+                STRESS_ROUNDS=60 timeout 25 /tmp/stress-$b $t > /tmp/out 2>&1 || r=$?
                 echo "RESULT $b ${t:-all} $(( ($(date +%s%N)-s)/1000000 )) ms exit $r"
               done
             done
+          done
+      - name: Where the time goes
+        run: |
+          sudo apt-get install -y -q linux-tools-$(uname -r) > /dev/null || true
+          sudo sysctl -q kernel.perf_event_paranoid=-1
+          for b in plain split; do
+            STRESS_ROUNDS=600 perf record -e cpu-clock --call-graph fp -o /tmp/p timeout 20 /tmp/stress-$b wakes_aborts > /dev/null 2>&1 || true
+            echo "PERF == $b"
+            perf report -i /tmp/p --no-children --no-inline -g none -s comm,sym --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -25 | sed 's/^/PERF /' || true
+            perf report -i /tmp/p --no-children -g caller,2,callee,function,percent --max-stack 7 -s sym --stdio 2>/dev/null | grep -A60 -E '__aarch64_(cas8|swp|ldadd8)' | grep -v '^$' | head -110 | sed 's/^/STACK /' || true
           done
