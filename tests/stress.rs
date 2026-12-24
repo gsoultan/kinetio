@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -72,11 +72,45 @@ impl Drop for Tracked {
     }
 }
 
+/// Wakers left for other threads to find.
+///
+/// The other cores look here in a tight loop, so they only take the lock when
+/// there is something to take, and the lock has a cache line to itself (which
+/// also keeps it off the `Arc`'s counts). Otherwise a core that needs either
+/// can starve on ARM without LSE atomics, which Rust 1.101.0 leaves off
+/// (rust-lang/rust#166418).
+#[derive(Default)]
+struct Board {
+    waiting: OwnLine<AtomicUsize>,
+    wakers: OwnLine<Mutex<Vec<Waker>>>,
+}
+
+#[derive(Default)]
+#[repr(align(128))]
+struct OwnLine<T>(T);
+
+impl Board {
+    fn post(&self, w: Waker) {
+        let mut wakers = self.wakers.0.lock().unwrap();
+        wakers.push(w);
+        self.waiting.0.store(wakers.len(), SeqCst);
+    }
+
+    fn take(&self) -> Vec<Waker> {
+        if self.waiting.0.load(SeqCst) == 0 {
+            return Vec::new();
+        }
+        let mut wakers = self.wakers.0.lock().unwrap();
+        self.waiting.0.store(0, SeqCst);
+        std::mem::take(&mut *wakers)
+    }
+}
+
 /// Pending until `flag` is set; its waker is left where other threads
 /// can wake it (by value, by reference, or through clones).
 struct Gate {
     flag: Arc<AtomicBool>,
-    board: Arc<Mutex<Vec<Waker>>>,
+    board: Arc<Board>,
 }
 
 impl Future for Gate {
@@ -85,7 +119,7 @@ impl Future for Gate {
         if self.flag.load(SeqCst) {
             return Poll::Ready(());
         }
-        self.board.lock().unwrap().push(cx.waker().clone());
+        self.board.post(cx.waker().clone());
         if self.flag.load(SeqCst) {
             Poll::Ready(())
         } else {
@@ -101,7 +135,7 @@ fn wakes_aborts_and_joins_across_cores() {
     let dog = watchdog("wakes_aborts_and_joins_across_cores", 120);
     let live = Arc::new(AtomicUsize::new(0));
     for round in 0..rounds(20) {
-        let board: Arc<Mutex<Vec<Waker>>> = Arc::default();
+        let board: Arc<Board> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let (live2, board2, stop2) = (live.clone(), board.clone(), stop.clone());
         let out = Builder::new()
@@ -153,15 +187,7 @@ fn wakes_aborts_and_joins_across_cores() {
                     } else {
                         // Wake whatever is on the board, in random ways.
                         while !stop.load(SeqCst) {
-                            // Skip a busy board. Three cores queueing for one
-                            // lock in a tight loop starve the core that needs
-                            // it on ARM without LSE atomics (which Rust 1.101.0
-                            // leaves off: rust-lang/rust#166418).
-                            let ws: Vec<Waker> = match board.try_lock() {
-                                Ok(mut b) => std::mem::take(&mut *b),
-                                Err(TryLockError::WouldBlock) => Vec::new(),
-                                Err(e) => panic!("{e}"),
-                            };
+                            let ws = board.take();
                             for w in ws {
                                 match rng.below(4) {
                                     0 => w.wake(),
@@ -187,7 +213,7 @@ fn wakes_aborts_and_joins_across_cores() {
             .unwrap();
         assert!(out[0] > 0);
         // Wakers left on the board keep their tasks' memory, not the futures.
-        board.lock().unwrap().clear();
+        board.take();
         assert_eq!(live.load(SeqCst), 0, "round {round}: futures leaked");
     }
     dog.store(true, SeqCst);
