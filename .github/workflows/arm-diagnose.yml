@@ -23,30 +23,15 @@ jobs:
           export CARGO_PROFILE_RELEASE_DEBUG=1
           b r1100 cargo +1.100.1
           b r1101 cargo +1.101.0
-          RUSTFLAGS="-C target-feature=+lse" b r1101-lse cargo +1.101.0
           RUSTFLAGS="-C target-feature=-outline-atomics" b r1100-llsc cargo +1.100.1
-          # The same code, with the switch the standard library should have set.
-          cat >> tests/stress.rs <<'R'
-          #[used]
-          #[link_section = ".init_array"]
-          static ON: extern "C" fn() = { extern "C" fn on() { extern "C" { fn __rust_enable_lse(); } unsafe { __rust_enable_lse() } } on };
-          R
-          b r1101-switch cargo +1.101.0
-          git checkout tests/stress.rs
       - name: Time them in turn
         run: |
           for i in $(seq 5); do
-            for b in r1100 r1100-llsc r1101 r1101-lse r1101-switch; do
-              for t in wakes_aborts ""; do
+            for b in r1100 r1100-llsc r1101; do
+              for t in wakes_aborts oneshot_races ""; do
                 s=$(date +%s%N); r=0
-                STRESS_ROUNDS=20 timeout 40 /tmp/stress-$b $t > /tmp/out 2>&1 || r=$?
+                STRESS_ROUNDS=60 timeout 100 /tmp/stress-$b $t > /tmp/out 2>&1 || r=$?
                 echo "RESULT $b ${t:-all} $(( ($(date +%s%N)-s)/1000000 )) ms exit $r"
               done
             done
           done
-      - name: Where the time goes
-        run: |
-          sudo apt-get install -y -q linux-tools-$(uname -r) > /dev/null || true
-          sudo sysctl -q kernel.perf_event_paranoid=-1
-          STRESS_ROUNDS=20 perf record -e cpu-clock -g -o /tmp/p timeout 10 /tmp/stress-r1101 wakes_aborts > /dev/null || true
-          perf report -i /tmp/p --no-children -g caller,0.5,callee --stdio 2>/dev/null | head -150 | sed 's/^/PERF /' || true

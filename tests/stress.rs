@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -153,7 +153,15 @@ fn wakes_aborts_and_joins_across_cores() {
                     } else {
                         // Wake whatever is on the board, in random ways.
                         while !stop.load(SeqCst) {
-                            let ws: Vec<Waker> = std::mem::take(&mut *board.lock().unwrap());
+                            // Skip a busy board. Three cores queueing for one
+                            // lock in a tight loop starve the core that needs
+                            // it on ARM without LSE atomics (which Rust 1.101.0
+                            // leaves off: rust-lang/rust#166418).
+                            let ws: Vec<Waker> = match board.try_lock() {
+                                Ok(mut b) => std::mem::take(&mut *b),
+                                Err(TryLockError::WouldBlock) => Vec::new(),
+                                Err(e) => panic!("{e}"),
+                            };
                             for w in ws {
                                 match rng.below(4) {
                                     0 => w.wake(),
