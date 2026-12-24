@@ -161,7 +161,7 @@ deadline is passed to the park call.
 Grows on demand to 512 threads, idle threads exit after 10 s. One
 recycled block per call holds the closure, result and waker; an atomic state
 word decides which side, the pool thread or the handle, drops the result and
-frees the block.
+frees the block. Starting a pool thread still allocates.
 
 ## Phased plan
 
