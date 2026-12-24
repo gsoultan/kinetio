@@ -593,7 +593,8 @@ which hides the cost.
 
 The fix: before sleeping, a core polls for work for up to 50 µs, but only
 while its recent idle gaps have been shorter than that
-(`Builder::spin`, see docs/DESIGN.md). kinetio now reaches 0.94–0.97x of
+(`Builder::spin`, see docs/DESIGN.md; the limit on the gaps has since been
+halved, see "Less idle polling" below). kinetio now reaches 0.94–0.97x of
 Tokio with 3 server cores, within noise, and it went from 0.50x to 0.94x at
 1000 connections. An idle core still sleeps at once: a 4-core runtime with
 nothing to do uses 0.1% of a core per worker with or without the change.
@@ -821,3 +822,44 @@ the kinetio rows count their polling as CPU per request.
   made no measurable difference, so the gap is most likely on the send
   side. On two cores tachyon and hyper on kinetio are within this
   machine's run-to-run noise.
+
+## Steering TCP connections by CPU
+
+`cd bench && cargo run --release -- tcpmulti --quick` (`bench/src/tcpmulti.rs`)
+on a 4-vCPU VM, io_uring. 64 blocking clients, pinned over the server's CPUs,
+send 64 bytes and wait for the echo. Medians of 5 runs taken in turn, lowest
+and highest in brackets.
+
+| server cores | listeners | requests/s | p50 | server CPU/request |
+|---:|---|---:|---:|---:|
+| 4 | `bind_reuseport` (hash) | 261k (231k to 271k) | 221 µs | 6.98 µs |
+| 4 | `TcpGroup` | **769k** (625k to 846k) | **83 µs** | **2.43 µs** |
+| 3 | `bind_reuseport` (hash) | 209k (193k to 233k) | 284 µs | 6.45 µs |
+| 3 | `TcpGroup` | **608k** (547k to 670k) | **104 µs** | **2.28 µs** |
+
+This is the best case. On loopback a packet is received on the CPU that sent
+it, so every connection arrives on a CPU that runs a core, in equal shares,
+and the wake-ups between CPUs disappear. Over a real network the gain depends
+on how the card spreads its queues, and it can be zero or negative.
+
+## Less idle polling
+
+A core used to poll while its idle gaps averaged under 50 µs, counting only
+the part of a gap it slept through, which kept lightly loaded cores polling.
+It now counts the whole gap and stops at 25 µs. One server core, 200
+connections, 64-byte echo at a fixed rate, same VM; three medians of 3 runs
+each:
+
+| messages/s | server CPU/message before | after |
+|---:|---:|---:|
+| 10,000 | 44.4, 56.5, 62.8 µs | **14.9, 13.7, 14.4 µs** |
+| 20,000 | 35.9, 36.4, 37.9 µs | 22.4, 23.6, 34.6 µs |
+| 40,000 | 24.8, 24.9, 24.8 µs | 24.8, 24.8, 24.9 µs |
+| 100,000 | 10.0, 9.9, 9.9 µs | 9.9, 9.9, 9.9 µs |
+
+The price is throughput where one side always waits for the other. hyper on 3
+cores with 64 connections went from 174k (149k to 200k) to 159k (127k to 189k)
+requests/s, medians of 14 runs taken in turn, with 5% less CPU per request. A
+single connection fetching 128 KiB replies one at a time over `RingStream`
+lost 13-25%, with 15-23% less CPU per reply. `Builder::spin` of 100 µs brings
+back the old limit on the gaps.

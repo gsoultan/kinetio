@@ -156,6 +156,25 @@ kinetio::Builder::new().run(|core| async move {
 })?;
 ```
 
+On Linux, `net::TcpGroup` can instead hand each connection to the core
+running on the CPU that received it, so it stays on one CPU:
+
+```rust
+let builder = kinetio::Builder::new();
+let group = kinetio::net::TcpGroup::bind("0.0.0.0:8080", &builder.core_cpus())?;
+builder.run(|core| {
+    let listener = group.take(core).unwrap();
+    async move { /* accept on this core's listener */ }
+})?;
+```
+
+With clients on the server's CPUs, the best case, a 4-core echo serves 769k
+requests/s this way against 261k with the kernel's hash
+([numbers](docs/BENCHMARKS.md#steering-tcp-connections-by-cpu)). It helps only
+when the network card spreads its queues over the same CPUs as the cores; if
+packets arrive on one CPU, one core gets every connection. Measure with your
+own traffic first.
+
 ### UDP on several cores
 
 `UdpSocket::bind_reuseport` gives every core its own socket on one port,

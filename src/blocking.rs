@@ -5,98 +5,124 @@
 //! returns a future for its result, so the core keeps serving I/O.
 //!
 //! The pool grows on demand up to a limit and idle threads exit after a while.
-//! Each call makes exactly one allocation, which holds the closure, the result
-//! and the waker together.
+//! Each call uses one block of memory, which holds the closure, the result and
+//! the waker together. It comes from the calling thread's task-memory recycler
+//! and goes back to it with the handle, so after warmup a call whose handle is
+//! awaited does not allocate.
 
+use std::alloc::Layout;
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU8, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::task::{Context, Poll};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
-
-use crate::atomic_waker::AtomicWaker;
 
 const MAX_THREADS: usize = 512;
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
-trait Job: Send + Sync {
-    fn run(&self);
-}
+/// A waker is in the block, for the pool thread to take.
+const WAKER: u8 = 1;
+/// The pool thread has finished with the closure and closed the waker slot:
+/// `DONE` follows at once.
+const FINISHING: u8 = 2;
+/// The result is stored, and the pool thread is done with the block.
+const DONE: u8 = 4;
+/// The handle is gone: the pool thread frees the block.
+const HANDLE_GONE: u8 = 8;
 
-trait Output<T>: Send + Sync {
-    fn poll_output(&self, cx: &mut Context<'_>) -> Poll<std::thread::Result<T>>;
-}
-
-const PENDING: u8 = 0;
-const DONE: u8 = 1;
-const TAKEN: u8 = 2;
-
-struct Cell<F, T> {
+/// The part of a call's block that the handle uses.
+///
+/// `result` belongs to the pool thread until `DONE` is set, then to the
+/// handle. `waker` belongs to the handle, except that a pool thread that
+/// sets `FINISHING` and finds `WAKER` set owns it from then on.
+struct Shared<T> {
     state: AtomicU8,
-    func: UnsafeCell<Option<F>>,
+    /// Layout of the whole block, which the handle cannot name.
+    layout: Layout,
     result: UnsafeCell<Option<std::thread::Result<T>>>,
-    waker: AtomicWaker,
+    waker: UnsafeCell<Option<Waker>>,
 }
 
-// SAFETY: `func` is taken once by the pool thread that dequeued the job, and `result` is
-// written by that thread before `state` becomes `DONE` (Release) and read by the handle only
-// after it sees `DONE` (Acquire). So `F` and `T` only ever move between threads, never get
-// shared.
-unsafe impl<F: Send, T: Send> Send for Cell<F, T> {}
-// SAFETY: see `Send` above.
-unsafe impl<F: Send, T: Send> Sync for Cell<F, T> {}
+/// One call's memory, from the task-memory recycler. `shared` comes first,
+/// so a pointer to the block is also a pointer to it.
+#[repr(C)]
+struct Block<F, T> {
+    shared: Shared<T>,
+    func: UnsafeCell<Option<F>>,
+}
 
-impl<F, T> Job for Cell<F, T>
-where
-    F: FnOnce() -> T + Send,
-    T: Send,
-{
-    fn run(&self) {
-        // SAFETY: only the one pool thread that dequeued this job runs it, once.
-        let Some(f) = (unsafe { (*self.func.get()).take() }) else {
-            return;
-        };
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-        // SAFETY: the handle does not read `result` until `state` is `DONE`, which we set after
-        // this write.
-        unsafe { *self.result.get() = Some(r) };
-        self.state.store(DONE, Release);
-        self.waker.wake();
+/// A queued call. Every one is run, exactly once.
+struct Job {
+    block: NonNull<()>,
+    run: unsafe fn(NonNull<()>),
+}
+
+// SAFETY: `spawn_blocking` requires the closure and its result to be `Send`, and the block is
+// shared with the handle only as described on `Shared`.
+unsafe impl Send for Job {}
+
+impl Job {
+    fn run(self) {
+        // SAFETY: `run` was paired with this block by `spawn_blocking`, and `self` is consumed,
+        // so it runs once.
+        unsafe { (self.run)(self.block) }
     }
 }
 
-impl<F, T> Output<T> for Cell<F, T>
+/// Run the closure in `block` and hand its result to the handle.
+///
+/// # Safety
+/// `block` must be a `Block<F, T>` made by `spawn_blocking`, and this must
+/// be called once for it.
+unsafe fn run<F, T>(block: NonNull<()>)
 where
-    F: FnOnce() -> T + Send,
-    T: Send,
+    F: FnOnce() -> T,
 {
-    fn poll_output(&self, cx: &mut Context<'_>) -> Poll<std::thread::Result<T>> {
-        match self.state.load(Acquire) {
-            DONE => {}
-            // Polled again after it returned the result: nothing more comes.
-            TAKEN => return Poll::Pending,
-            _ => {
-                self.waker.register(cx.waker());
-                if self.state.load(Acquire) != DONE {
-                    return Poll::Pending;
-                }
-            }
+    let block = block.cast::<Block<F, T>>().as_ptr();
+    // SAFETY: the block stays allocated until both `DONE` and `HANDLE_GONE` are set, and only
+    // this call sets `DONE`. `addr_of!` keeps to the fields this thread owns at each step (see
+    // `Shared`): the closure, and the result until `DONE`.
+    let (state, waker) = unsafe {
+        let shared = ptr::addr_of!((*block).shared);
+        let state = &(*shared).state;
+        if let Some(f) = (*(*block).func.get()).take() {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            *(*shared).result.get() = Some(r);
         }
-        self.state.store(TAKEN, Relaxed);
-        // SAFETY: we saw `DONE` (Acquire), so the pool thread's write to `result` is visible
-        // and finished; only this handle reads it.
-        match unsafe { (*self.result.get()).take() } {
-            Some(r) => Poll::Ready(r),
-            None => Poll::Pending,
-        }
+        let waker = if state.fetch_or(FINISHING, AcqRel) & WAKER != 0 {
+            (*(*shared).waker.get()).take()
+        } else {
+            None
+        };
+        (state.fetch_or(DONE, AcqRel), waker)
+    };
+    // From here on the block may already be freed, unless the handle went
+    // away first and left that to us.
+    if state & HANDLE_GONE != 0 {
+        // SAFETY: both sides are done with the block, so it is ours alone. The result is moved
+        // out first, so that dropping it cannot leave the block half freed.
+        let result = unsafe {
+            let result = (*(*block).shared.result.get()).take();
+            ptr::drop_in_place(block);
+            // Not into this thread's recycler: it never takes blocks.
+            crate::pool::free(block.cast(), Layout::new::<Block<F, T>>());
+            result
+        };
+        // Nobody is left to see a panic in the result's destructor; it must
+        // not take the pool thread down.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(result)));
+    }
+    if let Some(w) = waker {
+        w.wake();
     }
 }
 
 struct State {
-    queue: VecDeque<Arc<dyn Job>>,
+    queue: VecDeque<Job>,
     threads: usize,
     idle: usize,
 }
@@ -132,7 +158,6 @@ fn worker() {
         if let Some(job) = st.queue.pop_front() {
             drop(st);
             job.run();
-            drop(job);
             st = lock(pool);
             continue;
         }
@@ -162,13 +187,30 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let cell = Arc::new(Cell {
-        state: AtomicU8::new(PENDING),
-        func: UnsafeCell::new(Some(f)),
-        result: UnsafeCell::new(None),
-        waker: AtomicWaker::new(),
-    });
-    let job: Arc<dyn Job> = cell.clone();
+    let layout = Layout::new::<Block<F, T>>();
+    let block = crate::pool::allocate(layout).cast::<Block<F, T>>();
+    // SAFETY: `allocate` returned a block of this layout, and never returns null (it aborts
+    // through `handle_alloc_error`).
+    let block = unsafe {
+        block.write(Block {
+            shared: Shared {
+                state: AtomicU8::new(0),
+                layout,
+                result: UnsafeCell::new(None),
+                waker: UnsafeCell::new(None),
+            },
+            func: UnsafeCell::new(Some(f)),
+        });
+        NonNull::new_unchecked(block)
+    };
+    // Made first, so that the block is freed even if something below panics.
+    let handle = BlockingHandle {
+        shared: block.cast(),
+    };
+    let job = Job {
+        block: block.cast(),
+        run: run::<F, T>,
+    };
     let pool = pool();
     let mut st = lock(pool);
     st.queue.push_back(job);
@@ -195,13 +237,19 @@ where
             }
         }
     }
-    BlockingHandle { inner: cell }
+    handle
 }
 
 /// Future for the result of [`spawn_blocking`].
 pub struct BlockingHandle<T> {
-    inner: Arc<dyn Output<T>>,
+    shared: NonNull<Shared<T>>,
 }
+
+// SAFETY: only `spawn_blocking` makes handles, and it requires `T: Send`. The handle's side of
+// the block may be used from any one thread at a time, which `&mut self` ensures.
+unsafe impl<T> Send for BlockingHandle<T> {}
+// SAFETY: nothing can be done with a `&BlockingHandle` that touches the block.
+unsafe impl<T> Sync for BlockingHandle<T> {}
 
 impl<T> std::fmt::Debug for BlockingHandle<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -213,10 +261,161 @@ impl<T> Future for BlockingHandle<T> {
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        match self.inner.poll_output(cx) {
-            Poll::Ready(Ok(v)) => Poll::Ready(v),
-            Poll::Ready(Err(p)) => std::panic::resume_unwind(p),
-            Poll::Pending => Poll::Pending,
+        // SAFETY: the block stays allocated until this handle is dropped.
+        let shared = unsafe { self.shared.as_ref() };
+        let mut state = shared.state.load(Acquire);
+        if state & FINISHING == 0 {
+            // Take the waker slot back (if it was filled), fill it, and
+            // offer it again.
+            state = shared.state.fetch_and(!WAKER, AcqRel);
+            if state & FINISHING == 0 {
+                // SAFETY: `WAKER` is clear and `FINISHING` was not set before we cleared it, so
+                // the pool thread does not touch the slot.
+                let slot = unsafe { &mut *shared.waker.get() };
+                match slot {
+                    Some(w) if w.will_wake(cx.waker()) => {}
+                    _ => *slot = Some(cx.waker().clone()),
+                }
+                state = shared.state.fetch_or(WAKER, AcqRel);
+                if state & FINISHING == 0 {
+                    return Poll::Pending;
+                }
+            }
+            // It finished while we did that, and may not have seen our waker.
+            state = shared.state.load(Acquire);
         }
+        if state & DONE == 0 {
+            // The result is a few instructions away.
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        // SAFETY: `DONE` is set (Acquire), so the pool thread's write of the result is visible
+        // and it is ours now.
+        match unsafe { (*shared.result.get()).take() } {
+            Some(Ok(v)) => Poll::Ready(v),
+            Some(Err(p)) => std::panic::resume_unwind(p),
+            // Polled again after it returned the result: nothing more comes.
+            None => Poll::Pending,
+        }
+    }
+}
+
+impl<T> Drop for BlockingHandle<T> {
+    fn drop(&mut self) {
+        let p = self.shared.as_ptr();
+        // SAFETY: the block stays allocated until both `DONE` and `HANDLE_GONE` are set, and we
+        // set the latter only here. If `DONE` was set first the block is ours alone: its
+        // closure is gone, so dropping `Shared` drops all that is left. The result is moved out
+        // first, so that a panic in its destructor cannot leave the block half freed.
+        let result = unsafe {
+            if (*p).state.fetch_or(HANDLE_GONE, AcqRel) & DONE == 0 {
+                return;
+            }
+            let layout = (*p).layout;
+            let result = (*(*p).result.get()).take();
+            ptr::drop_in_place(p);
+            crate::pool::deallocate(p.cast(), layout);
+            result
+        };
+        drop(result);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use std::task::Wake;
+
+    struct Unpark(std::thread::Thread);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    fn poll<T>(h: &mut BlockingHandle<T>) -> Poll<T> {
+        // A new waker each time, so that every poll replaces the last one.
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        Pin::new(h).poll(&mut Context::from_waker(&waker))
+    }
+
+    fn wait<T>(mut h: BlockingHandle<T>) -> T {
+        loop {
+            if let Poll::Ready(v) = poll(&mut h) {
+                return v;
+            }
+            std::thread::park();
+        }
+    }
+
+    /// Counts its drops.
+    struct Counted(Arc<AtomicUsize>);
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, SeqCst);
+        }
+    }
+
+    const ROUNDS: usize = if cfg!(miri) { 60 } else { 20_000 };
+
+    /// Needs no runtime, so Miri can check it. Every closure and every
+    /// result is dropped once, whichever side lets go of the block last.
+    #[test]
+    fn results_and_drops_race() {
+        let (closures, results) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        for i in 0..ROUNDS {
+            let (c, r) = (Counted(closures.clone()), Counted(results.clone()));
+            let mut h = spawn_blocking(move || {
+                let _c = c;
+                (i, r)
+            });
+            match i % 4 {
+                0 => drop(h),
+                1 => drop((poll(&mut h), h)),
+                2 => {
+                    // Polled here first, then moved to another thread.
+                    let got = match poll(&mut h) {
+                        Poll::Ready(v) => v.0,
+                        Poll::Pending => std::thread::spawn(move || wait(h).0).join().unwrap(),
+                    };
+                    assert_eq!(got, i);
+                }
+                _ => assert_eq!(wait(h).0, i),
+            }
+        }
+        // Calls whose handle is gone may still be running.
+        while results.load(SeqCst) < ROUNDS {
+            std::thread::yield_now();
+        }
+        assert_eq!(closures.load(SeqCst), ROUNDS);
+        assert_eq!(results.load(SeqCst), ROUNDS);
+    }
+
+    /// A result whose destructor panics after the handle went away does not
+    /// take the pool thread with it.
+    #[test]
+    fn panicking_result_destructor_is_contained() {
+        struct Bad;
+        impl Drop for Bad {
+            fn drop(&mut self) {
+                if !std::thread::panicking() {
+                    std::panic::resume_unwind(Box::new(()));
+                }
+            }
+        }
+        for _ in 0..4 {
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let d = dropped.clone();
+            drop(spawn_blocking(move || {
+                while d.load(SeqCst) == 0 {
+                    std::thread::yield_now();
+                }
+                Bad
+            }));
+            dropped.store(1, SeqCst);
+        }
+        assert_eq!(wait(spawn_blocking(|| 7)), 7);
     }
 }

@@ -129,6 +129,14 @@ pub(crate) fn allocate(layout: Layout) -> *mut u8 {
     p
 }
 
+/// Free memory obtained from [`allocate`] with the same `layout` to the
+/// global allocator, for a thread that would never reuse it.
+pub(crate) unsafe fn free(p: *mut u8, layout: Layout) {
+    let layout = class_of(layout).map_or(layout, class_layout);
+    // SAFETY: the caller got `p` from `allocate`, which used this layout.
+    unsafe { alloc::dealloc(p, layout) }
+}
+
 /// Return memory obtained from [`allocate`] with the same `layout`.
 #[inline]
 pub(crate) unsafe fn deallocate(p: *mut u8, layout: Layout) {

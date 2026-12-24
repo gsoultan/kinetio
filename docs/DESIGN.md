@@ -61,9 +61,12 @@ Before sleeping, a core may poll for new work for up to `Builder::spin`
 (50 µs by default). Waking a sleeping thread costs whoever wakes it several
 microseconds (an inter-processor interrupt, plus a VM exit on virtual
 machines), which under a steady stream of small requests is more than the
-request itself. The core keeps a running estimate of its idle gaps and polls
-only while that estimate is under the limit, so an idle or lightly loaded
-core still sleeps at once and burns no CPU. Polling is cheap with io_uring:
+request itself. The core keeps a running estimate of its idle gaps, each
+measured from running out of work to the next work (polling and sleeping
+together), and polls only while that estimate is under half the limit.
+Polling a gap costs its whole length in CPU and saves one sleep and wake-up,
+so it pays only for short gaps; an idle or lightly loaded core sleeps at
+once and burns no CPU. Polling is cheap with io_uring:
 it reads the ring's counters and its task-work flag, and enters the kernel
 only when there is something to collect.
 
@@ -155,8 +158,10 @@ deadline is passed to the park call.
 
 ### Blocking pool (`src/blocking.rs`)
 
-Grows on demand to 512 threads, idle threads exit after 10 s. One allocation
-per call holds the closure, result and waker.
+Grows on demand to 512 threads, idle threads exit after 10 s. One
+recycled block per call holds the closure, result and waker; an atomic state
+word decides which side, the pool thread or the handle, drops the result and
+frees the block.
 
 ## Phased plan
 
@@ -212,7 +217,10 @@ per call holds the closure, result and waker.
      so the group binds them all on one thread before the cores start and
      each core then takes its own; that is why it is a separate type
      rather than a per-core `bind`. cBPF needs no privileges, unlike an
-     eBPF `SK_REUSEPORT` program.
+     eBPF `SK_REUSEPORT` program. `net::TcpGroup` does the same for TCP
+     listeners, where the choice is made once per connection, when it
+     opens. It is optional because it only helps when the CPUs that
+     receive connections are the ones the cores run on, and evenly loaded.
    * Zero-copy send, Unix datagrams and metadata. Done:
      `TcpStream::write_zc` submits `IORING_OP_SEND_ZC`, which posts two
      completions: the result (flagged `F_MORE`), then a notification once
@@ -375,5 +383,7 @@ would report it. Out-of-memory aborts as everywhere in Rust.
   notification that it no longer reads the buffer, so the buffer is safe to
   reuse when it comes back. Kernels without `IORING_OP_SEND_ZC` (before
   6.0) and the epoll backend fall back to a copying send.
-* `spawn_blocking` and cross-core `spawn_on` are not allocation-free
-  (one allocation each).
+* Cross-core `spawn_on` is not allocation-free (one allocation per call).
+* `io::RingStream` frees its write buffers when a connection goes idle only
+  if they grew past 64 KiB, and only once a read finds nothing to read. A
+  connection that never reads keeps them until it is dropped.

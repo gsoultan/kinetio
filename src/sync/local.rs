@@ -6,8 +6,9 @@
 //! cell, and none is `Send`. To coordinate across cores, use the channels in
 //! [`sync`](crate::sync).
 //!
-//! Waiting allocates one small record per waiter only when it has to wait.
-//! Waking is FIFO.
+//! Waiting takes one small record per waiter, only when it has to wait, and
+//! the records are reused, so after warmup it allocates nothing. Waking is
+//! FIFO.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -24,7 +25,7 @@ struct Waiter {
     /// Set by the waker side: permits granted, or a notification delivered.
     done: Cell<bool>,
     /// Permits wanted (semaphores only).
-    want: usize,
+    want: Cell<usize>,
 }
 
 impl Waiter {
@@ -44,8 +45,64 @@ impl Waiter {
     }
 }
 
-fn remove(q: &RefCell<VecDeque<Rc<Waiter>>>, w: &Rc<Waiter>) {
-    q.borrow_mut().retain(|x| !Rc::ptr_eq(x, w));
+/// Finished waiters kept for reuse; more than this are freed.
+const SPARE_WAITERS: usize = 64;
+
+/// The tasks waiting on one object, in order, and records to reuse.
+#[derive(Debug, Default)]
+struct Waiters {
+    queue: RefCell<VecDeque<Rc<Waiter>>>,
+    spare: RefCell<Vec<Rc<Waiter>>>,
+}
+
+impl Waiters {
+    /// Queue the current task at the back.
+    fn wait(&self, want: usize, cx: &Context<'_>) -> Rc<Waiter> {
+        let w = self.spare.borrow_mut().pop().unwrap_or_default();
+        w.want.set(want);
+        w.register(cx);
+        self.queue.borrow_mut().push_back(w.clone());
+        w
+    }
+
+    fn pop(&self) -> Option<Rc<Waiter>> {
+        self.queue.borrow_mut().pop_front()
+    }
+
+    fn remove(&self, w: &Rc<Waiter>) {
+        self.queue.borrow_mut().retain(|x| !Rc::ptr_eq(x, w));
+    }
+
+    /// Wake every task waiting now.
+    fn wake_all(&self) {
+        let mut queue = std::mem::take(&mut *self.queue.borrow_mut());
+        for w in queue.drain(..) {
+            w.wake();
+        }
+        // Put the emptied queue back, to keep its memory.
+        let mut now = self.queue.borrow_mut();
+        if now.is_empty() {
+            *now = queue;
+        }
+    }
+
+    /// Keep a finished waiter for the next task that waits.
+    fn recycle(&self, w: Rc<Waiter>) {
+        // Only if nothing else refers to it, so that it cannot be woken
+        // for its previous user.
+        if Rc::strong_count(&w) != 1 {
+            return;
+        }
+        let old = w.waker.take();
+        w.done.set(false);
+        let mut spare = self.spare.borrow_mut();
+        if spare.len() < SPARE_WAITERS {
+            spare.push(w);
+        }
+        drop(spare);
+        // Dropped last: it may free a task, which may run other code.
+        drop(old);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -67,21 +124,21 @@ impl std::error::Error for AcquireError {}
 struct SemInner {
     permits: Cell<usize>,
     closed: Cell<bool>,
-    waiters: RefCell<VecDeque<Rc<Waiter>>>,
+    waiters: Waiters,
 }
 
 impl SemInner {
     /// Hand permits to waiters at the front, in order, while they fit.
     fn grant(&self) {
         loop {
-            let front = self.waiters.borrow().front().cloned();
-            let Some(w) = front else { return };
-            if w.want > self.permits.get() {
-                return;
+            let want = match self.waiters.queue.borrow().front() {
+                Some(w) if w.want.get() <= self.permits.get() => w.want.get(),
+                _ => return,
+            };
+            self.permits.set(self.permits.get() - want);
+            if let Some(w) = self.waiters.pop() {
+                w.wake();
             }
-            self.permits.set(self.permits.get() - w.want);
-            self.waiters.borrow_mut().pop_front();
-            w.wake();
         }
     }
 
@@ -135,7 +192,7 @@ impl Semaphore {
             inner: Rc::new(SemInner {
                 permits: Cell::new(permits),
                 closed: Cell::new(false),
-                waiters: RefCell::new(VecDeque::new()),
+                waiters: Waiters::default(),
             }),
         }
     }
@@ -173,7 +230,7 @@ impl Semaphore {
     /// `n` permits if free now and nobody is waiting.
     pub fn try_acquire_many(&self, n: usize) -> Option<SemaphorePermit> {
         let s = &self.inner;
-        if s.closed.get() || !s.waiters.borrow().is_empty() || s.permits.get() < n {
+        if s.closed.get() || !s.waiters.queue.borrow().is_empty() || s.permits.get() < n {
             return None;
         }
         s.permits.set(s.permits.get() - n);
@@ -187,10 +244,7 @@ impl Semaphore {
     /// return normally.
     pub fn close(&self) {
         self.inner.closed.set(true);
-        let waiters: Vec<_> = self.inner.waiters.borrow_mut().drain(..).collect();
-        for w in waiters {
-            w.wake();
-        }
+        self.inner.waiters.wake_all();
     }
 
     /// Whether [`close`](Self::close) was called.
@@ -216,7 +270,9 @@ impl Future for Acquire<'_> {
         let s = &this.sem.inner;
         if let Some(w) = &this.waiter {
             if w.done.get() {
-                this.waiter = None;
+                if let Some(w) = this.waiter.take() {
+                    s.waiters.recycle(w);
+                }
                 if s.closed.get() {
                     return Poll::Ready(Err(AcquireError(())));
                 }
@@ -234,13 +290,7 @@ impl Future for Acquire<'_> {
         if let Some(p) = this.sem.try_acquire_many(this.n) {
             return Poll::Ready(Ok(p));
         }
-        let w = Rc::new(Waiter {
-            want: this.n,
-            ..Waiter::default()
-        });
-        w.register(cx);
-        s.waiters.borrow_mut().push_back(w.clone());
-        this.waiter = Some(w);
+        this.waiter = Some(s.waiters.wait(this.n, cx));
         Poll::Pending
     }
 }
@@ -255,10 +305,11 @@ impl Drop for Acquire<'_> {
                 s.release(self.n);
             }
         } else {
-            remove(&s.waiters, &w);
+            s.waiters.remove(&w);
             // A big request leaving the front may unblock smaller ones.
             s.grant();
         }
+        s.waiters.recycle(w);
     }
 }
 
@@ -268,7 +319,7 @@ impl Drop for Acquire<'_> {
 #[derive(Debug, Default)]
 struct NotifyInner {
     permit: Cell<bool>,
-    waiters: RefCell<VecDeque<Rc<Waiter>>>,
+    waiters: Waiters,
 }
 
 /// Wake one waiting task, or all of them, without passing a value.
@@ -289,8 +340,7 @@ impl Notify {
 
     /// Wake the longest waiting task, or store a permit if none waits.
     pub fn notify_one(&self) {
-        let w = self.inner.waiters.borrow_mut().pop_front();
-        match w {
+        match self.inner.waiters.pop() {
             Some(w) => w.wake(),
             None => self.inner.permit.set(true),
         }
@@ -298,10 +348,7 @@ impl Notify {
 
     /// Wake every task waiting now. Stores no permit.
     pub fn notify_waiters(&self) {
-        let ws: Vec<_> = self.inner.waiters.borrow_mut().drain(..).collect();
-        for w in ws {
-            w.wake();
-        }
+        self.inner.waiters.wake_all();
     }
 
     /// Wait for a notification.
@@ -328,7 +375,9 @@ impl Future for Notified<'_> {
         let this = self.get_mut();
         if let Some(w) = &this.waiter {
             if w.done.get() {
-                this.waiter = None;
+                if let Some(w) = this.waiter.take() {
+                    this.notify.inner.waiters.recycle(w);
+                }
                 return Poll::Ready(());
             }
             w.register(cx);
@@ -338,10 +387,7 @@ impl Future for Notified<'_> {
         if n.permit.replace(false) {
             return Poll::Ready(());
         }
-        let w = Rc::new(Waiter::default());
-        w.register(cx);
-        n.waiters.borrow_mut().push_back(w.clone());
-        this.waiter = Some(w);
+        this.waiter = Some(n.waiters.wait(0, cx));
         Poll::Pending
     }
 }
@@ -354,8 +400,9 @@ impl Drop for Notified<'_> {
             // so the notification is not lost.
             self.notify.notify_one();
         } else {
-            remove(&self.notify.inner.waiters, &w);
+            self.notify.inner.waiters.remove(&w);
         }
+        self.notify.inner.waiters.recycle(w);
     }
 }
 
