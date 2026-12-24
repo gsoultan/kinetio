@@ -21,7 +21,10 @@
 //!   own process, with a runtime-neutral epoll load generator. Adds server
 //!   memory per connection and an error count (see `load.rs`).
 //!
-//! Usage: `cargo run --release -- [spawn|yield|timer|echo|multi|load|all] [--quick]`
+//! * `tcpmulti`: one TCP port on several cores, connections spread by hash
+//!   or steered by CPU with `TcpGroup` (see `tcpmulti.rs`).
+//!
+//! Usage: `cargo run --release -- [spawn|yield|timer|echo|multi|load|tcpmulti|all] [--quick]`
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -39,6 +42,7 @@ mod grpc;
 mod http;
 mod iofeat;
 mod load;
+mod tcpmulti;
 mod udpmulti;
 mod uneven;
 
@@ -1295,6 +1299,9 @@ fn main() {
     }
     if matches!(which, "udpmulti" | "all") {
         udpmulti::bench_udp_multi(quick);
+    }
+    if matches!(which, "tcpmulti" | "all") {
+        tcpmulti::bench_tcp_multi(quick);
     }
     if matches!(which, "chan" | "all") {
         chan::bench_chan(quick);

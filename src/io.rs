@@ -239,6 +239,11 @@ impl<S: AsRawSource> Unpin for PollStream<S> {}
 /// to catch up instead of buffering more.
 const RING_HIGH_WATER: usize = 256 * 1024;
 
+/// A [`RingStream`] waiting for input frees write buffers larger than this,
+/// so a connection that once sent a large reply does not hold on to its
+/// memory while idle.
+const RING_KEEP: usize = 64 * 1024;
+
 /// A stream socket with poll-style `read`/`write` whose I/O goes through
 /// the io_uring queue instead of one system call per operation.
 ///
@@ -272,6 +277,11 @@ pub struct RingStream<S: AsRawSource> {
     spare: Vec<u8>,
     /// Flush need not wait for a send in flight (see `poll_flush`).
     lazy: bool,
+    /// A writer waits for the send in flight, so its waker must stay.
+    draining: bool,
+    /// A send failed while its result was collected on the read side; the
+    /// next write, flush or shutdown reports it.
+    error: Option<io::Error>,
     // Last, so every request above is cancelled before the socket closes.
     inner: S,
 }
@@ -315,6 +325,8 @@ impl<S: AsRawSource> RingStream<S> {
                 sent: 0,
                 spare: Vec::new(),
                 lazy: crate::runtime::try_with_driver(|d| d.is_uring()).unwrap_or(false),
+                draining: false,
+                error: None,
                 inner,
             }),
             Err(e) => Err((e, inner)),
@@ -349,10 +361,14 @@ impl<S: AsRawSource> RingStream<S> {
         }
         let buf = match self.cur.take() {
             Some(buf) => buf,
-            None => match ready!(self.recv.poll_next(cx, sys::raw_source(&self.inner))) {
-                None => return Poll::Ready(Ok(0)),
-                Some(Err(e)) => return Poll::Ready(Err(e)),
-                Some(Ok(buf)) => {
+            None => match self.recv.poll_next(cx, sys::raw_source(&self.inner)) {
+                Poll::Pending => {
+                    self.trim(cx);
+                    return Poll::Pending;
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(0)),
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
+                Poll::Ready(Some(Ok(buf))) => {
                     self.cur_off = 0;
                     buf
                 }
@@ -369,6 +385,34 @@ impl<S: AsRawSource> RingStream<S> {
             self.cur = Some(buf);
         }
         Poll::Ready(Ok(n))
+    }
+
+    /// The connection waits for input: free write buffers that a large
+    /// reply left behind. If one is still being sent, `cx`'s task is woken
+    /// when it is done and gets here again.
+    fn trim(&mut self, cx: &mut Context<'_>) {
+        // The common case, small replies: nothing to do.
+        let large = |b: &Vec<u8>| b.capacity() > RING_KEEP;
+        let sending = self.sending.as_ref().and_then(Op::data).is_some_and(large);
+        if !sending && !large(&self.spare) && !large(&self.wbuf) {
+            return;
+        }
+        // While a writer waits for the send, it picks up the result itself;
+        // taking over its waker here would leave it asleep.
+        while sending && !self.draining {
+            let Some(Poll::Ready((c, buf))) = self.sending.as_mut().map(|op| Pin::new(op).poll(cx))
+            else {
+                break;
+            };
+            if let Err(e) = self.finished(c, buf) {
+                self.error = Some(e);
+            }
+        }
+        for b in [&mut self.spare, &mut self.wbuf] {
+            if b.is_empty() && large(b) {
+                *b = Vec::new();
+            }
+        }
     }
 
     /// Queue a send of `buf` from `from` on.
@@ -399,6 +443,7 @@ impl<S: AsRawSource> RingStream<S> {
     /// otherwise keep its buffer for reuse.
     fn finished(&mut self, c: crate::driver::Completion, mut buf: Vec<u8>) -> io::Result<()> {
         self.sending = None;
+        self.draining = false;
         let n = c.result()? as usize;
         if n == 0 {
             return Err(io::ErrorKind::WriteZero.into());
@@ -416,6 +461,9 @@ impl<S: AsRawSource> RingStream<S> {
     /// Pick up the send in flight if it has completed, without waiting for
     /// it or asking to be woken.
     fn reap(&mut self) -> io::Result<()> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
         if let Some((c, buf)) = self.sending.as_mut().and_then(Op::try_take) {
             self.finished(c, buf)?;
         }
@@ -426,6 +474,9 @@ impl<S: AsRawSource> RingStream<S> {
     /// send is in flight and nothing is buffered.
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
+            if let Some(e) = self.error.take() {
+                return Poll::Ready(Err(e));
+            }
             let Some(op) = self.sending.as_mut() else {
                 if self.wbuf.is_empty() {
                     return Poll::Ready(Ok(()));
@@ -433,6 +484,7 @@ impl<S: AsRawSource> RingStream<S> {
                 self.kick();
                 continue;
             };
+            self.draining = true;
             let (c, buf) = ready!(Pin::new(op).poll(cx));
             self.finished(c, buf)?;
         }
@@ -773,5 +825,110 @@ impl<S: AsyncRead + AsyncWrite> AsyncWrite for BufStream<S> {
     fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.poll_flush(cx))?;
         self.inner.poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::{TcpListener, TcpStream};
+    use crate::spawn;
+
+    /// An idle connection does not keep the memory of a large reply, with
+    /// the flush that waits for nothing (as hyper does) or without, and
+    /// goes on working.
+    #[test]
+    fn ring_stream_frees_large_write_buffers_when_idle() {
+        const BIG: usize = 1 << 20;
+        let rt = crate::Builder::new().buffer_ring(64, 4096).build().unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = spawn(async move {
+                let c = TcpStream::connect(addr).await.unwrap();
+                let mut buf = Vec::with_capacity(64 * 1024);
+                for _ in 0..3 {
+                    c.write_all(b"go".to_vec()).await.0.unwrap();
+                    let mut left = 2 * BIG;
+                    while left > 0 {
+                        buf.clear();
+                        let (r, b) = c.read(buf).await;
+                        left -= r.unwrap();
+                        buf = b;
+                    }
+                    // Leave the server waiting for a while.
+                    crate::time::sleep(std::time::Duration::from_millis(30)).await;
+                }
+            });
+            let (s, _) = listener.accept().await.unwrap();
+            let mut s = RingStream::new(s).unwrap();
+            let body = vec![7u8; BIG];
+            let mut req = [0u8; 8];
+            let mut idle_capacity = Vec::new();
+            loop {
+                let n = std::future::poll_fn(|cx| {
+                    let r = s.poll_read(cx, &mut req);
+                    if r.is_pending() {
+                        let sending = s.sending.as_ref().and_then(Op::data);
+                        idle_capacity.push(
+                            s.wbuf.capacity()
+                                + s.spare.capacity()
+                                + sending.map_or(0, Vec::capacity),
+                        );
+                    }
+                    r
+                })
+                .await
+                .unwrap();
+                if n == 0 {
+                    break;
+                }
+                assert!(
+                    idle_capacity.last().is_none_or(|&c| c <= 2 * RING_KEEP),
+                    "{idle_capacity:?}"
+                );
+                for _ in 0..2 {
+                    std::future::poll_fn(|cx| s.poll_write(cx, &body))
+                        .await
+                        .unwrap();
+                    std::future::poll_fn(|cx| s.poll_flush(cx)).await.unwrap();
+                }
+            }
+            client.await.unwrap();
+        });
+    }
+
+    /// A send that fails while only the read side is polled is still
+    /// reported to the writer.
+    #[test]
+    fn ring_stream_reports_a_send_error_found_while_reading() {
+        let rt = crate::Builder::new().buffer_ring(64, 4096).build().unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let c = spawn(async move { TcpStream::connect(addr).await.unwrap() });
+            let (s, _) = listener.accept().await.unwrap();
+            let c = c.await.unwrap();
+            let mut s = RingStream::new(s).unwrap();
+            if !s.lazy {
+                return; // a flush waits for the send itself there
+            }
+            let body = vec![7u8; 32 << 20];
+            std::future::poll_fn(|cx| s.poll_write(cx, &body))
+                .await
+                .unwrap();
+            std::future::poll_fn(|cx| s.poll_flush(cx)).await.unwrap();
+            let mut req = [0u8; 8];
+            // Waiting for input asks for the send's result as well.
+            std::future::poll_fn(|cx| {
+                assert!(s.poll_read(cx, &mut req).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            // Closing with unread data resets the connection.
+            drop(c);
+            let _ = s.read(&mut req).await;
+            assert!(s.write_all(b"x").await.is_err());
+        });
     }
 }

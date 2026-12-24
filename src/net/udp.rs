@@ -1,12 +1,13 @@
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
-#[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::buf::{IoBuf, IoBufMut};
 use crate::driver::{close_fd, Op};
 use crate::sys::{self, uring::*, SockAddrBuf};
 use crate::BufResult;
+
+#[cfg(target_os = "linux")]
+use super::group::FdGroup;
 
 /// A UDP socket.
 ///
@@ -273,8 +274,7 @@ super::raw_socket_impls!(UdpSocket, std::net::UdpSocket,
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct UdpGroup {
-    addr: SocketAddr,
-    fds: Box<[AtomicI32]>,
+    group: FdGroup,
 }
 
 #[cfg(target_os = "linux")]
@@ -285,117 +285,31 @@ impl UdpGroup {
     /// socket `i` belongs to core `i`. With port 0 every socket gets the
     /// same port, chosen by the kernel.
     pub fn bind(addr: impl ToSocketAddrs, cpus: &[usize]) -> io::Result<UdpGroup> {
-        if cpus.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no CPUs"));
-        }
-        let mut addr = super::first_addr(addr)?;
-        let mut socks = Vec::with_capacity(cpus.len());
-        for _ in cpus {
-            let s = UdpSocket::bind_with(&addr, true)?;
-            if addr.port() == 0 {
-                addr = s.local_addr()?;
-            }
-            socks.push(s);
-        }
-        // Attaching to one socket applies the program to the whole group.
-        sys::attach_reuseport_cbpf(socks[0].fd, &steer_by_cpu(cpus))?;
-        // The sockets are only closed through the ring once a runtime owns
-        // them; until then they are plain fds the group closes itself.
-        let fds = socks
-            .into_iter()
-            .map(|mut s| AtomicI32::new(std::mem::replace(&mut s.fd, -1)))
-            .collect();
-        Ok(UdpGroup { addr, fds })
+        FdGroup::bind(addr, cpus, |addr| {
+            let mut s = UdpSocket::bind_with(addr, true)?;
+            Ok(std::mem::replace(&mut s.fd, -1))
+        })
+        .map(|group| UdpGroup { group })
     }
 
     /// Take socket `index`, the one that receives the datagrams of the
     /// group's `cpus[index]`. Each socket can be taken once.
     pub fn take(&self, index: usize) -> io::Result<UdpSocket> {
-        let slot = self.fds.get(index).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "no such socket in the group")
-        })?;
-        match slot.swap(-1, Ordering::AcqRel) {
-            -1 => Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "socket already taken",
-            )),
-            fd => Ok(UdpSocket { fd }),
-        }
+        self.group.take(index).map(|fd| UdpSocket { fd })
     }
 
     /// How many sockets the group has.
     pub fn len(&self) -> usize {
-        self.fds.len()
+        self.group.len()
     }
 
     /// Always false: a group has at least one socket.
     pub fn is_empty(&self) -> bool {
-        self.fds.is_empty()
+        self.group.len() == 0
     }
 
     /// The address every socket of the group is bound to.
     pub fn local_addr(&self) -> SocketAddr {
-        self.addr
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for UdpGroup {
-    fn drop(&mut self) {
-        for slot in self.fds.iter() {
-            let fd = slot.swap(-1, Ordering::AcqRel);
-            if fd >= 0 {
-                sys::close(fd);
-            }
-        }
-    }
-}
-
-/// A classic BPF program returning `i` for a datagram received on
-/// `cpus[i]`, and an out-of-range index (hash fallback) otherwise.
-#[cfg(target_os = "linux")]
-fn steer_by_cpu(cpus: &[usize]) -> Vec<sys::sock_filter> {
-    const LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
-    const ALU_SUB_K: u16 = 0x14; // BPF_ALU | BPF_SUB | BPF_K
-    const JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
-    const RET_K: u16 = 0x06; // BPF_RET | BPF_K
-    const RET_A: u16 = 0x16; // BPF_RET | BPF_A
-                             // SKF_AD_OFF + SKF_AD_CPU: the CPU handling the packet.
-    const AD_CPU: u32 = (-0x1000i32 + 36) as u32;
-    let ins = |code, jt, jf, k| sys::sock_filter { code, jt, jf, k };
-    let mut prog = vec![ins(LD_W_ABS, 0, 0, AD_CPU)];
-    let base = cpus[0];
-    let consecutive = cpus.iter().enumerate().all(|(i, &c)| c == base + i);
-    if consecutive {
-        // cpu - base is the index; a CPU below `base` wraps to a huge
-        // index, and one past the end is out of range: both hash.
-        if base != 0 {
-            prog.push(ins(ALU_SUB_K, 0, 0, base as u32));
-        }
-        prog.push(ins(RET_A, 0, 0, 0));
-    } else {
-        for (i, &cpu) in cpus.iter().enumerate() {
-            // Equal: fall through to the return; otherwise skip it. The
-            // first core of a CPU listed twice wins.
-            prog.push(ins(JEQ_K, 0, 1, cpu as u32));
-            prog.push(ins(RET_K, 0, 0, i as u32));
-        }
-        prog.push(ins(RET_K, 0, 0, u32::MAX));
-    }
-    prog
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::steer_by_cpu;
-
-    #[test]
-    fn steering_programs() {
-        assert_eq!(steer_by_cpu(&[0, 1, 2, 3]).len(), 2);
-        assert_eq!(steer_by_cpu(&[4, 5]).len(), 3);
-        let p = steer_by_cpu(&[0, 2, 4]);
-        assert_eq!(p.len(), 1 + 2 * 3 + 1);
-        assert_eq!(p[3].k, 2);
-        assert_eq!(p[4].k, 1);
+        self.group.local_addr()
     }
 }
