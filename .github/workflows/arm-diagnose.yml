@@ -21,17 +21,32 @@ jobs:
           b() { name=$1; shift; "$@" test --release --test stress --no-run --target-dir /tmp/t-$name
                 cp "$(find /tmp/t-$name/release -name 'stress-*' -type f -executable | head -1)" /tmp/stress-$name; }
           export CARGO_PROFILE_RELEASE_DEBUG=1
-          b r1100 cargo +1.100.1
-          b r1101 cargo +1.101.0
-          RUSTFLAGS="-C target-feature=-outline-atomics" b r1100-llsc cargo +1.100.1
+          b r1101-new cargo +1.101.0
+          b r1100-new cargo +1.100.1
+          RUSTFLAGS="-C target-feature=-outline-atomics" b llsc-new cargo +1.100.1
+          git checkout da36e38 -- tests/stress.rs
+          b r1101-newrt-oldtest cargo +1.101.0
+          git checkout HEAD -- tests/stress.rs
+          git checkout da36e38 -- src/runtime.rs src/lib.rs
+          b r1101-oldrt-newtest cargo +1.101.0
+          git checkout HEAD -- src
       - name: Time them in turn
         run: |
-          for i in $(seq 5); do
-            for b in r1100 r1100-llsc r1101; do
-              for t in wakes_aborts oneshot_races ""; do
+          for i in $(seq 4); do
+            for b in r1101-new r1100-new llsc-new r1101-newrt-oldtest r1101-oldrt-newtest; do
+              for t in wakes_aborts oneshot_races mpsc_values ""; do
                 s=$(date +%s%N); r=0
-                STRESS_ROUNDS=60 timeout 100 /tmp/stress-$b $t > /tmp/out 2>&1 || r=$?
+                STRESS_ROUNDS=20 timeout 20 /tmp/stress-$b $t > /tmp/out 2>&1 || r=$?
                 echo "RESULT $b ${t:-all} $(( ($(date +%s%N)-s)/1000000 )) ms exit $r"
               done
             done
           done
+      - name: Where the time goes
+        run: |
+          sudo apt-get install -y -q linux-tools-$(uname -r) > /dev/null || true
+          sudo sysctl -q kernel.perf_event_paranoid=-1
+          for b in r1101-new r1101-oldrt-newtest; do for t in wakes_aborts mpsc_values; do
+            STRESS_ROUNDS=60 perf record -e cpu-clock --call-graph fp -o /tmp/p timeout 8 /tmp/stress-$b $t > /dev/null 2>&1 || true
+            echo "PERF == $b $t"
+            perf report -i /tmp/p --no-children --no-inline -g caller,3,callee,function,percent --max-stack 4 -s sym --stdio 2>/dev/null | grep -v '^$' | head -70 | sed 's/^/PERF /' || true
+          done; done
