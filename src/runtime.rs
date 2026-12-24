@@ -39,21 +39,34 @@ fn clock(t: Instant) -> u64 {
 // Shared state: the part of a core that other threads may touch
 // ---------------------------------------------------------------------------
 
+/// Written by other cores and by the owning core live on separate cache
+/// lines. The owner sets and clears `main_woken` on every pass of a busy
+/// `block_on`; on the same line as `remote`, that slows each push from
+/// another core, and on ARM without LSE atomics it can hold one up for
+/// milliseconds, because each such store makes the pushing core start over.
+/// (128 bytes: x86 CPUs fetch lines in pairs, and some ARM lines are that long.)
+#[repr(C, align(128))]
 pub(crate) struct Shared {
     remote: RemoteQueue,
     /// Tasks created for this core by other threads (`spawn_on`).
     remote_spawned: AtomicU64,
     /// Tasks of this core whose memory was freed on another thread.
     remote_freed: AtomicU64,
-    /// The core is (about to be) blocked in `io_uring_enter`.
-    sleeping: AtomicBool,
-    /// The `block_on` future was woken.
-    main_woken: AtomicBool,
+    flags: Flags,
     /// What wakes the core from its sleep in the driver (`sys::notifier`):
     /// an eventfd on Linux, the core's kqueue on macOS, its I/O completion
     /// port on Windows.
     eventfd: i32,
     index: usize,
+}
+
+/// The flags in [`Shared`] that the owning core writes most.
+#[repr(align(128))]
+struct Flags {
+    /// The core is (about to be) blocked in `io_uring_enter`.
+    sleeping: AtomicBool,
+    /// The `block_on` future was woken.
+    main_woken: AtomicBool,
 }
 
 impl Shared {
@@ -63,8 +76,10 @@ impl Shared {
             remote: RemoteQueue::new(),
             remote_spawned: AtomicU64::new(0),
             remote_freed: AtomicU64::new(0),
-            sleeping: AtomicBool::new(false),
-            main_woken: AtomicBool::new(false),
+            flags: Flags {
+                sleeping: AtomicBool::new(false),
+                main_woken: AtomicBool::new(false),
+            },
             eventfd,
             index,
         }))
@@ -73,7 +88,7 @@ impl Shared {
     /// Wake the core if it is asleep. Costs one atomic swap when it is awake.
     #[inline]
     fn unpark(&self) {
-        if self.sleeping.load(SeqCst) && self.sleeping.swap(false, SeqCst) {
+        if self.flags.sleeping.load(SeqCst) && self.flags.sleeping.swap(false, SeqCst) {
             // `eventfd` stays open as long as `self`.
             sys::notify(self.eventfd);
         }
@@ -318,7 +333,7 @@ impl Core {
             self.take_injected();
         }
 
-        let idle = self.queue.is_empty() && !self.shared.main_woken.load(Acquire);
+        let idle = self.queue.is_empty() && !self.shared.flags.main_woken.load(Acquire);
         if idle {
             self.park();
         } else {
@@ -374,7 +389,7 @@ impl Core {
                 return;
             }
             for s in self.siblings.iter() {
-                if !ptr::eq(Arc::as_ptr(s), self.shared_ptr) && s.sleeping.load(SeqCst) {
+                if !ptr::eq(Arc::as_ptr(s), self.shared_ptr) && s.flags.sleeping.load(SeqCst) {
                     s.unpark();
                     return;
                 }
@@ -398,25 +413,25 @@ impl Core {
             .borrow_mut()
             .next_deadline()
             .map(|d| d.saturating_duration_since(Instant::now()));
-        self.shared.sleeping.store(true, SeqCst);
+        self.shared.flags.sleeping.store(true, SeqCst);
         let must_stay_awake = !self.shared.remote.is_empty()
-            || self.shared.main_woken.load(SeqCst)
+            || self.shared.flags.main_woken.load(SeqCst)
             || self.injector.len() > 0;
         let r = if must_stay_awake {
-            self.shared.sleeping.store(false, Relaxed);
+            self.shared.flags.sleeping.store(false, Relaxed);
             self.driver.borrow_mut().poll()
         } else {
             // The gap starts here: polling and then sleeping are one spell.
             let t0 = (self.spin_max != 0).then(Instant::now);
             if t0.is_some_and(|t0| self.spin(timeout, t0)) {
-                self.shared.sleeping.store(false, Relaxed);
+                self.shared.flags.sleeping.store(false, Relaxed);
                 Ok(())
             } else {
                 if let Some(h) = &self.hooks.park {
                     h();
                 }
                 let r = self.driver.borrow_mut().park(timeout);
-                self.shared.sleeping.store(false, Relaxed);
+                self.shared.flags.sleeping.store(false, Relaxed);
                 if let Some(t0) = t0 {
                     self.note_idle(t0.elapsed());
                 }
@@ -506,7 +521,7 @@ impl Core {
                 }
                 if !self.queue.is_empty()
                     || !self.shared.remote.is_empty()
-                    || self.shared.main_woken.load(Acquire)
+                    || self.shared.flags.main_woken.load(Acquire)
                     || self.injector.len() > 0
                 {
                     self.note_idle(t0.elapsed());
@@ -521,10 +536,10 @@ impl Core {
                 // for an injected task another core then took), and then
                 // later wakers would not write the eventfd. Set it again and
                 // look once more, as the plain park path does.
-                self.shared.sleeping.store(true, SeqCst);
+                self.shared.flags.sleeping.store(true, SeqCst);
                 if !self.queue.is_empty()
                     || !self.shared.remote.is_empty()
-                    || self.shared.main_woken.load(SeqCst)
+                    || self.shared.flags.main_woken.load(SeqCst)
                     || self.injector.len() > 0
                 {
                     return true;
@@ -549,10 +564,10 @@ impl Core {
         let waker = main_waker(&self.shared);
         let mut cx = Context::from_waker(&waker);
         let mut future = pin!(future);
-        self.shared.main_woken.store(true, Relaxed);
+        self.shared.flags.main_woken.store(true, Relaxed);
         loop {
-            if self.shared.main_woken.load(Acquire) {
-                self.shared.main_woken.store(false, Relaxed);
+            if self.shared.flags.main_woken.load(Acquire) {
+                self.shared.flags.main_woken.store(false, Relaxed);
                 self.tasks_run.set(self.tasks_run.get().wrapping_add(1));
                 if let Poll::Ready(v) = future.as_mut().poll(&mut cx) {
                     return v;
@@ -636,9 +651,9 @@ unsafe fn main_waker_wake_by_ref(p: *const ()) {
         let c = current();
         if !c.is_null() && (*c).shared_ptr == p as *const Shared {
             // Woken from its own core: no other thread to synchronise with.
-            shared.main_woken.store(true, Relaxed);
+            shared.flags.main_woken.store(true, Relaxed);
         } else {
-            shared.main_woken.store(true, SeqCst);
+            shared.flags.main_woken.store(true, SeqCst);
             shared.unpark();
         }
     }
