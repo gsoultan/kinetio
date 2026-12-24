@@ -98,9 +98,15 @@ fn counting_server() -> (SocketAddr, Arc<AtomicUsize>) {
 
 /// Serve UDP queries (answering `big.test` with TC set) and TCP retries.
 fn fake_server() -> SocketAddr {
-    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let addr = udp.local_addr().unwrap();
-    let tcp = TcpListener::bind(addr).unwrap();
+    // A UDP port whose TCP twin is free too: another process may hold it.
+    let (udp, addr, tcp) = (0..100)
+        .find_map(|_| {
+            let udp = UdpSocket::bind("127.0.0.1:0").ok()?;
+            let addr = udp.local_addr().ok()?;
+            let tcp = TcpListener::bind(addr).ok()?;
+            Some((udp, addr, tcp))
+        })
+        .expect("no port free for both UDP and TCP");
     std::thread::spawn(move || {
         let mut buf = [0u8; 512];
         while let Ok((n, from)) = udp.recv_from(&mut buf) {
