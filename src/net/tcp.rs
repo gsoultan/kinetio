@@ -156,8 +156,41 @@ impl TcpStream {
     /// Open a connection to `addr`.
     pub async fn connect(addr: impl ToSocketAddrs) -> io::Result<TcpStream> {
         let addr = super::first_addr(addr)?;
+        TcpStream::from_fd(new_socket(&addr)?)
+            .connect_to(addr)
+            .await
+    }
+
+    /// Open a connection to `addr` from the local address `local`, bound
+    /// before the connect: for a server that tells connections apart by
+    /// the client's port, such as ScyllaDB's shard-aware port, which hands
+    /// a connection to the CPU shard its source port names.
+    ///
+    /// On Unix the socket is bound with `SO_REUSEADDR`, so a port whose
+    /// last connection is in `TIME_WAIT` can be used again. A port another
+    /// socket holds fails with [`io::ErrorKind::AddrInUse`] from the bind,
+    /// or [`io::ErrorKind::AddrNotAvailable`] from the connect when the
+    /// same four-tuple is taken: try another port.
+    pub async fn connect_from(
+        addr: impl ToSocketAddrs,
+        local: SocketAddr,
+    ) -> io::Result<TcpStream> {
+        let addr = super::first_addr(addr)?;
+        if addr.is_ipv4() != local.is_ipv4() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the local and remote addresses are of different families",
+            ));
+        }
         let stream = TcpStream::from_fd(new_socket(&addr)?);
-        let fd = stream.fd.0;
+        #[cfg(unix)]
+        sys::setsockopt_int(stream.fd.0, sys::SOL_SOCKET, sys::SO_REUSEADDR, 1)?;
+        sys::bind(stream.fd.0, &local)?;
+        stream.connect_to(addr).await
+    }
+
+    async fn connect_to(self, addr: SocketAddr) -> io::Result<TcpStream> {
+        let fd = self.fd.0;
         let op = Op::submit((), |_, slot| {
             let (buf, len) = SockAddrBuf::from_std(&addr);
             let addr = slot.scratch().addr.get();
@@ -171,7 +204,7 @@ impl TcpStream {
         });
         let (c, ()) = op.await;
         c.result()?;
-        Ok(stream)
+        Ok(self)
     }
 
     /// Resolve `host` without blocking the core (see [`lookup_host`]) and
