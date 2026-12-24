@@ -8,7 +8,7 @@ use std::pin::{pin, Pin};
 use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::{Duration, Instant};
 
@@ -17,14 +17,23 @@ use crate::driver::{Driver, DriverKind};
 use crate::sys;
 use crate::task::{self, Injector, JoinHandle, LocalQueue, OwnedList, RemoteQueue, TaskRef};
 use crate::time::Timers;
+use crate::trial::Trial;
 
 /// Tasks run per scheduler tick before the core checks I/O, timers and
 /// cross-thread work again.
 const BUDGET: usize = 64;
 
 /// An idle core polls before sleeping only while its idle gaps average less
-/// than the polling limit ([`Builder::spin`]) divided by this.
+/// than the polling limit ([`Builder::spin`]) divided by this, or if polling
+/// proves to get more done (see `trial`) for gaps up to three times that.
 const SPIN_GAP_SHARE: u32 = 2;
+
+/// Nanoseconds from the first call in this process to `t`.
+fn clock(t: Instant) -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    t.saturating_duration_since(*START.get_or_init(|| t))
+        .as_nanos() as u64
+}
 
 // ---------------------------------------------------------------------------
 // Shared state: the part of a core that other threads may touch
@@ -105,6 +114,10 @@ pub(crate) struct Core {
     spin_max: u32,
     /// Running estimate of how long this core stays idle, in ns.
     idle_gap_ns: Cell<u32>,
+    /// Tasks this core has run, for `trial`.
+    tasks_run: Cell<u64>,
+    /// Whether polling pays when the gaps alone do not tell.
+    trial: Trial,
     /// Failed calls into the kernel's I/O interface in a row.
     io_failures: Cell<u32>,
 }
@@ -261,6 +274,8 @@ impl Core {
             spin_max: builder.spin.as_nanos().min(u32::MAX as u128) as u32,
             // Start at the limit: no polling until a short gap is seen.
             idle_gap_ns: Cell::new(builder.spin.as_nanos().min(u32::MAX as u128) as u32),
+            tasks_run: Cell::new(0),
+            trial: Trial::default(),
             io_failures: Cell::new(0),
         }))
     }
@@ -284,6 +299,7 @@ impl Core {
     /// One scheduler pass. Returns after running at most `BUDGET` tasks and
     /// checking I/O, or after sleeping when there was nothing to do.
     fn tick(&self) {
+        let mut ran = 0;
         for _ in 0..BUDGET {
             match self.queue.pop() {
                 // SAFETY: `h` came off this core's own run queue, carrying the queue's
@@ -291,7 +307,9 @@ impl Core {
                 Some(h) => unsafe { task::run(h, |h| self.owned.push(h)) },
                 None => break,
             }
+            ran += 1;
         }
+        self.tasks_run.set(self.tasks_run.get().wrapping_add(ran));
         // SAFETY: only the owning core drains its remote queue, and we are that core.
         unsafe { self.shared.remote.drain_into(&self.queue) };
         let ticks = self.ticks.get().wrapping_add(1);
@@ -453,13 +471,23 @@ impl Core {
     /// Waking a sleeping thread costs the waker a few microseconds (an
     /// inter-processor interrupt, and a VM exit on virtual machines), which
     /// under a steady stream of requests is more than the work itself.
-    /// When gaps are longer than the limit this does nothing, so an idle
-    /// or lightly loaded core still sleeps at once and burns no CPU.
+    /// When gaps are longer than that this does nothing, so an idle or
+    /// lightly loaded core still sleeps at once and burns no CPU.
     fn spin(&self, timeout: Option<Duration>, t0: Instant) -> bool {
         let gap = self.idle_gap_ns.get();
+        let short = self.spin_max / SPIN_GAP_SHARE;
         // Polling a gap costs its whole length in CPU and saves one sleep and
-        // wake-up, so it pays only while gaps are short.
-        if gap >= self.spin_max / SPIN_GAP_SHARE {
+        // wake-up. While gaps are short that always pays. In the range above,
+        // it pays only if it makes the next work come sooner, so try it out.
+        // Once polling has proved itself, a long gap or two is no reason to
+        // stop.
+        let long = short.saturating_mul(if self.trial.wins() { 6 } else { 3 });
+        let pays = if self.trial.running() || (short..long).contains(&gap) {
+            self.trial.poll(clock(t0), self.tasks_run.get())
+        } else {
+            gap < short
+        };
+        if !pays {
             return false;
         }
         let mut budget = self.spin_max;
@@ -525,6 +553,7 @@ impl Core {
         loop {
             if self.shared.main_woken.load(Acquire) {
                 self.shared.main_woken.store(false, Relaxed);
+                self.tasks_run.set(self.tasks_run.get().wrapping_add(1));
                 if let Poll::Ready(v) = future.as_mut().poll(&mut cx) {
                     return v;
                 }
@@ -696,9 +725,11 @@ impl Builder {
 
     /// How long an idle core may poll for new work before it sleeps in the
     /// kernel. Defaults to 50 µs. The core only polls while its idle gaps
-    /// have lately averaged less than half of this, so a quiet or lightly
-    /// loaded core sleeps at once; under a steady stream of requests this
-    /// saves the cost of waking it for each one. `Duration::ZERO` turns it
+    /// have lately averaged less than half of this, or up to one and a half
+    /// times this if polling gets more work done, which it tries out for a
+    /// moment now and then. So a quiet or lightly loaded core sleeps at
+    /// once; under a steady stream of requests, or with clients that wait
+    /// for each reply, this saves the cost of waking it for each one. `Duration::ZERO` turns it
     /// off, for the lowest CPU use at the price of throughput; a larger value
     /// keeps busier cores polling, for lower latency at the price of CPU.
     pub fn spin(mut self, max: Duration) -> Self {
