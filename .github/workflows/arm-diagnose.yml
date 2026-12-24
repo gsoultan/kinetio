@@ -1,0 +1,38 @@
+# Temporary: finds out what makes tests/stress slow on ARM. Removed before merge.
+name: ARM diagnosis
+on:
+  push:
+    branches: [claude/project-thread-q60obg]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: uname -a; lscpu
+      - name: Build old and new code with both compilers
+        run: |
+          git worktree add ../old da36e38
+          for v in 1.100.1 1.101.0; do
+            rustup toolchain install $v --profile minimal
+            for c in old new; do
+              d=$PWD; [ $c = old ] && d=$PWD/../old
+              (cd $d && cargo +$v test --release --test stress --no-run --target-dir /tmp/t-$c-$v)
+              cp "$(find /tmp/t-$c-$v/release -name 'stress-*' -type f -executable | head -1)" /tmp/stress-$c-$v
+            done
+          done
+      - name: Time them in turn
+        run: |
+          for i in $(seq 8); do
+            for b in old-1.100.1 new-1.100.1 old-1.101.0 new-1.101.0; do
+              for t in wakes_aborts oneshot_races; do
+                s=$(date +%s%N); r=0
+                STRESS_ROUNDS=20 /usr/bin/time -f '%U user %S sys %w vol %c invol' -o /tmp/tm timeout 60 /tmp/stress-$b $t > /tmp/out 2>&1 || r=$?
+                echo "RESULT $b $t $(( ($(date +%s%N)-s)/1000000 )) ms exit $r $(tail -1 /tmp/tm)"
+              done
+            done
+          done
