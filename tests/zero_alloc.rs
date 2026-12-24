@@ -304,9 +304,25 @@ fn abandoned_reads_allocate_only_their_buffer() {
     assert_eq!(n, N, "abandoned reads allocated {n} times");
 }
 
+/// The pool starts a thread when a call finds none idle, even if one is just
+/// about to be, and starting a thread allocates. Warming up includes having
+/// enough threads, so start several first.
 #[test]
 fn spawn_blocking_does_not_allocate() {
+    const THREADS: usize = 16;
     let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        let all_running = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let calls: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let b = all_running.clone();
+                kinetio::spawn_blocking(move || b.wait().is_leader())
+            })
+            .collect();
+        for c in calls {
+            c.await;
+        }
+    });
     let n = measure(&rt, || async {
         for i in 0..1000u64 {
             assert_eq!(kinetio::spawn_blocking(move || i + 1).await, i + 1);
