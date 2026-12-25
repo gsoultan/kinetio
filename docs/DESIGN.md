@@ -57,6 +57,19 @@ remote queue (Dekker-style, SeqCst on both sides), and calls
 another thread pushes to the remote queue and writes the eventfd only if the
 core is asleep.
 
+A task has 128 operations per poll (its turn): reads, writes, accepts and
+channel messages that finish. After that they stay pending and wake the task,
+so it goes to the back of the queue and continues once the others have run.
+Without this, a task whose socket or channel always has more for it never
+returns to the scheduler: a connection flooded while it was read 16 bytes at a
+time held up every timer and connection on its core for as long as the flood
+lasted. It matters where an operation can finish at once: `PollStream`,
+channels fed by another core, and everything on epoll and kqueue. With
+io_uring, a plain read always goes through the scheduler. Operations that have
+to wait do not count, so one task can wait for any number of things. After a
+pass in which a turn ran out, the core checks I/O and timers at once instead of
+after 16 passes. Tokio does the same, with the same number.
+
 Before sleeping, a core may poll for new work for up to `Builder::spin`
 (50 µs by default). Waking a sleeping thread costs whoever wakes it several
 microseconds (an inter-processor interrupt, plus a VM exit on virtual
@@ -384,8 +397,10 @@ would report it. Out-of-memory aborts as everywhere in Rust.
 * On the epoll backend each fd's registration is cached per core. An fd
   taken out with `into_raw_fd` and closed elsewhere can leave a stale entry
   if its number is reused on that core.
-* A task blocked in synchronous code still stalls its core; use
-  `spawn_blocking` for that.
+* A task blocked in synchronous code, or in a loop that awaits nothing but
+  operations that never wait (`fs::metadata`, core-local `sync` types, timers
+  already due), still stalls its core; use `spawn_blocking`, or `yield_now`
+  now and then.
 * `fs::metadata` runs `statx` inline on the calling core, because io_uring
   always hands `statx` to a worker thread at five times the cost of a
   cached lookup. A lookup that misses the cache (a cold disk, NFS) blocks
