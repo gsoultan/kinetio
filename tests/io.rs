@@ -204,7 +204,11 @@ fn tcp_connect_from_a_port() {
 /// or the socket stays open for the rest of the process.
 #[test]
 fn sockets_dropped_last_are_closed_when_the_runtime_ends() {
-    for kind in [kinetio::DriverKind::Auto, kinetio::DriverKind::Epoll] {
+    for kind in [
+        kinetio::DriverKind::Auto,
+        #[cfg(target_os = "linux")]
+        kinetio::DriverKind::Epoll,
+    ] {
         let Ok(rt) = kinetio::Builder::new().driver(kind).build() else {
             continue; // not on this system
         };
