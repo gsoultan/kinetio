@@ -1,6 +1,6 @@
 [package]
 name = "kinetio"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 rust-version = "1.80"
 description = "A thread-per-core, io_uring-native, zero-allocation async runtime written from scratch."
@@ -20,7 +20,7 @@ exclude = [".github/", "ci/", ".gitignore", "rust-toolchain.toml"]
 tokio = { version = "1", default-features = false, optional = true }
 hyper = { version = "1", default-features = false, optional = true }
 # Our own attribute macros; that crate has no dependencies either.
-kinetio-macros = { version = "0.3.1", path = "macros", optional = true }
+kinetio-macros = { version = "0.3.2", path = "macros", optional = true }
 
 [features]
 default = ["macros"]
