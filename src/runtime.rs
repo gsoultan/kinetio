@@ -23,6 +23,12 @@ use crate::trial::Trial;
 /// cross-thread work again.
 const BUDGET: usize = 64;
 
+/// Reads, writes and channel messages one task may finish in one poll. A
+/// task whose socket or channel always has more for it would otherwise never
+/// return to the scheduler, and every other task, timer and connection on
+/// its core would wait. Tokio uses the same number.
+const TURN: u32 = 128;
+
 /// An idle core polls before sleeping only while its idle gaps average less
 /// than the polling limit ([`Builder::spin`]) divided by this, or if polling
 /// proves to get more done (see `trial`) for gaps up to three times that.
@@ -129,12 +135,79 @@ pub(crate) struct Core {
     spin_max: u32,
     /// Running estimate of how long this core stays idle, in ns.
     idle_gap_ns: Cell<u32>,
+    /// What the task being polled has left of its [`TURN`].
+    turn: Turn,
     /// Tasks this core has run, for `trial`.
     tasks_run: Cell<u64>,
     /// Whether polling pays when the gaps alone do not tell.
     trial: Trial,
     /// Failed calls into the kernel's I/O interface in a row.
     io_failures: Cell<u32>,
+}
+
+/// How much more the task being polled may do before it has to let others
+/// run. Operations that find it used up stay pending and wake their task, so
+/// the task continues after the others had their go, and nothing is lost.
+pub(crate) struct Turn {
+    left: Cell<u32>,
+    /// A task was stopped since the scheduler last looked.
+    cut: Cell<bool>,
+}
+
+impl Turn {
+    /// Before a task is polled.
+    #[inline(always)]
+    fn start(&self) {
+        self.left.set(TURN);
+    }
+
+    /// Whether the task may finish one more operation, which this counts.
+    /// If not, the caller must wake the task and return `Pending`.
+    #[inline(always)]
+    pub(crate) fn take(&self) -> bool {
+        match self.left.get().checked_sub(1) {
+            Some(left) => {
+                self.left.set(left);
+                true
+            }
+            None => {
+                self.cut.set(true);
+                false
+            }
+        }
+    }
+}
+
+/// The running task's [`Turn`], for operations that do not go through the
+/// driver. `None` outside a runtime, where nothing is counted.
+pub(crate) struct Spend(Option<&'static Turn>);
+
+impl Spend {
+    /// The operation finished. One that has to wait must not count: a task
+    /// that waits for hundreds of things at once would use up its turn on
+    /// the first ones each time and never look at the rest.
+    #[inline(always)]
+    pub(crate) fn done(self) {
+        if let Some(turn) = self.0 {
+            turn.take();
+        }
+    }
+}
+
+/// Ready if the running task may finish one more operation, otherwise
+/// pending with the task woken. Call [`Spend::done`] if the operation did
+/// finish.
+#[inline]
+pub(crate) fn poll_turn(cx: &mut Context<'_>) -> Poll<Spend> {
+    let turn = current_core_ref().map(|c| &c.turn);
+    match turn {
+        Some(t) if t.left.get() == 0 => {
+            t.cut.set(true);
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+        _ => Poll::Ready(Spend(turn)),
+    }
 }
 
 thread_local! {
@@ -177,6 +250,14 @@ pub(crate) fn try_with_driver<R>(f: impl FnOnce(&mut Driver) -> R) -> Option<R> 
     let core = unsafe { &*c };
     let mut d = core.driver.try_borrow_mut().ok()?;
     Some(f(&mut d))
+}
+
+/// [`try_with_driver`], with the running task's [`Turn`] as well.
+#[inline]
+pub(crate) fn try_with_driver_and_turn<R>(f: impl FnOnce(&mut Driver, &Turn) -> R) -> Option<R> {
+    let core = current_core_ref()?;
+    let mut d = core.driver.try_borrow_mut().ok()?;
+    Some(f(&mut d, &core.turn))
 }
 
 #[inline]
@@ -289,6 +370,10 @@ impl Core {
             spin_max: builder.spin.as_nanos().min(u32::MAX as u128) as u32,
             // Start at the limit: no polling until a short gap is seen.
             idle_gap_ns: Cell::new(builder.spin.as_nanos().min(u32::MAX as u128) as u32),
+            turn: Turn {
+                left: Cell::new(TURN),
+                cut: Cell::new(false),
+            },
             tasks_run: Cell::new(0),
             trial: Trial::default(),
             io_failures: Cell::new(0),
@@ -316,6 +401,7 @@ impl Core {
     fn tick(&self) {
         let mut ran = 0;
         for _ in 0..BUDGET {
+            self.turn.start();
             match self.queue.pop() {
                 // SAFETY: `h` came off this core's own run queue, carrying the queue's
                 // reference, and we are on its owner thread with the core installed.
@@ -329,7 +415,10 @@ impl Core {
         unsafe { self.shared.remote.drain_into(&self.queue) };
         let ticks = self.ticks.get().wrapping_add(1);
         self.ticks.set(ticks);
-        if self.queue.is_empty() || ticks % 32 == 0 {
+        // A task used up its turn, so this pass took long: look at everything
+        // now instead of after many more passes like it.
+        let long = self.turn.cut.replace(false);
+        if self.queue.is_empty() || long || ticks % 32 == 0 {
             self.take_injected();
         }
 
@@ -337,12 +426,16 @@ impl Core {
         if idle {
             self.park();
         } else {
-            let r = self.driver.borrow_mut().poll();
+            let r = if long {
+                self.driver.borrow_mut().poll_now()
+            } else {
+                self.driver.borrow_mut().poll()
+            };
             self.check_driver(r);
             // Reading the clock costs about as much as running a task, so a
             // busy core looks at its timers every 16 passes, as Tokio does
             // every 61 polls. An idle core checks them on every wake-up.
-            if ticks % 16 == 0 {
+            if long || ticks % 16 == 0 {
                 self.fire_timers();
             }
         }
@@ -569,6 +662,7 @@ impl Core {
             if self.shared.flags.main_woken.load(Acquire) {
                 self.shared.flags.main_woken.store(false, Relaxed);
                 self.tasks_run.set(self.tasks_run.get().wrapping_add(1));
+                self.turn.start();
                 if let Poll::Ready(v) = future.as_mut().poll(&mut cx) {
                     return v;
                 }

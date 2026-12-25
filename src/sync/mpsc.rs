@@ -31,7 +31,7 @@ use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{ready, Context, Poll, Waker};
 
 use crate::atomic_waker::AtomicWaker;
 
@@ -360,6 +360,7 @@ impl<T> Future for Sending<'_, T> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
         let chan = &*this.tx.chan;
+        let turn = ready!(crate::runtime::poll_turn(cx));
         // Polled again after it finished: nothing left to send.
         let Some(mut value) = this.value.take() else {
             return Poll::Pending;
@@ -367,6 +368,7 @@ impl<T> Future for Sending<'_, T> {
         for attempt in 0..2 {
             match this.tx.try_send(value) {
                 Ok(()) => {
+                    turn.done();
                     // Leave the queue. If a receive already took us out,
                     // its wake was for the room we just used.
                     if let Some(t) = this.ticket.take() {
@@ -453,8 +455,10 @@ impl<T> Receiver<T> {
 
     /// Poll for the next value.
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        let turn = ready!(crate::runtime::poll_turn(cx));
         if let Ok(v) = self.try_recv() {
             if let Some(v) = v {
+                turn.done();
                 return Poll::Ready(Some(v));
             }
         } else {
@@ -465,7 +469,10 @@ impl<T> Receiver<T> {
             // A sender claimed a slot and is still writing it. It saw no
             // waiting receiver, so it will not wake us: look again soon.
             return match self.try_recv() {
-                Ok(Some(v)) => Poll::Ready(Some(v)),
+                Ok(Some(v)) => {
+                    turn.done();
+                    Poll::Ready(Some(v))
+                }
                 Ok(None) => {
                     cx.waker().wake_by_ref();
                     Poll::Pending
@@ -475,7 +482,10 @@ impl<T> Receiver<T> {
         }
         // Senders that dropped before our waker was registered.
         match self.try_recv() {
-            Ok(Some(v)) => Poll::Ready(Some(v)),
+            Ok(Some(v)) => {
+                turn.done();
+                Poll::Ready(Some(v))
+            }
             Ok(None) => Poll::Pending,
             Err(()) => Poll::Ready(None),
         }
