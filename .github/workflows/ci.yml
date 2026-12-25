@@ -14,7 +14,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: rustup toolchain install # version and components: rust-toolchain.toml
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
       - run: cargo build --no-default-features
@@ -33,7 +33,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: rustup toolchain install # version and components: rust-toolchain.toml
       - run: rustup target add x86_64-apple-darwin
       - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
       - run: cargo clippy --workspace --all-features --all-targets --target x86_64-apple-darwin -- -D warnings
@@ -53,7 +53,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: rustup toolchain install # version and components: rust-toolchain.toml
       - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
       - run: cargo build --no-default-features
       - run: cargo test --workspace --no-fail-fast
@@ -124,7 +124,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y qemu-user-static gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
-      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: rustup toolchain install # version and components: rust-toolchain.toml
       - run: rustup target add riscv64gc-unknown-linux-gnu loongarch64-unknown-linux-gnu x86_64-unknown-freebsd
       - run: cargo clippy --workspace --all-features --all-targets --target loongarch64-unknown-linux-gnu -- -D warnings
       - run: cargo clippy --workspace --all-features --all-targets --target riscv64gc-unknown-linux-gnu -- -D warnings
