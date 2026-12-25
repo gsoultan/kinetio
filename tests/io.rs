@@ -198,3 +198,28 @@ fn tcp_connect_from_a_port() {
         assert_eq!(c.local_addr().unwrap(), local);
     });
 }
+
+/// Closing a socket is queued like any other request. The queue must reach
+/// the kernel when the runtime ends, also when nothing else is in flight,
+/// or the socket stays open for the rest of the process.
+#[test]
+fn sockets_dropped_last_are_closed_when_the_runtime_ends() {
+    for kind in [
+        kinetio::DriverKind::Auto,
+        #[cfg(target_os = "linux")]
+        kinetio::DriverKind::Epoll,
+    ] {
+        let Ok(rt) = kinetio::Builder::new().driver(kind).build() else {
+            continue; // not on this system
+        };
+        let addr = rt.block_on(async {
+            let l = kinetio::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        });
+        drop(rt);
+        assert!(
+            std::net::TcpStream::connect(addr).is_err(),
+            "still listening ({kind:?})"
+        );
+    }
+}
