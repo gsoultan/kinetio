@@ -864,9 +864,13 @@ impl MultiOp {
             return Poll::Ready(None);
         }
         let idx = self.idx;
-        let r = crate::runtime::try_with_driver(|d| match &mut d.slot(idx).state {
+        let mut turn_over = false;
+        let r = crate::runtime::try_with_driver_and_turn(|d, turn| match &mut d.slot(idx).state {
             SlotState::Multi { waker, queue, done } => {
-                if let Some(item) = queue.pop_front() {
+                if (*done || !queue.is_empty()) && !turn.take() {
+                    turn_over = true;
+                    Poll::Pending
+                } else if let Some(item) = queue.pop_front() {
                     Poll::Ready(Some(item))
                 } else if *done {
                     d.free_slot(idx);
@@ -885,6 +889,10 @@ impl MultiOp {
         })
         // Polled outside its runtime: nothing can complete here.
         .unwrap_or(Poll::Pending);
+        if turn_over {
+            // The result stays queued for the task's next turn.
+            cx.waker().wake_by_ref();
+        }
         if let Poll::Ready(None) = r {
             self.idx = NONE;
         }
@@ -1099,9 +1107,14 @@ impl<T: 'static> Future for Op<T> {
                 None => Poll::Pending,
             };
         }
-        let done = crate::runtime::try_with_driver(|d| {
+        let mut turn_over = false;
+        let done = crate::runtime::try_with_driver_and_turn(|d, turn| {
             let slot = d.slot(idx);
             match &mut slot.state {
+                SlotState::Done { .. } if !turn.take() => {
+                    turn_over = true;
+                    None
+                }
                 SlotState::Done { res, flags } => {
                     let c = Completion {
                         res: *res,
@@ -1127,6 +1140,10 @@ impl<T: 'static> Future for Op<T> {
         })
         // Polled outside its runtime: nothing can complete here.
         .flatten();
+        if turn_over {
+            // The result stays in the slot for the task's next turn.
+            cx.waker().wake_by_ref();
+        }
         match (done, this.data.take()) {
             (Some(c), Some(data)) => {
                 this.idx = NONE;

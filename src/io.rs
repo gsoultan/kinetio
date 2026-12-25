@@ -111,6 +111,7 @@ impl<S: AsRawSource> PollStream<S> {
         let fd = sys::raw_source(&self.inner);
         loop {
             if self.rpoll.is_none() && !self.drained {
+                let turn = ready!(crate::runtime::poll_turn(cx));
                 // SAFETY: `dst` is a live, exclusive slice of `dst.len()` bytes; `recv` writes
                 // at most that many.
                 let r = unsafe {
@@ -129,6 +130,7 @@ impl<S: AsRawSource> PollStream<S> {
                         self.drained = r > 0
                             && (r as usize) < dst.len()
                             && crate::runtime::try_with_driver(|d| d.level_poll()).unwrap_or(false);
+                        turn.done();
                         return Poll::Ready(Ok(r as usize));
                     }
                     r if r == -(sys::EINTR as isize) => continue,
@@ -148,6 +150,7 @@ impl<S: AsRawSource> PollStream<S> {
         let fd = sys::raw_source(&self.inner);
         loop {
             if self.wpoll.is_none() {
+                let turn = ready!(crate::runtime::poll_turn(cx));
                 // SAFETY: `src` is a live slice of `src.len()` bytes; `send` only reads it.
                 let r = unsafe {
                     sys::raw_send(
@@ -158,7 +161,10 @@ impl<S: AsRawSource> PollStream<S> {
                     )
                 };
                 match r {
-                    r if r >= 0 => return Poll::Ready(Ok(r as usize)),
+                    r if r >= 0 => {
+                        turn.done();
+                        return Poll::Ready(Ok(r as usize));
+                    }
                     r if r == -(sys::EINTR as isize) => continue,
                     r if r != -(sys::EAGAIN as isize) => {
                         return Poll::Ready(Err(io::Error::from_raw_os_error(-r as i32)))
@@ -179,6 +185,7 @@ impl<S: AsRawSource> PollStream<S> {
         let fd = sys::raw_source(&self.inner);
         loop {
             if self.wpoll.is_none() {
+                let turn = ready!(crate::runtime::poll_turn(cx));
                 let mut msg = sys::msghdr::zeroed();
                 // IoSlice has the layout of `struct iovec`.
                 msg.msg_iov = bufs.as_ptr() as *mut sys::iovec;
@@ -189,7 +196,10 @@ impl<S: AsRawSource> PollStream<S> {
                     // Unix.
                     unsafe { sys::raw_sendmsg(fd, &msg, sys::MSG_DONTWAIT | sys::MSG_NOSIGNAL) };
                 match r {
-                    r if r >= 0 => return Poll::Ready(Ok(r as usize)),
+                    r if r >= 0 => {
+                        turn.done();
+                        return Poll::Ready(Ok(r as usize));
+                    }
                     r if r == -(sys::EINTR as isize) => continue,
                     r if r != -(sys::EAGAIN as isize) => {
                         return Poll::Ready(Err(io::Error::from_raw_os_error(-r as i32)))
