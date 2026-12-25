@@ -246,6 +246,9 @@ pub(crate) struct Scratch {
     /// For `sendmsg`/`recvmsg`: the header and its one iovec.
     pub(crate) msg: UnsafeCell<crate::sys::msghdr>,
     pub(crate) iov: UnsafeCell<crate::sys::iovec>,
+    /// For UDP: how the kernel cuts or merged the datagrams.
+    #[cfg(target_os = "linux")]
+    pub(crate) control: UnsafeCell<crate::sys::UdpControl>,
     /// IOCP backend: the request and reply of an AFD readiness poll.
     #[cfg(windows)]
     pub(crate) afd: UnsafeCell<crate::sys::AFD_POLL_INFO>,
@@ -274,6 +277,8 @@ impl Slot {
                     iov_base: std::ptr::null_mut(),
                     iov_len: 0,
                 }),
+                #[cfg(target_os = "linux")]
+                control: UnsafeCell::new(crate::sys::UdpControl::zeroed()),
                 #[cfg(windows)]
                 afd: UnsafeCell::new(crate::sys::AFD_POLL_INFO::zeroed()),
             })
