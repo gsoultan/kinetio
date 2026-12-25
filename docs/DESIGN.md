@@ -66,9 +66,20 @@ measured from running out of work to the next work (polling and sleeping
 together), and polls only while that estimate is under half the limit.
 Polling a gap costs its whole length in CPU and saves one sleep and wake-up,
 so it pays only for short gaps; an idle or lightly loaded core sleeps at
-once and burns no CPU. Polling is cheap with io_uring:
-it reads the ring's counters and its task-work flag, and enters the kernel
-only when there is something to collect.
+once and burns no CPU.
+
+For gaps of half to one and a half times the limit the length alone does not
+tell. A client that waits for each reply sends its next request sooner if the
+reply comes sooner, so polling gets more work done; requests that arrive at
+their own pace gain nothing. So the core tries it out (`src/trial.rs`): for
+64 ms it alternates 4 ms with and without polling, compares how many tasks it
+ran, and then polls only if polling clearly ran more. The next trial follows
+0.5 to 4 s later, the later the longer the answer has stayed the same. All cores take their slices from one clock, so that cores sharing
+clients or CPUs switch together.
+
+Polling is cheap with io_uring: it reads the ring's counters and its
+task-work flag, and enters the kernel only when there is something to
+collect.
 
 `spawn_on(core, || future)` sends a `Send` closure to another core, which
 builds the (possibly `!Send`) future there.

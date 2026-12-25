@@ -844,22 +844,27 @@ on how the card spreads its queues, and it can be zero or negative.
 
 ## Less idle polling
 
-A core used to poll while its idle gaps averaged under 50 µs, counting only
-the part of a gap it slept through, which kept lightly loaded cores polling.
-It now counts the whole gap and stops at 25 µs. One server core, 200
-connections, 64-byte echo at a fixed rate, same VM; three medians of 3 runs
-each:
+Up to 0.3.1 a core polled while its idle gaps averaged under 50 µs, counting
+only the part of a gap it slept through, which kept lightly loaded cores
+polling. Now it counts the whole gap, always polls under 25 µs, and between 25
+and 75 µs polls only if short trials show that polling gets more work done
+(docs/DESIGN.md). One server core, 200 connections, 64-byte echo at a fixed
+rate, same VM; six runs of each version, each the median of 3:
 
 | messages/s | server CPU/message before | after |
 |---:|---:|---:|
-| 10,000 | 44.4, 56.5, 62.8 µs | **14.9, 13.7, 14.4 µs** |
-| 20,000 | 35.9, 36.4, 37.9 µs | 22.4, 23.6, 34.6 µs |
-| 40,000 | 24.8, 24.9, 24.8 µs | 24.8, 24.8, 24.9 µs |
-| 100,000 | 10.0, 9.9, 9.9 µs | 9.9, 9.9, 9.9 µs |
+| 10,000 | 42 to 62 µs | **16 to 19 µs** |
+| 20,000 | 37 to 45 µs | **21 to 39 µs** |
 
-The price is throughput where one side always waits for the other. hyper on 3
-cores with 64 connections went from 174k (149k to 200k) to 159k (127k to 189k)
-requests/s, medians of 14 runs taken in turn, with 5% less CPU per request. A
-single connection fetching 128 KiB replies one at a time over `RingStream`
-lost 13-25%, with 15-23% less CPU per reply. `Builder::spin` of 100 µs brings
-back the old limit on the gaps.
+At 40,000 and 100,000 messages/s nothing changes (24 µs and 10 µs).
+
+Where one side always waits for the other, polling does get more done, and the
+trials find that out, so throughput stays as it was:
+
+| | before | after |
+|---|---:|---:|
+| hyper, 3 cores, 64 connections, mean of 50 runs taken in turn | 145,502 ± 1,406 requests/s | 147,207 ± 1,286 requests/s |
+| one connection, 128 KiB replies over `RingStream`, 3 runs | 1.83, 2.10, 2.18 GB/s | 1.95, 2.24, 2.29 GB/s |
+
+(± is the standard error.) A limit on the gaps alone, without the trials, cost
+6% in the first row and up to 25% in the second.
