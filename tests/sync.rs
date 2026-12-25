@@ -238,7 +238,7 @@ fn mpsc_repolled_sender_does_not_starve_others() {
 
     let b_wakes = Arc::new(Count(AtomicUsize::new(0)));
     let b_waker = Waker::from(b_wakes.clone());
-    let mut b = Box::pin(tx.send(20));
+    let mut b = std::pin::pin!(tx.send(20));
     assert!(b
         .as_mut()
         .poll(&mut Context::from_waker(&b_waker))
