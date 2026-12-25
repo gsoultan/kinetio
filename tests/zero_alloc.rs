@@ -69,6 +69,32 @@ fn spawn_and_join_does_not_allocate() {
 }
 
 #[test]
+fn udp_segments_do_not_allocate() {
+    let rt = Runtime::new().unwrap();
+    let a = kinetio::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b = kinetio::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let _ = b.set_gro(true);
+    let to = b.local_addr().unwrap();
+    let bufs = Cell::new((vec![1u8; 12_000], Vec::with_capacity(65536)));
+    let n = measure(&rt, || async {
+        for _ in 0..100 {
+            let (out, mut inp) = bufs.take();
+            let (r, out) = a.send_segments(out, 1200, to).await;
+            r.unwrap();
+            let mut got = 0;
+            while got < out.len() {
+                inp.clear();
+                let r;
+                (r, inp) = b.recv_segments(inp).await;
+                got += r.unwrap().len;
+            }
+            bufs.set((out, inp));
+        }
+    });
+    assert_eq!(n, 0, "segmented UDP allocated {n} times");
+}
+
+#[test]
 fn many_concurrent_tasks_do_not_allocate() {
     let rt = Runtime::new().unwrap();
     let n = measure(&rt, || async {
