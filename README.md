@@ -199,6 +199,15 @@ over them), a 4-core UDP echo serves about 1.0–1.1M requests/s with a
 0.24–0.25M for Tokio
 ([numbers](docs/BENCHMARKS.md#udp-on-one-port-shared-by-several-cores)).
 
+### Many datagrams per call
+
+On Linux, `UdpSocket::send_segments` hands the kernel up to 64 datagrams at
+once (`UDP_SEGMENT`), and after `set_gro(true)` `recv_segments` receives
+datagrams that arrived together in one call (`UDP_GRO`). Sending 1200-byte
+datagrams 16 at a time takes about 8 times less CPU per datagram over loopback
+([numbers](docs/BENCHMARKS.md#many-udp-datagrams-per-call)). Elsewhere the same
+calls work one datagram at a time.
+
 ## Status
 
 Phase 1 of the [design](docs/DESIGN.md): executor, io_uring driver, timers,

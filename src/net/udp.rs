@@ -1,5 +1,7 @@
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use crate::buf::{IoBuf, IoBufMut};
 use crate::driver::{close_fd, Op};
@@ -17,6 +19,39 @@ use super::group::FdGroup;
 #[derive(Debug)]
 pub struct UdpSocket {
     fd: i32,
+    /// Whether [`send_segments`](UdpSocket::send_segments) can leave the
+    /// cutting to the kernel: one of the `GSO_*` states.
+    #[cfg(target_os = "linux")]
+    gso: AtomicU8,
+}
+
+#[cfg(target_os = "linux")]
+const GSO_UNKNOWN: u8 = 0;
+#[cfg(target_os = "linux")]
+const GSO_YES: u8 = 1;
+#[cfg(target_os = "linux")]
+const GSO_NO: u8 = 2;
+
+/// Most datagrams one segmented send may hold (the limit of kernels before
+/// 6.9; later ones take 128).
+#[cfg(target_os = "linux")]
+const MAX_SEGMENTS: usize = 64;
+/// Most bytes one segmented send may hold: an IPv4 packet without its headers.
+#[cfg(target_os = "linux")]
+const MAX_BATCH: usize = 65_535 - 20 - 8;
+
+/// What [`UdpSocket::recv_segments`] received: `len` bytes from one sender,
+/// which are datagrams of `segment` bytes each, the last one possibly shorter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Segments {
+    /// Bytes received, all datagrams together.
+    pub len: usize,
+    /// Bytes per datagram. Never 0, so it can be passed to
+    /// [`chunks`](slice::chunks).
+    pub segment: usize,
+    /// Who sent them.
+    pub from: SocketAddr,
 }
 
 impl Drop for UdpSocket {
@@ -28,6 +63,14 @@ impl Drop for UdpSocket {
 }
 
 impl UdpSocket {
+    fn from_fd(fd: i32) -> UdpSocket {
+        UdpSocket {
+            fd,
+            #[cfg(target_os = "linux")]
+            gso: AtomicU8::new(GSO_UNKNOWN),
+        }
+    }
+
     /// Bind a socket to `addr`.
     pub fn bind(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
         Self::bind_with(&super::first_addr(addr)?, false)
@@ -52,9 +95,7 @@ impl UdpSocket {
         } else {
             sys::AF_INET6
         };
-        let sock = UdpSocket {
-            fd: sys::socket(family, sys::SOCK_DGRAM)?,
-        };
+        let sock = UdpSocket::from_fd(sys::socket(family, sys::SOCK_DGRAM)?);
         #[cfg(unix)]
         if reuseport {
             sys::setsockopt_int(sock.fd, sys::SOL_SOCKET, sys::SO_REUSEPORT, 1)?;
@@ -93,25 +134,151 @@ impl UdpSocket {
             Ok(a) => a,
             Err(e) => return (Err(e), buf),
         };
+        let len = buf.bytes_init();
+        self.send_part(buf, 0, len, &target, None).await
+    }
+
+    /// Send the initialised part of `buf` to `target` as many datagrams of
+    /// `segment` bytes each; the last one may be shorter.
+    ///
+    /// On Linux the kernel cuts the data into datagrams itself (UDP
+    /// segmentation offload, `UDP_SEGMENT`), so up to 64 of them cost one
+    /// trip through the kernel. That takes several times less CPU than
+    /// [`send_to`](Self::send_to) for each. Where the system or the network
+    /// device cannot do it, the datagrams are sent one by one. The receiver
+    /// sees no difference.
+    ///
+    /// Keep `segment` within what the path carries in one packet (1200 is
+    /// safe on the internet). It must not be 0. After an error, some of the
+    /// datagrams may have been sent.
+    pub async fn send_segments<B: IoBuf>(
+        &self,
+        mut buf: B,
+        segment: usize,
+        target: impl ToSocketAddrs,
+    ) -> BufResult<(), B> {
+        let target = match super::first_addr(target) {
+            Ok(a) => a,
+            Err(e) => return (Err(e), buf),
+        };
+        if segment == 0 {
+            return (Err(io::ErrorKind::InvalidInput.into()), buf);
+        }
+        let total = buf.bytes_init();
+        let mut at = 0;
+        // An empty buffer is one empty datagram, as with `send_to`.
+        loop {
+            #[cfg(target_os = "linux")]
+            if total - at > segment && segment <= MAX_BATCH / 2 && self.can_segment() {
+                let count = (MAX_BATCH / segment).min(MAX_SEGMENTS);
+                let len = (total - at).min(count * segment);
+                let r;
+                (r, buf) = self
+                    .send_part(buf, at, len, &target, Some(segment as u16))
+                    .await;
+                match r {
+                    Ok(_) => {
+                        at += len;
+                        if at == total {
+                            return (Ok(()), buf);
+                        }
+                        continue;
+                    }
+                    // The network device cannot take segmented sends, now or
+                    // later.
+                    Err(e) if e.raw_os_error() == Some(sys::EIO) => {
+                        self.gso.store(GSO_NO, Relaxed);
+                    }
+                    // Also what a segment above the device's packet size gets,
+                    // which a plain send splits into fragments. If something
+                    // else is wrong, the plain send reports it.
+                    Err(e)
+                        if matches!(e.raw_os_error(), Some(sys::EINVAL) | Some(sys::EMSGSIZE)) => {}
+                    Err(e) => return (Err(e), buf),
+                }
+                // Nothing of this batch was sent: send it one by one.
+                let end = at + len;
+                while at < end {
+                    let one = (end - at).min(segment);
+                    let r;
+                    (r, buf) = self.send_part(buf, at, one, &target, None).await;
+                    if let Err(e) = r {
+                        return (Err(e), buf);
+                    }
+                    at += one;
+                }
+                if at == total {
+                    return (Ok(()), buf);
+                }
+                continue;
+            }
+            let one = (total - at).min(segment);
+            let r;
+            (r, buf) = self.send_part(buf, at, one, &target, None).await;
+            if let Err(e) = r {
+                return (Err(e), buf);
+            }
+            at += one;
+            if at == total {
+                return (Ok(()), buf);
+            }
+        }
+    }
+
+    /// Whether the kernel knows `UDP_SEGMENT` (Linux 4.18). Asked once per
+    /// socket: older kernels ignore the request and would send one large
+    /// datagram.
+    #[cfg(target_os = "linux")]
+    fn can_segment(&self) -> bool {
+        match self.gso.load(Relaxed) {
+            GSO_UNKNOWN => {
+                // 0 is the default: no segmentation unless a send asks for it.
+                let ok = sys::setsockopt_int(self.fd, sys::SOL_UDP, sys::UDP_SEGMENT, 0).is_ok();
+                self.gso.store(if ok { GSO_YES } else { GSO_NO }, Relaxed);
+                ok
+            }
+            state => state == GSO_YES,
+        }
+    }
+
+    /// Send `len` bytes of `buf` from `at`: one datagram, or, with
+    /// `segment`, datagrams of that size cut by the kernel (Linux only).
+    async fn send_part<B: IoBuf>(
+        &self,
+        buf: B,
+        at: usize,
+        len: usize,
+        target: &SocketAddr,
+        segment: Option<u16>,
+    ) -> BufResult<usize, B> {
+        debug_assert!(at + len <= buf.bytes_init());
         let fd = self.fd;
         let op = Op::submit(buf, |buf, slot| {
-            let (addr, len) = SockAddrBuf::from_std(&target);
+            let (addr, addr_len) = SockAddrBuf::from_std(target);
             let sc = slot.scratch();
             // SAFETY: the scratch cells belong to this op's slot, which nothing else uses until
             // the op completes; the buffer pointer stays valid because the op owns `buf` until
-            // then.
+            // then, and callers keep `at + len` within its initialised part.
             unsafe {
                 *sc.addr.get() = addr;
                 *sc.iov.get() = sys::iovec {
-                    iov_base: buf.stable_ptr() as *mut u8,
-                    iov_len: buf.bytes_init(),
+                    iov_base: (buf.stable_ptr() as *mut u8).add(at),
+                    iov_len: len,
                 };
                 let msg = &mut *sc.msg.get();
                 *msg = sys::msghdr::zeroed();
                 msg.msg_name = sc.addr.get() as *mut u8;
-                msg.msg_namelen = len;
+                msg.msg_namelen = addr_len;
                 msg.msg_iov = sc.iov.get();
                 msg.msg_iovlen = 1;
+                #[cfg(target_os = "linux")]
+                if let Some(size) = segment {
+                    *sc.control.get() = sys::UdpControl::segment(size);
+                    msg.msg_control = sc.control.get() as *mut u8;
+                    msg.msg_controllen = std::mem::size_of::<sys::UdpControl>();
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = segment;
             }
             let mut sqe = io_uring_sqe::new(IORING_OP_SENDMSG, fd);
             sqe.addr = sc.msg.get() as u64;
@@ -125,12 +292,64 @@ impl UdpSocket {
 
     /// Receive one datagram into the uninitialised tail of `buf`. Returns
     /// its length and sender. A datagram longer than the room left is cut.
+    ///
+    /// Do not use this after [`set_gro`](Self::set_gro): it cannot tell
+    /// where one merged datagram ends and the next begins.
     pub async fn recv_from<B: IoBufMut>(&self, buf: B) -> BufResult<(usize, SocketAddr), B> {
+        let (r, buf) = self.recv_msg(buf, false).await;
+        (r.map(|s| (s.len, s.from)), buf)
+    }
+
+    /// Let the kernel merge datagrams of one sender that arrive together
+    /// (UDP generic receive offload, `UDP_GRO`, Linux 5.0). They must then be
+    /// received with [`recv_segments`](Self::recv_segments), which tells them
+    /// apart again; the other receive calls would see them as one.
+    ///
+    /// Returns [`io::ErrorKind::Unsupported`] on other systems.
+    /// `recv_segments` works there too, one datagram at a time.
+    pub fn set_gro(&self, on: bool) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        return sys::setsockopt_int(self.fd, sys::SOL_UDP, sys::UDP_GRO, on as i32);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = on;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// Receive one datagram, or several merged ones of the same sender, into
+    /// the uninitialised tail of `buf`.
+    ///
+    /// Datagrams are merged only after [`set_gro`](Self::set_gro). Leave room
+    /// for 64 KiB then: what does not fit is lost.
+    ///
+    /// ```no_run
+    /// # async fn f() -> std::io::Result<()> {
+    /// let socket = kinetio::net::UdpSocket::bind("0.0.0.0:9000")?;
+    /// // Without it, every call returns a single datagram.
+    /// let _ = socket.set_gro(true);
+    /// let mut buf = Vec::with_capacity(64 * 1024);
+    /// loop {
+    ///     buf.clear();
+    ///     let (received, b) = socket.recv_segments(buf).await;
+    ///     buf = b;
+    ///     let received = received?;
+    ///     for datagram in buf.chunks(received.segment) {
+    ///         println!("{} bytes from {}", datagram.len(), received.from);
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    pub async fn recv_segments<B: IoBufMut>(&self, buf: B) -> BufResult<Segments, B> {
+        self.recv_msg(buf, true).await
+    }
+
+    async fn recv_msg<B: IoBufMut>(&self, buf: B, merged: bool) -> BufResult<Segments, B> {
         let fd = self.fd;
         let op = Op::submit(buf, |buf, slot| {
             let init = buf.bytes_init();
             let sc = slot.scratch();
-            // SAFETY: as in `send_to`; `init <= bytes_total`, so the iovec covers only the
+            // SAFETY: as in `send_part`; `init <= bytes_total`, so the iovec covers only the
             // buffer's unused tail.
             unsafe {
                 *sc.iov.get() = sys::iovec {
@@ -143,6 +362,15 @@ impl UdpSocket {
                 msg.msg_namelen = std::mem::size_of::<SockAddrBuf>() as u32;
                 msg.msg_iov = sc.iov.get();
                 msg.msg_iovlen = 1;
+                #[cfg(target_os = "linux")]
+                if merged {
+                    // Cleared, so that no old value is taken for a new one.
+                    *sc.control.get() = sys::UdpControl::zeroed();
+                    msg.msg_control = sc.control.get() as *mut u8;
+                    msg.msg_controllen = std::mem::size_of::<sys::UdpControl>();
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = merged;
             }
             let mut sqe = io_uring_sqe::new(IORING_OP_RECVMSG, fd);
             sqe.addr = sc.msg.get() as u64;
@@ -153,17 +381,31 @@ impl UdpSocket {
         let (c, mut buf) = op.await;
         match c.result() {
             Ok(n) => {
+                let len = n as usize;
                 // Read before anything else can submit on this core.
                 // SAFETY: `scratch` points into this op's slot, which is never freed and is
                 // only overwritten by a later submission; nothing has submitted on this core
                 // since the completion.
                 let from = unsafe { (*(*scratch).addr.get()).to_std() };
+                #[cfg(target_os = "linux")]
+                let segment = if merged {
+                    // SAFETY: as above. The kernel wrote at most the whole control buffer,
+                    // which is plain integers.
+                    unsafe { (*(*scratch).control.get()).gro_size() }.unwrap_or(len)
+                } else {
+                    len
+                };
+                #[cfg(not(target_os = "linux"))]
+                let segment = len;
                 let init = buf.bytes_init();
                 // SAFETY: the kernel wrote `n` bytes right after the initialised part, and `n`
                 // is at most the room we offered.
-                unsafe { buf.set_init(init + n as usize) };
+                unsafe { buf.set_init(init + len) };
                 match from {
-                    Ok(a) => (Ok((n as usize, a)), buf),
+                    Ok(from) => {
+                        let segment = segment.max(1);
+                        (Ok(Segments { len, segment, from }), buf)
+                    }
                     Err(e) => (Err(e), buf),
                 }
             }
@@ -229,7 +471,7 @@ impl UdpSocket {
 super::raw_socket_impls!(UdpSocket, std::net::UdpSocket,
     get: |s| s.fd,
     take: |s| std::mem::replace(&mut s.fd, -1),
-    make: |fd| UdpSocket { fd });
+    make: |fd| UdpSocket::from_fd(fd));
 
 /// One UDP socket per core, all on the same port, with each datagram
 /// delivered to the core running on the CPU that received it.
@@ -295,7 +537,7 @@ impl UdpGroup {
     /// Take socket `index`, the one that receives the datagrams of the
     /// group's `cpus[index]`. Each socket can be taken once.
     pub fn take(&self, index: usize) -> io::Result<UdpSocket> {
-        self.group.take(index).map(|fd| UdpSocket { fd })
+        self.group.take(index).map(UdpSocket::from_fd)
     }
 
     /// How many sockets the group has.

@@ -336,6 +336,29 @@ stack, which takes most of the time. kinetio on io_uring is 1.4x faster
 than Tokio and 1.1x faster than Monoio, and allocates nothing.
 
 
+### Many UDP datagrams per call
+
+`kinetio-bench udpseg --quick`, run on 2026-12-25 on a 4-vCPU x86-64 VM (Linux
+6.18.44). One core sends 200,000 datagrams of 1200 bytes over loopback as fast
+as it can and another receives them. Medians of 5 runs, each column on its own:
+
+| driver | datagrams per send | receive | sender CPU/datagram | receiver CPU/datagram | received |
+|---|---:|---|---:|---:|---:|
+| io_uring | 1 | one by one | 2577 ns | 2517 ns | 100% |
+| io_uring | 16 | one by one | 510 ns | 1097 ns | 46% |
+| io_uring | 16 | merged | **294 ns** | **296 ns** | 100% |
+| io_uring | 54 | merged | **169 ns** | **170 ns** | 98% |
+| epoll | 1 | one by one | 2207 ns | 2154 ns | 100% |
+| epoll | 16 | one by one | 629 ns | 812 ns | 79% |
+| epoll | 16 | merged | **267 ns** | **268 ns** | 100% |
+| epoll | 54 | merged | **155 ns** | **155 ns** | 100% |
+
+"Merged" is `set_gro(true)`. A receiver that takes datagrams one by one cannot
+keep up with a batching sender, and the socket drops the rest. The receiver's
+CPU includes polling while it waits, so where it keeps up it equals the
+sender's. Loopback never cuts a merged batch apart; over a network card without
+segmentation offload the kernel does that in software, and the gain is smaller.
+
 ### UDP on one port shared by several cores
 
 `kinetio-bench udpmulti`, run on 2026-12-15 on the same kind of 4-vCPU VM

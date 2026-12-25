@@ -245,6 +245,16 @@ frees the block. Starting a pool thread still allocates.
      listeners, where the choice is made once per connection, when it
      opens. It is optional because it only helps when the CPUs that
      receive connections are the ones the cores run on, and evenly loaded.
+   * Many UDP datagrams per call. Done: `UdpSocket::send_segments` attaches
+     a `UDP_SEGMENT` control message to its `sendmsg`, so the kernel cuts one
+     buffer into up to 64 datagrams, and `recv_segments` reads the `UDP_GRO`
+     control message that tells the size of merged ones. The control message
+     lives in the op slot's scratch memory like the header. The first
+     segmented send asks the kernel once per socket whether it knows the
+     option, because an old one would ignore it and send one large datagram.
+     A device that cannot do it (`EIO`) turns it off for the socket; a size
+     it refuses falls back to single sends for that batch. Merging is opt-in
+     per socket (`set_gro`), since `recv_from` cannot report it.
    * Zero-copy send, Unix datagrams and metadata. Done:
      `TcpStream::write_zc` submits `IORING_OP_SEND_ZC`, which posts two
      completions: the result (flagged `F_MORE`), then a notification once
