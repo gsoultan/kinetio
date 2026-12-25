@@ -10,7 +10,7 @@ readme = "README.md"
 keywords = ["async", "io_uring", "runtime", "thread-per-core"]
 categories = ["asynchronous", "network-programming"]
 # Repository tooling that users of the crate never need.
-exclude = [".github/", "ci/", ".gitignore"]
+exclude = [".github/", "ci/", ".gitignore", "rust-toolchain.toml"]
 
 # kinetio has no dependencies: syscalls, io_uring bindings, the task system,
 # the timer and the blocking pool are all written here on top of `std`.
