@@ -749,6 +749,17 @@ impl Driver {
             }
             self.reap();
         }
+        // The loop submits only while something is in flight. Closes queued
+        // when nothing was, or by the last `reap`, still have to go: the ring
+        // forgets what the kernel never saw, and those sockets would stay
+        // open for the rest of the process.
+        if let Backend::Uring(ring) = &mut self.backend {
+            for _ in 0..FLUSH_ATTEMPTS {
+                if ring.submit().is_ok() {
+                    break;
+                }
+            }
+        }
         if self
             .chunks
             .iter()
