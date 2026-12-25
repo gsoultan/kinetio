@@ -298,6 +298,8 @@ pub const EAGAIN: i32 = 11;
 pub const ENOMEM: i32 = 12;
 pub const EBUSY: i32 = 16;
 pub const EINVAL: i32 = 22;
+pub const EIO: i32 = 5;
+pub const EMSGSIZE: i32 = 90;
 pub const EOPNOTSUPP: i32 = 95;
 pub const ETIME: i32 = 62;
 pub const ECANCELED: i32 = 125;
@@ -517,6 +519,12 @@ pub const SO_REUSEADDR: usize = 2;
 pub const SO_ERROR: usize = 4;
 pub const SO_REUSEPORT: usize = 15;
 pub const SO_BROADCAST: usize = 6;
+pub const SOL_UDP: usize = 17;
+/// Cut a send into datagrams of this size (`u16`).
+pub const UDP_SEGMENT: usize = 103;
+/// Merge received datagrams; also the type of the message that tells their
+/// size (`int`).
+pub const UDP_GRO: usize = 104;
 pub const SO_ATTACH_REUSEPORT_CBPF: usize = 51;
 pub const IPPROTO_TCP: usize = 6;
 pub const IPPROTO_IPV6: usize = 41;
@@ -666,6 +674,57 @@ impl SockAddrBuf {
 pub struct iovec {
     pub iov_base: *mut u8,
     pub iov_len: usize,
+}
+
+/// One control message (`struct cmsghdr`) of UDP segmentation: the datagram
+/// size, on its way in (`UDP_SEGMENT`) or out (`UDP_GRO`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UdpControl {
+    /// `cmsg_len`: the header and the data, without padding.
+    len: usize,
+    level: i32,
+    kind: i32,
+    data: [u8; 8],
+}
+
+impl UdpControl {
+    const HEADER: usize = 16;
+
+    pub const fn zeroed() -> Self {
+        UdpControl {
+            len: 0,
+            level: 0,
+            kind: 0,
+            data: [0; 8],
+        }
+    }
+
+    /// Cut the data of a send into datagrams of `size` bytes.
+    pub fn segment(size: u16) -> Self {
+        let mut c = UdpControl {
+            len: Self::HEADER + 2,
+            level: SOL_UDP as i32,
+            kind: UDP_SEGMENT as i32,
+            data: [0; 8],
+        };
+        let [a, b] = size.to_ne_bytes();
+        c.data[0] = a;
+        c.data[1] = b;
+        c
+    }
+
+    /// The size of each merged datagram, if the kernel merged any.
+    pub fn gro_size(&self) -> Option<usize> {
+        if self.level != SOL_UDP as i32
+            || self.kind != UDP_GRO as i32
+            || self.len < Self::HEADER + 4
+        {
+            return None;
+        }
+        let [a, b, c, d, ..] = self.data;
+        usize::try_from(i32::from_ne_bytes([a, b, c, d])).ok()
+    }
 }
 
 /// `struct msghdr`.

@@ -24,7 +24,10 @@
 //! * `tcpmulti`: one TCP port on several cores, connections spread by hash
 //!   or steered by CPU with `TcpGroup` (see `tcpmulti.rs`).
 //!
-//! Usage: `cargo run --release -- [spawn|yield|timer|echo|multi|load|tcpmulti|all] [--quick]`
+//! * `udpseg`: UDP datagrams one per call against many per call
+//!   (see `udpseg.rs`).
+//!
+//! Usage: `cargo run --release -- [spawn|yield|timer|echo|multi|load|tcpmulti|udpseg|all] [--quick]`
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -44,6 +47,7 @@ mod iofeat;
 mod load;
 mod tcpmulti;
 mod udpmulti;
+mod udpseg;
 mod uneven;
 
 // ---------------------------------------------------------------------------
@@ -1299,6 +1303,9 @@ fn main() {
     }
     if matches!(which, "udpmulti" | "all") {
         udpmulti::bench_udp_multi(quick);
+    }
+    if matches!(which, "udpseg" | "all") {
+        udpseg::bench_udp_segments(quick);
     }
     if matches!(which, "tcpmulti" | "all") {
         tcpmulti::bench_tcp_multi(quick);

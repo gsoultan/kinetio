@@ -16,7 +16,7 @@ pub use tcp::TcpGroup;
 pub use tcp::{Incoming, RecvStream, TcpListener, TcpStream};
 #[cfg(target_os = "linux")]
 pub use udp::UdpGroup;
-pub use udp::UdpSocket;
+pub use udp::{Segments, UdpSocket};
 #[cfg(unix)]
 pub use unix::{UnixAddr, UnixDatagram, UnixListener, UnixStream};
 
