@@ -701,7 +701,7 @@ impl Driver {
 
     /// The fd is being closed: fail its waiters and forget its registration
     /// (the kernel drops it from the epoll set on close).
-    fn epoll_forget(&mut self, fd: i32) {
+    pub(super) fn epoll_forget(&mut self, fd: i32) {
         let Some(slot) = self
             .ep()
             .and_then(|ep| ep.fds.get_mut(usize::try_from(fd).ok()?))

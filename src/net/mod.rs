@@ -3,6 +3,8 @@
 pub mod dns;
 #[cfg(target_os = "linux")]
 mod group;
+#[cfg(target_os = "macos")]
+mod share;
 mod stream;
 mod tcp;
 mod udp;
