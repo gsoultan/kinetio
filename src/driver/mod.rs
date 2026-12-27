@@ -1332,6 +1332,13 @@ pub(crate) fn close_fd(fd: i32) {
     }
 }
 
+/// Forget what this core knows about `fd`, which has no operation waiting
+/// and now belongs to another core.
+#[cfg(target_os = "macos")]
+pub(crate) fn forget_fd(fd: i32) {
+    crate::runtime::try_with_driver(|d| d.epoll_forget(fd));
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;

@@ -393,6 +393,15 @@ would report it. Out-of-memory aborts as everywhere in Rust.
   Windows. `TcpListener::bind_reuseport` returns `Unsupported` on Windows,
   which cannot spread one port's connections over several sockets: accept
   on one core and hand connections to others with `spawn_on`.
+* macOS shares a port between `SO_REUSEPORT` sockets but gives everything to
+  the one bound last. For TCP kinetio spreads connections itself: the
+  listeners a process makes for one address with `bind_reuseport` are
+  duplicates of one socket, and the one that accepts a connection passes it
+  to a listener picked evenly from all (`net::share`). It is not spread
+  between processes. Each new connection wakes every waiting listener, so
+  opening one costs more with more cores; requests on it do not. FreeBSD
+  spreads connections in the kernel with `SO_REUSEPORT_LB`, which
+  `bind_reuseport` uses there. UDP datagrams are not spread on either.
 * macOS does not let a program pin a thread to a CPU, so `Builder::pin_cores`
   has no effect there and `topology` reports no current CPU. FreeBSD pins
   with `cpuset_setaffinity` but does not report the current CPU either.
