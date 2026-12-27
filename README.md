@@ -156,6 +156,9 @@ kinetio::Builder::new().run(|core| async move {
 })?;
 ```
 
+macOS shares the port but would give every connection to one listener, so
+there kinetio hands them out itself, evenly over the listeners of the process.
+
 On Linux, `net::TcpGroup` can instead hand each connection to the core
 running on the CPU that received it, so it stays on one CPU:
 
@@ -179,7 +182,8 @@ own traffic first.
 
 `UdpSocket::bind_reuseport` gives every core its own socket on one port,
 like `TcpListener::bind_reuseport`; the kernel then picks a socket by
-hashing the sender. On Linux, `net::UdpGroup` goes further: it binds one socket per
+hashing the sender. (Not on macOS and FreeBSD, where one socket receives
+everything: use one there.) On Linux, `net::UdpGroup` goes further: it binds one socket per
 core and attaches a small BPF program that hands each datagram to the
 socket of the core running on the CPU that received it, so a datagram
 stays on one CPU from the NIC's interrupt to the reply.
