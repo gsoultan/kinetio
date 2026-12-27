@@ -1,8 +1,12 @@
 name: Publish
 
 # Publishes kinetio-macros, then kinetio, to crates.io when a GitHub
-# release is published. Needs a crates.io API token (scope: publish-new,
-# publish-update) stored as the CRATES_IO_TOKEN repository secret.
+# release is published.
+#
+# Uses crates.io trusted publishing (https://crates.io/docs/trusted-publishing),
+# so there is no token to store. Each crate's settings on crates.io must list
+# this repository with the workflow filename publish.yml. A brand-new crate has
+# to be published once by hand before it can be set up that way.
 #
 # The version comes from the release tag: tagging v0.3.0 publishes 0.3.0,
 # whatever Cargo.toml says. ci/set-version.sh writes it into both
@@ -29,6 +33,9 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # lets crates.io verify which workflow is asking
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -45,12 +52,17 @@ jobs:
       - name: Set the crate versions from the tag
         if: steps.version.outputs.version != ''
         run: ci/set-version.sh "${{ steps.version.outputs.version }}"
+      # The token lasts 30 minutes and is revoked when the job ends, so get it
+      # as late as possible.
+      - name: Get a crates.io token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
       # --allow-dirty: set-version.sh has just edited Cargo.toml, macros/Cargo.toml
       # and Cargo.lock, and those edits are what gets published.
       - name: Publish (kinetio-macros first, then kinetio)
         run: cargo publish --workspace --locked --allow-dirty
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   # Commits the new version to the default branch, so the next release
   # starts from it and Cargo.toml on main matches crates.io. Runs only
