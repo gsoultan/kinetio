@@ -82,8 +82,8 @@ impl UdpSocket {
     /// each datagram to the core whose CPU received it instead, use
     /// `UdpGroup` (Linux only).
     ///
-    /// macOS accepts the option but does not spread unicast datagrams: the
-    /// most recently bound socket receives them all. Windows has no such
+    /// macOS and FreeBSD accept the option but do not spread unicast
+    /// datagrams: on macOS the most recently bound socket receives them all. Windows has no such
     /// option, and there this returns [`io::ErrorKind::Unsupported`].
     pub fn bind_reuseport(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
         Self::bind_with(&super::first_addr(addr)?, true)

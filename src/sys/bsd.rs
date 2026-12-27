@@ -206,6 +206,8 @@ pub const EOPNOTSUPP: i32 = 45;
 // Files and descriptors
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "macos")]
+const F_DUPFD_CLOEXEC: c_int = 67;
 const F_SETFD: c_int = 2;
 const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
@@ -269,6 +271,13 @@ pub unsafe fn write(fd: i32, buf: *const u8, len: usize) -> io::Result<usize> {
 fn set_cloexec(fd: i32) -> io::Result<()> {
     // SAFETY: `F_SETFD` takes one int argument and touches no memory of ours.
     check(unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) }).map(|_| ())
+}
+
+/// Another descriptor for what `fd` refers to.
+#[cfg(target_os = "macos")]
+pub fn dup(fd: i32) -> io::Result<i32> {
+    // SAFETY: `F_DUPFD_CLOEXEC` takes one int argument and touches no memory of ours.
+    check(unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 0 as c_int) })
 }
 
 pub fn set_nonblocking(fd: i32) -> io::Result<()> {
@@ -546,6 +555,10 @@ pub const SOL_SOCKET: usize = 0xffff;
 pub const SO_REUSEADDR: usize = 0x4;
 pub const SO_BROADCAST: usize = 0x20;
 pub const SO_REUSEPORT: usize = 0x200;
+/// `SO_REUSEPORT` that also spreads connections over the sockets sharing the
+/// port, which on FreeBSD is an option of its own (12.0).
+#[cfg(target_os = "freebsd")]
+pub const SO_REUSEPORT_LB: usize = 0x10000;
 pub const SO_ERROR: usize = 0x1007;
 #[cfg(target_os = "macos")]
 pub const SO_NOSIGPIPE: usize = 0x1022;

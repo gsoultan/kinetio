@@ -15,6 +15,13 @@ use crate::BufResult;
 
 use super::Fd;
 
+/// The option that lets listeners share a port. FreeBSD spreads connections
+/// over them only with one of its own; for macOS see `net::share`.
+#[cfg(all(unix, not(target_os = "freebsd")))]
+const SPREAD: usize = sys::SO_REUSEPORT;
+#[cfg(target_os = "freebsd")]
+const SPREAD: usize = sys::SO_REUSEPORT_LB;
+
 fn new_socket(addr: &SocketAddr) -> io::Result<Fd> {
     let family = if addr.is_ipv4() {
         sys::AF_INET
@@ -28,6 +35,9 @@ fn new_socket(addr: &SocketAddr) -> io::Result<Fd> {
 #[derive(Debug)]
 pub struct TcpListener {
     fd: Fd,
+    /// Set by `bind_reuseport`.
+    #[cfg(target_os = "macos")]
+    share: Option<super::share::Share>,
 }
 
 impl TcpListener {
@@ -40,12 +50,39 @@ impl TcpListener {
     /// port and the kernel spreads connections between them. This is the
     /// thread-per-core way to accept: no shared accept queue, no locks.
     ///
+    /// macOS lets sockets share a port, but gives every connection to one
+    /// of them. There kinetio does the spreading: the listeners this
+    /// process binds to one address share a socket, and each connection
+    /// goes to one of them, evenly, as it opens. A listener takes part from
+    /// its first [`accept`](TcpListener::accept) until it is dropped or
+    /// turned into a raw descriptor. Listeners of different processes are
+    /// not spread over: the process that bound last gets every connection.
+    ///
     /// Windows has no such option: there this returns
     /// [`io::ErrorKind::Unsupported`]. Bind one listener and accept on one
     /// core (accepted connections can be handed to other cores), or use
     /// [`TcpListener::bind`].
     pub fn bind_reuseport(addr: impl ToSocketAddrs) -> io::Result<TcpListener> {
+        #[cfg(target_os = "macos")]
+        {
+            let addr = super::first_addr(addr)?;
+            let open = || Self::bind_with(addr, true).map(|l| l.fd);
+            let (fd, share) = super::share::Share::bind(addr, open)?;
+            Ok(TcpListener {
+                fd,
+                share: Some(share),
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
         Self::bind_with(addr, true)
+    }
+
+    fn from_fd(fd: Fd) -> TcpListener {
+        TcpListener {
+            fd,
+            #[cfg(target_os = "macos")]
+            share: None,
+        }
     }
 
     fn bind_with(addr: impl ToSocketAddrs, reuseport: bool) -> io::Result<TcpListener> {
@@ -58,7 +95,7 @@ impl TcpListener {
         {
             sys::setsockopt_int(fd.0, sys::SOL_SOCKET, sys::SO_REUSEADDR, 1)?;
             if reuseport {
-                sys::setsockopt_int(fd.0, sys::SOL_SOCKET, sys::SO_REUSEPORT, 1)?;
+                sys::setsockopt_int(fd.0, sys::SOL_SOCKET, SPREAD, 1)?;
             }
         }
         #[cfg(windows)]
@@ -70,11 +107,19 @@ impl TcpListener {
         }
         sys::bind(fd.0, &addr)?;
         sys::listen(fd.0, 4096)?;
-        Ok(TcpListener { fd })
+        Ok(TcpListener::from_fd(fd))
     }
 
     /// Accept a connection.
     pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+        #[cfg(target_os = "macos")]
+        if let Some(share) = &self.share {
+            return share.accept(|| self.accept_from_socket()).await;
+        }
+        self.accept_from_socket().await
+    }
+
+    async fn accept_from_socket(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let fd = self.fd.0;
         let op = Op::submit((), |_, slot| {
             let scratch = slot.scratch();
@@ -130,7 +175,7 @@ impl AddrReader {
 super::raw_socket_impls!(TcpListener, std::net::TcpListener,
     get: |l| l.fd.0,
     take: |l| std::mem::replace(&mut l.fd.0, -1),
-    make: |fd| TcpListener { fd: Fd(fd) });
+    make: |fd| TcpListener::from_fd(Fd(fd)));
 
 /// One TCP listener per core, all on the same port, with each connection
 /// accepted by the core running on the CPU that received it.
@@ -196,7 +241,9 @@ impl TcpGroup {
     /// Take listener `index`, the one that gets the connections received on
     /// the group's `cpus[index]`. Each listener can be taken once.
     pub fn take(&self, index: usize) -> io::Result<TcpListener> {
-        self.group.take(index).map(|fd| TcpListener { fd: Fd(fd) })
+        self.group
+            .take(index)
+            .map(|fd| TcpListener::from_fd(Fd(fd)))
     }
 
     /// How many listeners the group has.
@@ -221,7 +268,7 @@ impl TcpGroup {
 /// because io_uring owns the memory until the operation completes.
 #[derive(Debug)]
 pub struct TcpStream {
-    fd: Fd,
+    pub(super) fd: Fd,
     /// The last read left the socket empty, so the next one will most
     /// likely have to wait: ask io_uring to arm its poll first instead of
     /// trying a receive that fails.
