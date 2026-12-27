@@ -5,7 +5,7 @@ name: Publish
 #
 # Uses crates.io trusted publishing (https://crates.io/docs/trusted-publishing),
 # so there is no token to store. Each crate's settings on crates.io must list
-# this repository with the workflow filename publish.yml. A brand-new crate has
+# this repository with the workflow filename release.yml. A brand-new crate has
 # to be published once by hand before it can be set up that way.
 #
 # The version comes from the release tag: tagging v0.3.0 publishes 0.3.0,
