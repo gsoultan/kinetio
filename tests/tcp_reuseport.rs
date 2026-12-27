@@ -8,6 +8,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use kinetio::net::TcpListener;
+#[cfg(target_os = "macos")]
 use kinetio::time::timeout;
 use kinetio::{spawn, Builder};
 
