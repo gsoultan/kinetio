@@ -64,6 +64,11 @@ mod nr {
     pub const STATX: usize = 332;
     pub const FSYNC: usize = 74;
     pub const FDATASYNC: usize = 75;
+    pub const GETDENTS64: usize = 217;
+    pub const MKDIRAT: usize = 258;
+    pub const UNLINKAT: usize = 263;
+    pub const RENAMEAT2: usize = 316;
+    pub const FALLOCATE: usize = 285;
     pub const SOCKETPAIR: usize = 53;
     pub const SHUTDOWN: usize = 48;
     pub const EPOLL_CREATE1: usize = 291;
@@ -115,6 +120,11 @@ mod nr {
     pub const STATX: usize = 291;
     pub const FSYNC: usize = 82;
     pub const FDATASYNC: usize = 83;
+    pub const GETDENTS64: usize = 61;
+    pub const MKDIRAT: usize = 34;
+    pub const UNLINKAT: usize = 35;
+    pub const RENAMEAT2: usize = 276;
+    pub const FALLOCATE: usize = 47;
     pub const SOCKETPAIR: usize = 199;
     pub const SHUTDOWN: usize = 210;
     pub const EPOLL_CREATE1: usize = 20;
@@ -840,6 +850,10 @@ pub const O_EXCL: u32 = 0o200;
 pub const O_TRUNC: u32 = 0o1000;
 pub const O_APPEND: u32 = 0o2000;
 pub const O_CLOEXEC: u32 = 0o2000000;
+/// `unlinkat` flag: remove a directory.
+pub const AT_REMOVEDIR: u32 = 0x200;
+/// `fallocate` flag: leave the file's length as it is.
+pub const FALLOC_FL_KEEP_SIZE: u32 = 1;
 
 pub fn socket(family: u16, ty: usize) -> io::Result<i32> {
     // SAFETY: no pointer arguments, so the kernel cannot touch our memory; a bad fd only yields
@@ -1216,6 +1230,72 @@ pub unsafe fn raw_fsync(fd: i32, datasync: bool) -> isize {
         let n = if datasync { nr::FDATASYNC } else { nr::FSYNC };
         raw6(n, fd as usize, 0, 0, 0, 0, 0)
     }
+}
+
+/// `renameat2(2)` without flags, with both paths relative to the current
+/// directory.
+#[inline(always)]
+pub unsafe fn raw_rename(from: *const u8, to: *const u8) -> isize {
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        let cwd = AT_FDCWD as isize as usize;
+        raw6(nr::RENAMEAT2, cwd, from as usize, cwd, to as usize, 0, 0)
+    }
+}
+
+#[inline(always)]
+pub unsafe fn raw_unlinkat(dirfd: i32, path: *const u8, flags: u32) -> isize {
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::UNLINKAT,
+            dirfd as isize as usize,
+            path as usize,
+            flags as usize,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+#[inline(always)]
+pub unsafe fn raw_mkdirat(dirfd: i32, path: *const u8, mode: u32) -> isize {
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::MKDIRAT,
+            dirfd as isize as usize,
+            path as usize,
+            mode as usize,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+#[inline(always)]
+pub unsafe fn raw_fallocate(fd: i32, mode: u32, off: u64, len: u64) -> isize {
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::FALLOCATE,
+            fd as usize,
+            mode as usize,
+            off as usize,
+            len as usize,
+            0,
+            0,
+        )
+    }
+}
+
+/// `getdents64(2)`: fills `buf` with directory entries. Zero is the end.
+#[inline(always)]
+pub unsafe fn raw_getdents64(fd: i32, buf: *mut u8, len: usize) -> isize {
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw6(nr::GETDENTS64, fd as usize, buf as usize, len, 0, 0, 0) }
 }
 
 #[inline(always)]

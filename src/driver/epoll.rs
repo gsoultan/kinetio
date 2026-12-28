@@ -530,6 +530,14 @@ impl Driver {
                     // Files are not pollable: these run right away.
                     IORING_OP_OPENAT => sys::raw_openat(fd, s.addr as *const u8, s.op_flags, s.len),
                     IORING_OP_FSYNC => sys::raw_fsync(fd, s.op_flags & IORING_FSYNC_DATASYNC != 0),
+                    #[cfg(target_os = "linux")]
+                    IORING_OP_RENAMEAT => sys::raw_rename(s.addr as *const u8, s.off as *const u8),
+                    #[cfg(target_os = "linux")]
+                    IORING_OP_UNLINKAT => sys::raw_unlinkat(fd, s.addr as *const u8, s.op_flags),
+                    #[cfg(target_os = "linux")]
+                    IORING_OP_MKDIRAT => sys::raw_mkdirat(fd, s.addr as *const u8, s.len),
+                    #[cfg(target_os = "linux")]
+                    IORING_OP_FALLOCATE => sys::raw_fallocate(fd, s.len, s.off, s.addr),
                     IORING_OP_ACCEPT => sys::raw_accept4(
                         fd,
                         s.addr as *mut u8,

@@ -13,13 +13,22 @@
 //! converted with `From`) is read and written directly on the core. Flushes
 //! (`sync_all`, `sync_data`) and `metadata` run on the core everywhere
 //! except on io_uring.
+//!
+//! To replace a file so that a crash leaves the old one or the new one, never
+//! a part: write a temporary file on the same file system, `sync_data` it,
+//! [`rename`] it into place, then [`sync_dir`] the directory.
 
 #[cfg(unix)]
+mod cpath;
+mod dir;
+mod path;
+
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, RawHandle};
@@ -30,6 +39,10 @@ use crate::buf::{IoBuf, IoBufMut};
 use crate::driver::{close_fd, Op};
 use crate::sys::{self, uring::*};
 use crate::BufResult;
+#[cfg(unix)]
+use cpath::CPath;
+pub use dir::{read_dir, DirEntry, ReadDir};
+pub use path::{create_dir, remove_dir, remove_file, rename, sync_dir};
 
 /// An open file. Closed through the ring when dropped.
 #[derive(Debug)]
@@ -159,9 +172,7 @@ impl OpenOptions {
     pub async fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
         let flags = self.flags()?;
         let mode = self.mode;
-        let path = CString::new(path.as_ref().as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL"))?;
-        let op = Op::submit(path, |path, slot| {
+        let op = Op::submit(CPath::new(path.as_ref())?, |path, slot| {
             slot.result_is_fd = true;
             let mut sqe = io_uring_sqe::new(IORING_OP_OPENAT, sys::AT_FDCWD);
             sqe.addr = path.as_ptr() as u64;
@@ -339,6 +350,35 @@ impl File {
     /// Flush data (and only the metadata needed to read it back).
     pub async fn sync_data(&self) -> io::Result<()> {
         self.fsync(IORING_FSYNC_DATASYNC).await
+    }
+
+    /// Have the file system set aside the space for the `len` bytes at `pos`,
+    /// so that writing them later cannot fail for lack of it, and so that
+    /// they are likely to be in one place on the disk. The file's length
+    /// stays what it is.
+    ///
+    /// # Errors
+    /// [`StorageFull`](io::ErrorKind::StorageFull) if the space is not there.
+    /// [`Unsupported`](io::ErrorKind::Unsupported) if the file system cannot
+    /// do this, and on systems other than Linux: writing works all the same.
+    pub async fn allocate(&self, pos: u64, len: u64) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let fd = self.fd;
+            let op = Op::submit((), |_, _| {
+                let mut sqe = io_uring_sqe::new(IORING_OP_FALLOCATE, fd);
+                sqe.off = pos;
+                sqe.addr = len;
+                sqe.len = sys::FALLOC_FL_KEEP_SIZE;
+                sqe
+            });
+            op.await.0.result().map(|_| ())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pos, len);
+            Err(io::ErrorKind::Unsupported.into())
+        }
     }
 
     async fn fsync(&self, flags: u32) -> io::Result<()> {
