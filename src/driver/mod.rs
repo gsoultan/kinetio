@@ -648,6 +648,13 @@ impl Driver {
         !matches!(self.backend, Backend::Epoll(_))
     }
 
+    /// Tell the epoll emulation that `fd` may have room for a write, after
+    /// one that did not go through the driver.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_writable(&mut self, fd: i32) {
+        self.ep_set_ready(fd, true, true);
+    }
+
     pub(crate) fn kind_name(&self) -> &'static str {
         match &self.backend {
             Backend::Uring(_) => "io_uring",

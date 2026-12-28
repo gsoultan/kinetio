@@ -424,6 +424,17 @@ impl From<std::fs::File> for File {
     }
 }
 
+/// For use outside the runtime. Not on Windows, where kinetio opens files
+/// overlapped and `std` cannot use such a file.
+#[cfg(unix)]
+impl From<File> for std::fs::File {
+    fn from(f: File) -> Self {
+        // SAFETY: `into_raw_fd` gives up the descriptor, which is open, so the new file is its
+        // only owner.
+        unsafe { std::fs::File::from_raw_fd(f.into_raw_fd()) }
+    }
+}
+
 // Windows handles fit in 32 bits (64-bit Windows keeps them so for
 // interoperability with 32-bit processes), so a file is kept as an `i32`
 // like a Unix fd, and sign-extended back into a handle.

@@ -275,6 +275,14 @@ frees the block. Starting a pool thread still allocates.
      on the blocking pool, with a 64 KiB buffer that moves there and back,
      and lends each entry's name out of it. A listing whose read was
      dropped fails from then on instead of looking complete.
+   * Files on sockets. Done: `TcpStream::send_file` runs `sendfile` on the
+     blocking pool, because it may wait for the disk (io_uring's `splice`
+     needs a pipe per connection and always takes a kernel worker too). The
+     core first waits for room in the socket through the ring, and
+     `SO_SNDTIMEO` makes the pool thread give up after a clock tick without
+     any, so slow receivers cannot take up the pool. The thread works on a
+     descriptor of its own (`dup`), so a dropped future cannot make it write
+     to a descriptor that has been closed and reused.
    * Channels. Done: `sync::oneshot` (one recycled block, no allocation
      after warmup) and `sync::mpsc`, a bounded ring of sequence-numbered
      slots. Senders claim a slot with one compare-and-swap; the single

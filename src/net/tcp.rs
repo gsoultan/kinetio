@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 
 use crate::buf_ring::{BufPool, Lent, RingBuf, BGID};
 use crate::driver::{MultiOp, Op};
+use crate::fs::File;
 use crate::sys::{self, uring::*, SockAddrBuf};
 use crate::BufResult;
 
@@ -388,6 +389,24 @@ impl TcpStream {
     /// [`write_zc`](Self::write_zc).
     pub async fn write_all_zc<B: IoBuf>(&self, buf: B) -> BufResult<(), B> {
         super::stream::write_all_zc(self.fd.0, buf).await
+    }
+
+    /// Send up to `len` bytes of `file` from offset `pos`, without copying
+    /// them through this process (`sendfile`). Returns the bytes sent once
+    /// the socket takes no more for now, which may be fewer than `len`; 0
+    /// means `pos` is at or past the end of the file.
+    ///
+    /// The call runs on the [blocking pool](crate::spawn_blocking), because
+    /// it may have to wait for the disk. That pays off from a hundred KiB or
+    /// so; for less, read the file into a buffer and
+    /// [`write`](Self::write) that. On systems other than Linux, and from
+    /// file systems that cannot do it, this does just that.
+    ///
+    /// Dropping the future does not stop a call under way: more of the file
+    /// may still go out, so the connection is then good for nothing but
+    /// closing.
+    pub async fn send_file(&self, file: File, pos: u64, len: u64) -> BufResult<u64, File> {
+        super::send_file::send_file(&self.fd, file, pos, len).await
     }
 
     /// Shut down the read half, the write half, or both.

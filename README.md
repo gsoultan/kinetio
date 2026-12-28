@@ -236,7 +236,8 @@ The I/O set also has zero-copy send (`TcpStream::write_zc` and
 `remove_file`, `remove_dir`, `create_dir`, `sync_dir` and `File::allocate` go
 through the ring too, so a file can be replaced safely (written aside,
 flushed, renamed) without blocking the core or allocating, and `fs::read_dir`
-lists a directory of any size through one buffer.
+lists a directory of any size through one buffer. `TcpStream::send_file`
+sends part of a file without copying it through the process (`sendfile`).
 
 Phase 3 adds the ecosystem: hyper and axum run on kinetio through
 `io::PollStream` (features `hyper` and `tokio-io`), `#[kinetio::main]` and
