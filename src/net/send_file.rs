@@ -9,10 +9,7 @@ const PIECE: u64 = 64 << 10;
 
 #[cfg(target_os = "linux")]
 pub(super) async fn send_file(socket: &Fd, file: File, pos: u64, len: u64) -> BufResult<u64, File> {
-    use std::io::{
-        self,
-        ErrorKind::{Interrupted, TimedOut, WouldBlock},
-    };
+    use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
     use std::os::fd::AsRawFd;
 
     use crate::driver::Op;
