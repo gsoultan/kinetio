@@ -69,6 +69,7 @@ mod nr {
     pub const UNLINKAT: usize = 263;
     pub const RENAMEAT2: usize = 316;
     pub const FALLOCATE: usize = 285;
+    pub const SENDFILE: usize = 40;
     pub const SOCKETPAIR: usize = 53;
     pub const SHUTDOWN: usize = 48;
     pub const EPOLL_CREATE1: usize = 291;
@@ -125,6 +126,7 @@ mod nr {
     pub const UNLINKAT: usize = 35;
     pub const RENAMEAT2: usize = 276;
     pub const FALLOCATE: usize = 47;
+    pub const SENDFILE: usize = 71;
     pub const SOCKETPAIR: usize = 199;
     pub const SHUTDOWN: usize = 210;
     pub const EPOLL_CREATE1: usize = 20;
@@ -526,6 +528,7 @@ pub const SOCK_STREAM: usize = 1;
 pub const SOCK_CLOEXEC: usize = 0o2000000;
 pub const SOL_SOCKET: usize = 1;
 pub const SO_REUSEADDR: usize = 2;
+const SO_SNDTIMEO: usize = 21;
 pub const SO_ERROR: usize = 4;
 pub const SO_REUSEPORT: usize = 15;
 pub const SO_BROADCAST: usize = 6;
@@ -876,6 +879,53 @@ pub fn setsockopt_int(fd: i32, level: usize, name: usize, value: i32) -> io::Res
             0,
         )
         .map(|_| ())
+    }
+}
+
+/// Another descriptor for the same open file or socket.
+pub fn dup(fd: i32) -> io::Result<i32> {
+    const F_DUPFD_CLOEXEC: usize = 1030;
+    // SAFETY: no pointer arguments, so the kernel cannot touch our memory; a bad fd only yields
+    // an error.
+    unsafe { syscall(nr::FCNTL, fd as usize, F_DUPFD_CLOEXEC, 0, 0, 0, 0).map(|fd| fd as i32) }
+}
+
+/// How long a blocking send may wait for room in the socket; zero is
+/// forever.
+pub fn set_send_timeout(fd: i32, micros: i64) -> io::Result<()> {
+    // `struct timeval`, on every 64-bit Linux.
+    let time: [i64; 2] = [micros / 1_000_000, micros % 1_000_000];
+    // SAFETY: `time` is live and its size (16) is passed with it.
+    unsafe {
+        syscall(
+            nr::SETSOCKOPT,
+            fd as usize,
+            SOL_SOCKET,
+            SO_SNDTIMEO,
+            time.as_ptr() as usize,
+            16,
+            0,
+        )
+        .map(|_| ())
+    }
+}
+
+/// Send up to `len` bytes of `file` from `pos` on `socket`. Returns how
+/// many; 0 is the end of the file.
+pub fn sendfile(socket: i32, file: i32, pos: u64, len: usize) -> io::Result<usize> {
+    let mut pos = pos as i64;
+    // SAFETY: `pos` is a live `i64`, which the kernel reads and updates; the other arguments are
+    // no pointers.
+    unsafe {
+        syscall(
+            nr::SENDFILE,
+            socket as usize,
+            file as usize,
+            &mut pos as *mut i64 as usize,
+            len,
+            0,
+            0,
+        )
     }
 }
 

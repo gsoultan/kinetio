@@ -348,7 +348,7 @@ impl Driver {
     }
 
     #[inline]
-    fn ep_set_ready(&mut self, fd: i32, write: bool, ready: bool) {
+    pub(super) fn ep_set_ready(&mut self, fd: i32, write: bool, ready: bool) {
         if let Some(ep) = self.ep() {
             ep.set_ready(fd, write, ready);
         }

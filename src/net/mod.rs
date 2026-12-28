@@ -3,6 +3,7 @@
 pub mod dns;
 #[cfg(target_os = "linux")]
 mod group;
+mod send_file;
 #[cfg(target_os = "macos")]
 mod share;
 mod stream;
