@@ -1,5 +1,7 @@
 //! `TcpStream::send_file`.
 
+use std::cell::Cell;
+
 use super::Fd;
 use crate::fs::File;
 use crate::BufResult;
@@ -76,15 +78,24 @@ pub(super) async fn send_file(socket: &Fd, file: File, pos: u64, len: u64) -> Bu
     copy(socket, file, pos, len).await
 }
 
+thread_local! {
+    /// The buffer of the last [`copy`], for the next one.
+    static SPARE: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
 /// The same with a buffer.
 async fn copy(socket: &Fd, file: File, pos: u64, len: u64) -> BufResult<u64, File> {
     let len = len.min(PIECE) as usize;
-    let (read, mut buf) = file.read_at(Vec::with_capacity(len), pos).await;
+    let mut buf = SPARE.try_with(Cell::take).unwrap_or_default();
+    buf.clear();
+    buf.reserve_exact(PIECE as usize);
+    let (read, mut buf) = file.read_at(buf, pos).await;
     if let Err(e) = read {
         return (Err(e), file);
     }
     buf.truncate(len);
     let sent = buf.len() as u64;
-    let result = super::stream::write_all(socket.0, buf).await.0;
+    let (result, buf) = super::stream::write_all(socket.0, buf).await;
+    let _ = SPARE.try_with(|spare| spare.set(buf));
     (result.map(|()| sent), file)
 }

@@ -130,16 +130,22 @@ fn a_dropped_listing_fails() {
     std::fs::write(dir.0.join("file"), b"").unwrap();
     let path = dir.0.clone();
     kinetio::block_on(async move {
-        let mut listing = fs::read_dir(path).await.unwrap();
-        {
-            let mut next = Box::pin(listing.next_entry());
-            std::future::poll_fn(|cx| {
-                let _ = next.as_mut().poll(cx);
-                std::task::Poll::Ready(())
-            })
-            .await;
+        // The pool may finish a read before it is first polled, and then
+        // nothing is abandoned: try until one is under way.
+        for _ in 0..1000 {
+            let mut listing = fs::read_dir(&path).await.unwrap();
+            let pending = {
+                let mut next = Box::pin(listing.next_entry());
+                std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(next.as_mut().poll(cx).is_pending())
+                })
+                .await
+            };
+            if pending {
+                assert!(listing.next_entry().await.is_err());
+                return;
+            }
         }
-        assert!(listing.next_entry().await.is_err());
     });
 }
 
