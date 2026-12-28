@@ -264,6 +264,17 @@ frees the block. Starting a pool thread still allocates.
      until then. `net::UnixDatagram` reuses the UDP message machinery and
      returns the sender as an inline `UnixAddr`. `fs::metadata` calls
      `statx` inline (see Known limits for why).
+   * Paths and directories. Done: `fs::rename`, `remove_file`,
+     `remove_dir`, `create_dir` and `File::allocate` submit
+     `IORING_OP_RENAMEAT`, `UNLINKAT`, `MKDIRAT` and `FALLOCATE`; on epoll
+     they are direct system calls and on other systems they run on the
+     blocking pool. `MKDIRAT` came with Linux 5.15, so `create_dir` falls
+     back to the pool on older kernels. Paths are copied into a recycled
+     block with a NUL at the end, so none of these allocate after warmup.
+     io_uring cannot list directories: `fs::read_dir` calls `getdents64`
+     on the blocking pool, with a 64 KiB buffer that moves there and back,
+     and lends each entry's name out of it. A listing whose read was
+     dropped fails from then on instead of looking complete.
    * Channels. Done: `sync::oneshot` (one recycled block, no allocation
      after warmup) and `sync::mpsc`, a bounded ring of sequence-numbered
      slots. Senders claim a slot with one compare-and-swap; the single
