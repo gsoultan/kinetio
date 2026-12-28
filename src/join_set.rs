@@ -64,7 +64,8 @@ impl<T: 'static> JoinSet<T> {
     }
 
     /// Wait for the next task to finish and return its output, or `None`
-    /// when the set is empty.
+    /// when the set is empty. Tasks that had already finished when this is
+    /// called come out in no particular order.
     pub async fn join_next(&mut self) -> Option<Result<T, JoinError>> {
         if self.tasks.is_empty() {
             return None;
