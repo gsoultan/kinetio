@@ -388,7 +388,7 @@ fn waiting_on_local_sync_does_not_allocate() {
 }
 
 /// Storing a file the safe way: a temporary file, flushed and renamed.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn replacing_a_file_does_not_allocate() {
     use kinetio::fs::{self, File};
@@ -407,6 +407,8 @@ fn replacing_a_file_does_not_allocate() {
             drop(file);
             fs::rename(&temp, &path).await.unwrap();
             fs::sync_dir(&dir).await.unwrap();
+            // Elsewhere this hands a copy of the path to the pool.
+            #[cfg(target_os = "linux")]
             assert_eq!(fs::metadata(&path).await.unwrap().len(), 4096);
             fs::remove_file(&path).await.unwrap();
         }
