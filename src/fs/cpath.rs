@@ -32,10 +32,23 @@ impl CPath {
         Ok(CPath { ptr, layout })
     }
 
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn as_path(&self) -> &Path {
+        // SAFETY: `new` initialised the whole block, which lives as long as `self`; the NUL is its
+        // last byte.
+        let bytes = unsafe { std::slice::from_raw_parts(self.as_ptr(), self.layout.size() - 1) };
+        Path::new(std::ffi::OsStr::from_bytes(bytes))
+    }
+
     pub(super) fn as_ptr(&self) -> *const u8 {
         self.ptr.as_ptr()
     }
 }
+
+// SAFETY: a `CPath` owns its memory alone and never changes it after `new`, and the recycler takes
+// blocks back, or frees them, on any thread.
+#[cfg(not(target_os = "linux"))]
+unsafe impl Send for CPath {}
 
 impl Drop for CPath {
     fn drop(&mut self) {

@@ -3,7 +3,7 @@
 use std::io;
 use std::path::Path;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use super::CPath;
 use super::File;
 #[cfg(target_os = "linux")]
@@ -77,33 +77,59 @@ pub async fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
     }
 }
 
+/// A path that a call on the blocking pool borrows and gives back, so that
+/// its memory is used again.
+#[cfg(all(unix, not(target_os = "linux")))]
+type Lent = CPath;
+#[cfg(not(unix))]
+type Lent = std::path::PathBuf;
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn lend(path: &Path) -> io::Result<Lent> {
+    CPath::new(path)
+}
+
+#[cfg(not(unix))]
+fn lend(path: &Path) -> io::Result<Lent> {
+    Ok(path.to_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn on_pool(path: &Path, call: fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    let path = lend(path)?;
+    let (result, _path) = crate::spawn_blocking(move || (call(path.as_path()), path)).await;
+    result
+}
+
 /// Rename `from` to `to`, replacing what is at `to`. Both must be on the
 /// same file system.
 #[cfg(not(target_os = "linux"))]
 pub async fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
-    let (from, to) = (from.as_ref().to_owned(), to.as_ref().to_owned());
-    crate::spawn_blocking(move || std::fs::rename(from, to)).await
+    let (from, to) = (lend(from.as_ref())?, lend(to.as_ref())?);
+    let (result, _from, _to) = crate::spawn_blocking(move || {
+        let result = std::fs::rename(from.as_path(), to.as_path());
+        (result, from, to)
+    })
+    .await;
+    result
 }
 
 /// Remove the file at `path`.
 #[cfg(not(target_os = "linux"))]
 pub async fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    crate::spawn_blocking(move || std::fs::remove_file(path)).await
+    on_pool(path.as_ref(), |path| std::fs::remove_file(path)).await
 }
 
 /// Remove the empty directory at `path`.
 #[cfg(not(target_os = "linux"))]
 pub async fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    crate::spawn_blocking(move || std::fs::remove_dir(path)).await
+    on_pool(path.as_ref(), |path| std::fs::remove_dir(path)).await
 }
 
 /// Create a directory at `path`, in one that exists.
 #[cfg(not(target_os = "linux"))]
 pub async fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    crate::spawn_blocking(move || std::fs::create_dir(path)).await
+    on_pool(path.as_ref(), |path| std::fs::create_dir(path)).await
 }
 
 /// Flush the directory at `path` to the device, so that files created,
