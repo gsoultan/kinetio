@@ -220,3 +220,148 @@ fn small_messages_share_a_buffer() {
         assert_eq!(again, want);
     });
 }
+
+/// A receiver that waits for a pool buffer and then goes away must not take
+/// the wake-up of the next free buffer with it: the receiver behind it in
+/// line gets the buffer.
+#[test]
+fn a_receiver_that_gave_up_passes_its_buffer_on() {
+    for (kind, name) in common::drivers() {
+        // One buffer for three connections, each with data to read.
+        let rt = Builder::new()
+            .driver(kind)
+            .buffer_ring(1, 64)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut servers = Vec::new();
+            let mut clients = Vec::new();
+            for i in 0..3u8 {
+                let c = spawn(async move { TcpStream::connect(addr).await.unwrap() });
+                let (s, _) = listener.accept().await.unwrap();
+                let c = c.await.unwrap();
+                let (r, _) = c.write_all(vec![i; 64]).await;
+                r.unwrap();
+                servers.push(s);
+                clients.push(c);
+            }
+            let third = servers.pop().unwrap();
+            let second = servers.pop().unwrap();
+            let first = servers.pop().unwrap();
+            let held = first.recv_stream().unwrap().next().await.unwrap();
+            let held = held.unwrap();
+            assert_eq!(held[0], 0);
+
+            let gives_up = spawn(async move {
+                let mut rx = second.recv_stream().unwrap();
+                rx.next().await.unwrap().unwrap().len()
+            });
+            kinetio::time::sleep(Duration::from_millis(5)).await;
+            let waits = spawn(async move {
+                let mut rx = third.recv_stream().unwrap();
+                rx.next().await.unwrap().unwrap()[0]
+            });
+            kinetio::time::sleep(Duration::from_millis(5)).await;
+            gives_up.abort();
+            assert!(gives_up.await.is_err());
+
+            drop(held);
+            let got = kinetio::time::timeout(Duration::from_secs(2), waits).await;
+            let got = got.unwrap_or_else(|_| panic!("{name}: never got the free buffer"));
+            assert_eq!(got.unwrap(), 2, "{name}");
+        });
+    }
+}
+
+/// A receive stream belongs to the runtime it was made on, whose buffers it
+/// hands out. On another runtime (which fills buffers of its own) it must
+/// fail rather than return memory nobody wrote.
+#[test]
+fn a_receive_stream_does_not_work_on_another_runtime() {
+    for (kind, name) in common::drivers() {
+        let build = || {
+            Builder::new()
+                .driver(kind)
+                .buffer_ring(4, 64)
+                .build()
+                .unwrap()
+        };
+        let (one, two) = (build(), build());
+        let (server, client) = one.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let c = spawn(async move { TcpStream::connect(addr).await.unwrap() });
+            let (s, _) = listener.accept().await.unwrap();
+            (s, c.await.unwrap())
+        });
+        let mut rx = one.block_on(async { server.recv_stream().unwrap() });
+        two.block_on(async {
+            let (r, _) = client.write_all(vec![7u8; 16]).await;
+            r.unwrap();
+            let got = kinetio::time::timeout(Duration::from_millis(200), rx.next()).await;
+            match got {
+                Ok(Some(Err(_))) => {}
+                other => panic!("{name}: expected an error, got {other:?}"),
+            }
+        });
+        // Back home it still works.
+        one.block_on(async {
+            let got = kinetio::time::timeout(Duration::from_secs(2), rx.next()).await;
+            assert_eq!(&got.unwrap().unwrap().unwrap()[..], &[7u8; 16], "{name}");
+        });
+    }
+}
+
+/// The receiver that is woken for a free buffer may find nothing to receive.
+/// Then the ones behind it can have the buffer.
+#[test]
+fn a_free_buffer_goes_to_whoever_has_data() {
+    for (kind, name) in common::drivers() {
+        let rt = Builder::new()
+            .driver(kind)
+            .buffer_ring(1, 64)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut servers = Vec::new();
+            let mut clients = Vec::new();
+            for i in 0..4u8 {
+                let c = spawn(async move { TcpStream::connect(addr).await.unwrap() });
+                let (s, _) = listener.accept().await.unwrap();
+                let c = c.await.unwrap();
+                let (r, _) = c.write_all(vec![i; 64]).await;
+                r.unwrap();
+                servers.push(std::rc::Rc::new(s));
+                clients.push(c);
+            }
+            let held = servers[0].recv_stream().unwrap().next().await.unwrap();
+            let held = held.unwrap();
+            let receivers: Vec<_> = servers
+                .iter()
+                .skip(1)
+                .map(|s| {
+                    let s = s.clone();
+                    spawn(async move {
+                        let mut rx = s.recv_stream().unwrap();
+                        rx.next().await.unwrap().map(|b| b[0])
+                    })
+                })
+                .collect();
+            kinetio::time::sleep(Duration::from_millis(5)).await;
+            // The first two in line lose their data to somebody else.
+            for s in &servers[1..3] {
+                let (r, _) = s.read(Vec::with_capacity(64)).await;
+                assert_eq!(r.unwrap(), 64, "{name}");
+            }
+            drop(held);
+            let last = receivers.into_iter().last().unwrap();
+            let got = kinetio::time::timeout(Duration::from_secs(2), last).await;
+            let got = got.unwrap_or_else(|_| panic!("{name}: the buffer stays unused"));
+            assert_eq!(got.unwrap().unwrap(), 3, "{name}");
+        });
+    }
+}

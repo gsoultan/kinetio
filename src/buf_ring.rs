@@ -11,13 +11,12 @@
 
 use std::alloc::{self, Layout};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU16, Ordering::Release};
-use std::task::Waker;
 
 use crate::sys::uring::io_uring_buf;
+use crate::wait_list::WaitList;
 
 const NO_BUF: u16 = u16::MAX;
 
@@ -35,7 +34,7 @@ pub(crate) struct BufPool {
     /// User-space mode: free buffer ids.
     free: RefCell<Vec<u16>>,
     /// Receivers waiting for a buffer to come back, woken in order.
-    waiters: RefCell<VecDeque<Waker>>,
+    pub(crate) waiters: WaitList,
     /// Per buffer: how far the kernel has filled it, how many `RingBuf`s
     /// point into it, and whether the kernel is finished with it.
     bufs: Box<[BufState]>,
@@ -48,6 +47,9 @@ pub(crate) struct BufPool {
     /// Kernel mode: buffers the kernel has used up and we have not given
     /// back yet.
     out: Cell<u32>,
+    /// Receivers woken for a buffer since the last round of completions, and
+    /// in the round before: they had no time to use it yet.
+    promised: Cell<[u32; 2]>,
 }
 
 #[derive(Default)]
@@ -77,7 +79,7 @@ impl BufPool {
         // SAFETY: `mem_layout` is non-zero: `count` and `size` are at least 1 (checked above).
         let mem = unsafe { alloc::alloc(mem_layout) };
         if mem.is_null() {
-            alloc::handle_alloc_error(mem_layout);
+            return Err(std::io::ErrorKind::OutOfMemory.into());
         }
         let entries = count.next_power_of_two();
         let ring_layout = match entries
@@ -94,7 +96,9 @@ impl BufPool {
         // SAFETY: `ring_layout` is non-zero: `entries` is at least 1.
         let ring_mem = unsafe { alloc::alloc_zeroed(ring_layout) };
         if ring_mem.is_null() {
-            alloc::handle_alloc_error(ring_layout);
+            // SAFETY: as above.
+            unsafe { alloc::dealloc(mem, mem_layout) };
+            return Err(std::io::ErrorKind::OutOfMemory.into());
         }
         let reg = register(ring_mem, entries as u32);
         let registered = reg.is_ok();
@@ -119,11 +123,12 @@ impl BufPool {
             } else {
                 (0..count as u16).rev().collect()
             }),
-            waiters: RefCell::new(VecDeque::new()),
+            waiters: WaitList::default(),
             bufs: (0..count).map(|_| BufState::default()).collect(),
             incremental,
             cur: Cell::new(NO_BUF),
             out: Cell::new(0),
+            promised: Cell::new([0; 2]),
         };
         if registered {
             for bid in 0..count as u16 {
@@ -267,16 +272,45 @@ impl BufPool {
         }
     }
 
-    /// Whether no buffer is free: in kernel mode as far as the completions
+    /// How many buffers are free: in kernel mode as far as the completions
     /// seen so far tell.
-    pub(crate) fn exhausted(&self) -> bool {
+    fn available(&self) -> usize {
         if self.ring.is_some() {
-            return self.out.get() as usize >= self.bufs.len();
+            return self.bufs.len().saturating_sub(self.out.get() as usize);
         }
         let cur = self.cur.get();
         let room = cur != NO_BUF
             && self.size as u32 - self.bufs[cur as usize].off.get() >= self.min_room();
-        !room && self.free.borrow().is_empty()
+        self.free.borrow().len() + usize::from(room)
+    }
+
+    /// Whether receivers wait although there are free buffers. The core
+    /// must not sleep then, but go on with [`end_round`](Self::end_round).
+    #[inline]
+    pub(crate) fn owes_wakes(&self) -> bool {
+        !self.waiters.is_empty() && self.available() > 0
+    }
+
+    /// Wake waiting receivers for the free buffers that nobody was woken
+    /// for, or only one that found it needs none after all: its connection
+    /// was reset, or somebody else read the data.
+    #[cold]
+    pub(crate) fn end_round(&self) {
+        let [now, before] = self.promised.get();
+        self.promised.set([0, now]);
+        let promised = now.saturating_add(before) as usize;
+        for _ in promised..self.available() {
+            if !self.wake_one() {
+                break;
+            }
+        }
+    }
+
+    /// Wake the receiver that has waited longest for a buffer.
+    fn wake_one(&self) -> bool {
+        let [now, before] = self.promised.get();
+        self.promised.set([now.saturating_add(1), before]);
+        self.waiters.wake_first()
     }
 
     /// Record a receive of `len` bytes into buffer `bid` and return where
@@ -331,10 +365,8 @@ impl BufPool {
         } else {
             self.free.borrow_mut().push(bid);
         }
-        if let Ok(mut w) = self.waiters.try_borrow_mut() {
-            if let Some(w) = w.pop_front() {
-                w.wake();
-            }
+        if !self.waiters.is_empty() {
+            self.wake_one();
         }
     }
 
@@ -346,14 +378,6 @@ impl BufPool {
         b.refs.set(b.refs.get() + 1);
         b.done.set(true);
         0
-    }
-
-    /// Wake `waker` when a buffer comes back.
-    pub(crate) fn wait_for_buffer(&self, waker: &Waker) {
-        let mut w = self.waiters.borrow_mut();
-        if !w.iter().any(|x| x.will_wake(waker)) {
-            w.push_back(waker.clone());
-        }
     }
 }
 

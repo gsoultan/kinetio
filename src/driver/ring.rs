@@ -31,6 +31,10 @@ pub(crate) struct Ring {
     cqes: *const io_uring_cqe,
 
     maps: [(*mut u8, usize); 3],
+
+    /// Pretend every `io_uring_enter` fails with this error.
+    #[cfg(test)]
+    pub(super) fail_with: Option<i32>,
 }
 
 impl Ring {
@@ -148,6 +152,8 @@ impl Ring {
                     (if single { ptr::null_mut() } else { cq_ptr }, cq_len),
                     (sqes, sqe_len),
                 ],
+                #[cfg(test)]
+                fail_with: None,
             };
             ring.register_ring_fd();
             Ok(ring)
@@ -175,6 +181,31 @@ impl Ring {
             self.enter_fd = upd.offset as i32;
             self.enter_flags = IORING_ENTER_REGISTERED_RING;
         }
+    }
+
+    /// Give the thread's place for a registered ring back. The kernel has 16
+    /// per thread, and keeps a ring alive in its place after the ring's fd is
+    /// closed.
+    fn unregister_ring_fd(&mut self) {
+        if self.enter_flags & IORING_ENTER_REGISTERED_RING == 0 {
+            return;
+        }
+        let upd = io_uring_rsrc_update {
+            offset: self.enter_fd as u32,
+            resv: 0,
+            data: 0,
+        };
+        // SAFETY: `upd` is a live local `io_uring_rsrc_update`, and we pass a count of 1.
+        let _ = unsafe {
+            register(
+                self.fd,
+                IORING_UNREGISTER_RING_FDS,
+                &upd as *const _ as *const u8,
+                1,
+            )
+        };
+        self.enter_fd = self.fd;
+        self.enter_flags = 0;
     }
 
     pub(crate) fn fd(&self) -> i32 {
@@ -284,6 +315,12 @@ impl Ring {
             }
             None => (ptr::null(), 0, 0),
         };
+        #[cfg(test)]
+        let to_submit = if self.fail_with.is_some() {
+            0
+        } else {
+            to_submit
+        };
         // SAFETY: `argp` is null or points to `arg`, whose `ts` points to `ts`; both live until
         // the call returns. `argsz` is `arg`'s size.
         let r = unsafe {
@@ -295,6 +332,11 @@ impl Ring {
                 argp,
                 argsz,
             )
+        };
+        #[cfg(test)]
+        let r = match self.fail_with {
+            Some(errno) => Err(io::Error::from_raw_os_error(errno)),
+            None => r,
         };
         match r {
             Ok(_) => Ok(()),
@@ -389,6 +431,7 @@ impl Ring {
 
 impl Drop for Ring {
     fn drop(&mut self) {
+        self.unregister_ring_fd();
         // SAFETY: these are the mappings `map` made, each with its own length, unmapped once.
         unsafe {
             for (p, len) in self.maps {
@@ -468,6 +511,20 @@ mod tests {
                 seen.iter().any(|&(ud, res)| ud == 2 && res >= 0),
                 "reap_first={reap_first}: {seen:?}"
             );
+        }
+    }
+
+    /// A thread can register 16 ring fds with the kernel, which keeps each
+    /// ring alive until it is unregistered. A runtime that ended must not
+    /// keep its place.
+    #[test]
+    fn closed_rings_make_room_for_new_ones() {
+        for i in 0..40 {
+            let Ok(ring) = Ring::new(8) else { return };
+            if i == 0 && ring.enter_flags == 0 {
+                return; // before Linux 5.18
+            }
+            assert_ne!(ring.enter_flags, 0, "no room to register ring {i}");
         }
     }
 }

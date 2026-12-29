@@ -387,6 +387,52 @@ fn waiting_on_local_sync_does_not_allocate() {
     assert_eq!(n, 0, "waiting allocated {n} times");
 }
 
+/// Tasks that watch a long-lived token and finish without it: the token
+/// must let go of each one, or its memory is never used again.
+#[test]
+fn watching_a_token_does_not_allocate() {
+    use kinetio::sync::CancellationToken;
+    let rt = Runtime::new().unwrap();
+    let shutdown = CancellationToken::new();
+    let n = measure(&rt, || {
+        let shutdown = shutdown.clone();
+        async move {
+            for _ in 0..1000 {
+                let token = shutdown.clone();
+                let connection = spawn(async move {
+                    kinetio::select! {
+                        _ = token.cancelled() => false,
+                        _ = kinetio::yield_now() => true,
+                    }
+                });
+                assert!(connection.await.unwrap());
+            }
+        }
+    });
+    assert_eq!(n, 0, "watching a token allocated {n} times");
+}
+
+/// A group of helpers for each request: the set, its tasks and what tells it
+/// which one finished all come from recycled memory.
+#[test]
+fn a_join_set_does_not_allocate() {
+    let rt = Runtime::new().unwrap();
+    let n = measure(&rt, || async {
+        for _ in 0..1000 {
+            let mut set = kinetio::JoinSet::new();
+            for i in 0..8 {
+                set.spawn(async move { i });
+            }
+            let mut sum = 0;
+            while let Some(r) = set.join_next().await {
+                sum += r.unwrap();
+            }
+            assert_eq!(sum, 28);
+        }
+    });
+    assert_eq!(n, 0, "join sets allocated {n} times");
+}
+
 /// Storing a file the safe way: a temporary file, flushed and renamed.
 #[cfg(unix)]
 #[test]

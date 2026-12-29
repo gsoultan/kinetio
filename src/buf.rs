@@ -155,24 +155,28 @@ pub(crate) struct FixedPool {
 
 impl FixedPool {
     /// Allocate `count` buffers of `size` bytes and register them with the ring.
+    ///
+    /// # Errors
+    /// If there cannot be such buffers (at most 65535, none of them empty),
+    /// there is no memory for them, or the kernel does not take them.
     pub(crate) fn new(
         count: usize,
         size: usize,
         register: impl FnOnce(&[crate::sys::uring::iovec]) -> io::Result<()>,
     ) -> io::Result<Rc<FixedPool>> {
-        assert!(
-            count > 0 && count <= u16::MAX as usize,
-            "fixed buffer count must be 1..=65535"
-        );
-        assert!(size > 0, "fixed buffer size must be non-zero");
-        let layout = std::alloc::Layout::from_size_align(count * size, 4096).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "fixed buffer pool too large")
-        })?;
+        let invalid = |why| io::Error::new(io::ErrorKind::InvalidInput, why);
+        if count == 0 || count > u16::MAX as usize || size == 0 {
+            return Err(invalid("there must be 1 to 65535 fixed buffers, not empty"));
+        }
+        let layout = count
+            .checked_mul(size)
+            .and_then(|bytes| std::alloc::Layout::from_size_align(bytes, 4096).ok())
+            .ok_or_else(|| invalid("fixed buffer pool too large"))?;
         // SAFETY: `layout` has a non-zero size (`count` and `size` are both non-zero, checked
         // above).
         let memory = unsafe { std::alloc::alloc_zeroed(layout) };
         if memory.is_null() {
-            std::alloc::handle_alloc_error(layout);
+            return Err(io::ErrorKind::OutOfMemory.into());
         }
         let iovecs: Vec<_> = (0..count)
             .map(|i| crate::sys::uring::iovec {
@@ -329,11 +333,9 @@ unsafe impl IoBuf for FixedBuf {
         self.pool.buf_size
     }
     fn fixed_index(&self) -> Option<u16> {
-        if self.pool.registered.get() {
-            Some(self.index)
-        } else {
-            None
-        }
+        // Another runtime's ring knows other buffers, or none, by this number.
+        let known = self.pool.registered.get() && crate::runtime::is_fixed_pool(&self.pool);
+        known.then_some(self.index)
     }
 }
 

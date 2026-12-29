@@ -45,20 +45,22 @@ fn clock(t: Instant) -> u64 {
 // Shared state: the part of a core that other threads may touch
 // ---------------------------------------------------------------------------
 
-/// What other cores write and what the owning core writes are on separate
-/// cache lines. A busy `block_on` stores `main_woken` twice per pass. On the
-/// same line as `remote` that slows every push from another core, and on ARM
-/// without LSE atomics it can stall one for seconds, because each such store
-/// makes the pushing core start over. (128 bytes: x86 CPUs fetch lines in
-/// pairs, and some ARM CPUs have lines that long.)
-#[repr(C, align(128))]
+/// Nothing else is on its cache lines, and the owning core writes here only
+/// to take what another thread brought, and around a sleep. If a busy core
+/// wrote here in every pass, that would slow every push from another core,
+/// and on ARM without LSE atomics it could stall one for seconds, because
+/// each such store makes the pushing core start over. (128 bytes: x86 CPUs
+/// fetch lines in pairs, and some ARM CPUs have lines that long.)
+#[repr(align(128))]
 pub(crate) struct Shared {
+    /// Also says whether the core sleeps.
     remote: RemoteQueue,
-    /// Tasks created for this core by other threads (`spawn_on`).
-    remote_spawned: AtomicU64,
-    /// Tasks of this core whose memory was freed on another thread.
+    /// The `block_on` future was woken from another thread.
+    main_woken: AtomicBool,
+    /// Tasks of this core whose memory was freed on another thread. When the
+    /// core ends, the tasks it has not seen freed are subtracted. So from
+    /// then on this counts up to zero (see [`task_freed`]).
     remote_freed: AtomicU64,
-    flags: Flags,
     /// What wakes the core from its sleep in the driver (`sys::notifier`):
     /// an eventfd on Linux, the core's kqueue on macOS, its I/O completion
     /// port on Windows.
@@ -66,38 +68,28 @@ pub(crate) struct Shared {
     index: usize,
 }
 
-/// The flags in [`Shared`] that the owning core writes most.
-#[repr(align(128))]
-struct Flags {
-    /// The core is (about to be) blocked in `io_uring_enter`.
-    sleeping: AtomicBool,
-    /// The `block_on` future was woken.
-    main_woken: AtomicBool,
-}
-
 impl Shared {
     fn new(index: usize) -> io::Result<Arc<Shared>> {
         let eventfd = sys::notifier()?;
         Ok(Arc::new(Shared {
             remote: RemoteQueue::new(),
-            remote_spawned: AtomicU64::new(0),
+            main_woken: AtomicBool::new(false),
             remote_freed: AtomicU64::new(0),
-            flags: Flags {
-                sleeping: AtomicBool::new(false),
-                main_woken: AtomicBool::new(false),
-            },
             eventfd,
             index,
         }))
     }
 
-    /// Wake the core if it is asleep. Costs one atomic swap when it is awake.
+    /// Wake the core if it is asleep. Returns whether it was, and nobody
+    /// else is waking it.
     #[inline]
-    fn unpark(&self) {
-        if self.flags.sleeping.load(SeqCst) && self.flags.sleeping.swap(false, SeqCst) {
+    fn unpark(&self) -> bool {
+        let asleep = self.remote.wake_owner();
+        if asleep {
             // `eventfd` stays open as long as `self`.
             sys::notify(self.eventfd);
         }
+        asleep
     }
 }
 
@@ -112,6 +104,9 @@ impl Drop for Shared {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct Core {
+    home: Home,
+    /// The next core of this thread (see `CORES`).
+    next: Cell<*const Core>,
     shared: Arc<Shared>,
     shared_ptr: *const Shared,
     queue: LocalQueue,
@@ -125,9 +120,12 @@ pub(crate) struct Core {
     ticks: Cell<u32>,
     fixed: Option<Rc<FixedPool>>,
     shutting_down: Cell<bool>,
-    /// Tasks spawned and freed on this thread. Tasks only point at
-    /// `Shared` by raw pointer (no per-task refcount); these counters tell
-    /// the runtime at drop whether any task memory still refers to it.
+    /// The `block_on` future was woken from this thread.
+    main_woken: Cell<bool>,
+    /// Tasks that became this core's, and those of them freed on this
+    /// thread. Tasks only point at `Shared` by raw pointer (no per-task
+    /// refcount); these counters tell the runtime at drop whether any task
+    /// memory still refers to it.
     spawned: Cell<u64>,
     freed: Cell<u64>,
     hooks: Hooks,
@@ -143,6 +141,35 @@ pub(crate) struct Core {
     trial: Trial,
     /// Failed calls into the kernel's I/O interface in a row.
     io_failures: Cell<u32>,
+}
+
+/// Names a core. No two cores of a process ever have the same name, also not
+/// one after the other. Operations and timers note where they were started,
+/// because they can be polled or dropped somewhere else: outside the runtime,
+/// or inside another one on the same thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Home(u64);
+
+impl Home {
+    /// Not started anywhere.
+    pub(crate) const NONE: Home = Home(0);
+
+    fn new() -> Home {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Home(NEXT.fetch_add(1, Relaxed))
+    }
+}
+
+/// Why an operation cannot get at the driver it was started on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Away {
+    /// The driver is at work further up the stack: this is a waker it calls.
+    Busy,
+    /// The runtime has ended, and the kernel is done with its operations.
+    Ended,
+    /// The runtime has ended without waiting for the kernel any longer. It
+    /// may still use the memory of its operations.
+    Abandoned,
 }
 
 /// How much more the task being polled may do before it has to let others
@@ -212,6 +239,12 @@ pub(crate) fn poll_turn(cx: &mut Context<'_>) -> Poll<Spend> {
 
 thread_local! {
     static CURRENT: Cell<*const Core> = const { Cell::new(ptr::null()) };
+    /// Every core of this thread, linked through `Core::next`. There is more
+    /// than one only while a program keeps several runtimes on a thread.
+    static CORES: Cell<*const Core> = const { Cell::new(ptr::null()) };
+    /// A runtime of this thread ended while the kernel still held on to some
+    /// of its operations.
+    static ABANDONED: Cell<bool> = const { Cell::new(false) };
 }
 
 #[inline(always)]
@@ -233,6 +266,32 @@ fn current_core_ref() -> Option<&'static Core> {
     Some(unsafe { &*c })
 }
 
+/// The core `home`, unless it is gone. Nearly always it is the current one.
+#[inline]
+fn core_at(home: Home) -> Option<&'static Core> {
+    match current_core_ref() {
+        Some(core) if core.home == home => Some(core),
+        _ => find_core(home),
+    }
+}
+
+#[cold]
+fn find_core(home: Home) -> Option<&'static Core> {
+    let mut c = CORES.with(Cell::get);
+    while !c.is_null() {
+        // SAFETY: every core on the list is alive: cores belong to their
+        // thread, and take themselves off the list before they are freed. As
+        // in `current_core_ref`, the reference is used only within the
+        // current call.
+        let core = unsafe { &*c };
+        if core.home == home {
+            return Some(core);
+        }
+        c = core.next.get();
+    }
+    None
+}
+
 /// What I/O started outside a runtime fails with.
 pub(crate) fn no_runtime_error() -> io::Error {
     io::Error::other(NO_RUNTIME)
@@ -242,47 +301,75 @@ const NO_RUNTIME: &str = "not inside a kinetio runtime";
 
 #[inline]
 pub(crate) fn try_with_driver<R>(f: impl FnOnce(&mut Driver) -> R) -> Option<R> {
-    let c = current();
-    if c.is_null() {
-        return None;
-    }
-    // SAFETY: see `expect_current`.
-    let core = unsafe { &*c };
-    let mut d = core.driver.try_borrow_mut().ok()?;
+    let mut d = current_core_ref()?.driver.try_borrow_mut().ok()?;
     Some(f(&mut d))
 }
 
-/// [`try_with_driver`], with the running task's [`Turn`] as well.
+/// Start something on the current core's driver, and note where. `None`
+/// outside a runtime.
 #[inline]
-pub(crate) fn try_with_driver_and_turn<R>(f: impl FnOnce(&mut Driver, &Turn) -> R) -> Option<R> {
+pub(crate) fn start_on_driver<R>(f: impl FnOnce(&mut Driver) -> R) -> Option<(Home, R)> {
     let core = current_core_ref()?;
     let mut d = core.driver.try_borrow_mut().ok()?;
-    Some(f(&mut d, &core.turn))
+    Some((core.home, f(&mut d)))
 }
 
+/// Run `f` on the driver an operation was started on.
 #[inline]
-pub(crate) fn try_with_timers<R>(f: impl FnOnce(&mut Timers) -> R) -> Option<R> {
-    let c = current();
-    if c.is_null() {
-        return None;
-    }
-    // SAFETY: see `expect_current`.
-    let core = unsafe { &*c };
+pub(crate) fn with_driver_at<R>(home: Home, f: impl FnOnce(&mut Driver) -> R) -> Result<R, Away> {
+    let Some(core) = core_at(home) else {
+        return Err(if ABANDONED.with(Cell::get) {
+            Away::Abandoned
+        } else {
+            Away::Ended
+        });
+    };
+    let mut d = core.driver.try_borrow_mut().map_err(|_| Away::Busy)?;
+    Ok(f(&mut d))
+}
+
+/// Whether the running task may finish one more operation, which this counts.
+/// Outside a runtime nothing is counted.
+#[inline]
+pub(crate) fn take_turn() -> bool {
+    current_core_ref().map_or(true, |c| c.turn.take())
+}
+
+/// Run `f` on the current core's timers. `None` outside a runtime.
+#[inline]
+pub(crate) fn with_timers<R>(f: impl FnOnce(Home, &mut Timers) -> R) -> Option<R> {
+    let core = current_core_ref()?;
     let mut t = core.timers.try_borrow_mut().ok()?;
+    Some(f(core.home, &mut t))
+}
+
+/// Run `f` on the timers of `home`, unless its runtime has ended.
+#[cold]
+pub(crate) fn with_timers_at<R>(home: Home, f: impl FnOnce(&mut Timers) -> R) -> Option<R> {
+    let mut t = core_at(home)?.timers.try_borrow_mut().ok()?;
     Some(f(&mut t))
 }
 
 pub(crate) fn fixed_pool() -> Option<Rc<FixedPool>> {
-    let c = current();
-    if c.is_null() {
-        return None;
-    }
-    // SAFETY: see `expect_current`.
-    unsafe { (*c).fixed.clone() }
+    current_core_ref()?.fixed.clone()
+}
+
+/// Whether `pool` is the current core's.
+#[inline]
+pub(crate) fn is_fixed_pool(pool: &Rc<FixedPool>) -> bool {
+    let own = current_core_ref().and_then(|core| core.fixed.as_ref());
+    own.is_some_and(|own| Rc::ptr_eq(own, pool))
+}
+
+/// Whether the current core is `home`.
+#[inline]
+pub(crate) fn at_home(home: Home) -> bool {
+    current_core_ref().is_some_and(|core| core.home == home)
 }
 
 /// Put a notified task on its owner's run queue. Takes the queue reference
 /// the caller already added.
+#[inline]
 pub(crate) unsafe fn schedule(h: TaskRef) {
     // SAFETY: the caller upholds this function's safety contract.
     unsafe {
@@ -292,25 +379,46 @@ pub(crate) unsafe fn schedule(h: TaskRef) {
             (*c).queue.push(h);
             return;
         }
-        if (*owner).remote.push(h) {
-            (*owner).unpark();
-        } else {
-            // The owning core has shut down.
+        send(owner, h);
+    }
+}
+
+/// Queue a task on the core `owner`, which is another thread's or shutting
+/// down, and wake it if it sleeps. Takes the task's queue reference.
+unsafe fn send(owner: *const Shared, h: TaskRef) {
+    // SAFETY: the caller upholds this function's safety contract. `owner` is alive when `push`
+    // is called, as the task points to it or the caller has it, and also whenever `push` calls
+    // back. Not afterwards: the core may have run the task and ended.
+    unsafe {
+        let queued = (*owner).remote.push(h, || {
+            #[cfg(test)]
+            tests::before_wake();
+            sys::notify((*owner).eventfd);
+        });
+        if !queued {
+            // The core has shut down.
             task::reject(h);
         }
     }
 }
 
-/// A task's memory was released. Must be the task's last access to `owner`.
+/// A task's memory was released. Must be the task's last access to `owner`,
+/// which is null for a task that no core ever took.
 #[inline]
 pub(crate) unsafe fn task_freed(owner: *const Shared) {
+    let c = current();
     // SAFETY: the caller upholds this function's safety contract.
     unsafe {
-        let c = current();
         if !c.is_null() && (*c).shared_ptr == owner {
             (*c).freed.set((*c).freed.get() + 1);
-        } else {
-            (*owner).remote_freed.fetch_add(1, Release);
+        } else if !owner.is_null() {
+            // `AcqRel`: whoever frees `owner` must come after all others.
+            let before = (*owner).remote_freed.fetch_add(1, AcqRel);
+            if before == u64::MAX {
+                // Zero: the core has ended and this was the last of its
+                // tasks. `Runtime::drop` left a reference for us to drop.
+                drop(Arc::from_raw(owner));
+            }
         }
     }
 }
@@ -352,7 +460,9 @@ impl Core {
             None => None,
         };
         let shared_ptr = Arc::as_ptr(&shared);
-        Ok(Box::new(Core {
+        let core = Box::new(Core {
+            home: Home::new(),
+            next: Cell::new(CORES.with(Cell::get)),
             shared,
             shared_ptr,
             queue: LocalQueue::new(),
@@ -364,6 +474,7 @@ impl Core {
             ticks: Cell::new(0),
             fixed,
             shutting_down: Cell::new(false),
+            main_woken: Cell::new(false),
             spawned: Cell::new(0),
             freed: Cell::new(0),
             hooks: builder.hooks.clone(),
@@ -377,7 +488,9 @@ impl Core {
             tasks_run: Cell::new(0),
             trial: Trial::default(),
             io_failures: Cell::new(0),
-        }))
+        });
+        CORES.with(|c| c.set(&*core));
+        Ok(core)
     }
 
     fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
@@ -405,7 +518,7 @@ impl Core {
             match self.queue.pop() {
                 // SAFETY: `h` came off this core's own run queue, carrying the queue's
                 // reference, and we are on its owner thread with the core installed.
-                Some(h) => unsafe { task::run(h, |h| self.owned.push(h)) },
+                Some(h) => unsafe { task::run(h, |h| self.bind(h)) },
                 None => break,
             }
             ran += 1;
@@ -422,14 +535,13 @@ impl Core {
             self.take_injected();
         }
 
-        let idle = self.queue.is_empty() && !self.shared.flags.main_woken.load(Acquire);
-        if idle {
+        if self.queue.is_empty() && !self.main_is_woken() {
             self.park();
         } else {
             let r = if long {
-                self.driver.borrow_mut().poll_now()
+                self.drive(Driver::poll_now)
             } else {
-                self.driver.borrow_mut().poll()
+                self.drive(Driver::poll)
             };
             self.check_driver(r);
             // Reading the clock costs about as much as running a task, so a
@@ -453,22 +565,23 @@ impl Core {
         let mut h = self.injector.pop_batch(share);
         while !h.is_null() {
             // SAFETY: `h` is a task chain `pop_batch` handed to us alone; each task is
-            // unstarted and owned by nobody until `adopt`.
+            // unstarted and owned by nobody until `bind`.
             unsafe {
                 let next = *(*h).queue_next.get();
-                self.adopt(h);
+                self.queue.push(h);
                 h = next;
             }
         }
     }
 
-    /// Become the owner of an unstarted, unbound task and queue it.
-    unsafe fn adopt(&self, h: TaskRef) {
+    /// Become the owner of a task from another core that has not started
+    /// yet. Until then it points to no core.
+    unsafe fn bind(&self, h: TaskRef) {
         // SAFETY: the caller upholds this function's safety contract.
         unsafe {
             (*h).owner.store(self.shared_ptr as *mut Shared, Relaxed);
             self.spawned.set(self.spawned.get() + 1);
-            self.queue.push(h);
+            self.owned.push(h);
         }
     }
 
@@ -478,15 +591,48 @@ impl Core {
         // SAFETY: the caller upholds this function's safety contract.
         unsafe {
             if !self.injector.push(h) {
-                self.adopt(h);
+                self.queue.push(h);
                 return;
             }
+            // A core that is awake looks at the injector before it sleeps.
             for s in self.siblings.iter() {
-                if !ptr::eq(Arc::as_ptr(s), self.shared_ptr) && s.flags.sleeping.load(SeqCst) {
-                    s.unpark();
+                if !ptr::eq(Arc::as_ptr(s), self.shared_ptr) && s.unpark() {
                     return;
                 }
             }
+        }
+    }
+
+    /// Let the driver work, then see to what that left behind: receivers
+    /// that can have a buffer now, and what operations had lent to the
+    /// kernel, which is done with it.
+    #[inline]
+    fn drive(&self, f: impl FnOnce(&mut Driver) -> io::Result<()>) -> io::Result<()> {
+        let mut driver = self.driver.borrow_mut();
+        let r = f(&mut driver);
+        let trash = !driver.trash.is_empty();
+        let pool = driver.pool().filter(|pool| pool.owes_wakes()).cloned();
+        drop(driver);
+        if let Some(pool) = pool {
+            pool.end_round();
+        }
+        if trash {
+            self.empty_trash();
+        }
+        r
+    }
+
+    /// Returns whether there was any.
+    #[cold]
+    fn empty_trash(&self) -> bool {
+        let mut any = false;
+        loop {
+            // One at a time: a destructor may leave more behind.
+            let Some(keep) = self.driver.borrow_mut().trash.pop() else {
+                return any;
+            };
+            any = true;
+            task::contain(|| drop(keep));
         }
     }
 
@@ -506,25 +652,20 @@ impl Core {
             .borrow_mut()
             .next_deadline()
             .map(|d| d.saturating_duration_since(Instant::now()));
-        self.shared.flags.sleeping.store(true, SeqCst);
-        let must_stay_awake = !self.shared.remote.is_empty()
-            || self.shared.flags.main_woken.load(SeqCst)
-            || self.injector.len() > 0;
-        let r = if must_stay_awake {
-            self.shared.flags.sleeping.store(false, Relaxed);
-            self.driver.borrow_mut().poll()
+        let owes_wakes = || self.driver.borrow().pool().is_some_and(|p| p.owes_wakes());
+        let r = if self.has_work() || owes_wakes() {
+            self.drive(Driver::poll)
         } else {
             // The gap starts here: polling and then sleeping are one spell.
             let t0 = (self.spin_max != 0).then(Instant::now);
-            if t0.is_some_and(|t0| self.spin(timeout, t0)) {
-                self.shared.flags.sleeping.store(false, Relaxed);
+            if t0.is_some_and(|t0| self.spin(timeout, t0)) || !self.fall_asleep() {
                 Ok(())
             } else {
                 if let Some(h) = &self.hooks.park {
                     h();
                 }
-                let r = self.driver.borrow_mut().park(timeout);
-                self.shared.flags.sleeping.store(false, Relaxed);
+                let r = self.drive(|d| d.park(timeout));
+                self.shared.remote.set_awake();
                 if let Some(t0) = t0 {
                     self.note_idle(t0.elapsed());
                 }
@@ -536,6 +677,29 @@ impl Core {
         };
         self.check_driver(r);
         self.fire_timers();
+    }
+
+    /// Whether there is something to do besides I/O and timers.
+    #[inline]
+    fn has_work(&self) -> bool {
+        !self.queue.is_empty()
+            || !self.shared.remote.is_empty()
+            || self.main_is_woken()
+            || self.injector.len() > 0
+    }
+
+    /// From now on other threads have to wake this core. Returns false if
+    /// there is work, and then they do not.
+    fn fall_asleep(&self) -> bool {
+        if !self.shared.remote.set_asleep() {
+            return false;
+        }
+        // Whoever brought work just before did not know it had to wake us.
+        if self.has_work() {
+            self.shared.remote.set_awake();
+            return false;
+        }
+        true
     }
 
     /// Handle the result of a call into the kernel's I/O interface.
@@ -607,16 +771,12 @@ impl Core {
                 // Cheap when idle: with io_uring this reads two ring
                 // counters and a flag, and enters the kernel only if it has
                 // task work or completions for us.
-                let r = self.driver.borrow_mut().poll_now();
+                let r = self.drive(Driver::poll_now);
                 if let Err(e) = r {
                     self.driver_failed(&e);
                     return false;
                 }
-                if !self.queue.is_empty()
-                    || !self.shared.remote.is_empty()
-                    || self.shared.flags.main_woken.load(Acquire)
-                    || self.injector.len() > 0
-                {
+                if self.has_work() {
                     self.note_idle(t0.elapsed());
                     return true;
                 }
@@ -624,21 +784,8 @@ impl Core {
             }
             let spent = t0.elapsed();
             if spent.as_nanos() >= budget as u128 {
-                // Nothing came; we are about to sleep. A waker may have
-                // cleared `sleeping` while we polled (`unpark` does, e.g.
-                // for an injected task another core then took), and then
-                // later wakers would not write the eventfd. Set it again and
-                // look once more, as the plain park path does.
-                self.shared.flags.sleeping.store(true, SeqCst);
-                if !self.queue.is_empty()
-                    || !self.shared.remote.is_empty()
-                    || self.shared.flags.main_woken.load(SeqCst)
-                    || self.injector.len() > 0
-                {
-                    return true;
-                }
-                // The sleep that follows adds the rest of the gap to the
-                // estimate.
+                // Nothing came. The sleep that follows adds the rest of the
+                // gap to the estimate.
                 return false;
             }
         }
@@ -657,10 +804,9 @@ impl Core {
         let waker = main_waker(&self.shared);
         let mut cx = Context::from_waker(&waker);
         let mut future = pin!(future);
-        self.shared.flags.main_woken.store(true, Relaxed);
+        self.main_woken.set(true);
         loop {
-            if self.shared.flags.main_woken.load(Acquire) {
-                self.shared.flags.main_woken.store(false, Relaxed);
+            if self.take_main_wake() {
                 self.tasks_run.set(self.tasks_run.get().wrapping_add(1));
                 self.turn.start();
                 if let Poll::Ready(v) = future.as_mut().poll(&mut cx) {
@@ -671,11 +817,30 @@ impl Core {
         }
     }
 
+    /// Whether the `block_on` future was woken, here or on another thread.
+    #[inline]
+    fn main_is_woken(&self) -> bool {
+        self.main_woken.get() || self.shared.main_woken.load(SeqCst)
+    }
+
+    /// Like [`main_is_woken`](Self::main_is_woken), and forget it. The caller
+    /// polls the future next.
+    #[inline]
+    fn take_main_wake(&self) -> bool {
+        let here = self.main_woken.replace(false);
+        // This has to be a swap. A store could wipe out a wake-up that came
+        // after the load, and the poll could still miss what that one was
+        // for, even on x86.
+        let there =
+            self.shared.main_woken.load(Relaxed) && self.shared.main_woken.swap(false, AcqRel);
+        here || there
+    }
+
     /// Cancel every task, then wait for the kernel to release all I/O.
     fn shutdown(&self) {
         self.shutting_down.set(true);
         // SAFETY: we are the owning core; after `close_into` no other thread can queue to us,
-        // so every task reference handled below is ours.
+        // so every task reference handled here and in `cancel_tasks` is ours.
         unsafe {
             // Nothing new can arrive from other threads after this.
             self.shared.remote.close_into(&self.queue);
@@ -683,24 +848,45 @@ impl Core {
             let mut h = self.injector.leave();
             while !h.is_null() {
                 let next = *(*h).queue_next.get();
-                self.adopt(h);
+                self.queue.push(h);
                 h = next;
             }
-            loop {
-                while let Some(h) = self.queue.pop() {
+        }
+        loop {
+            self.cancel_tasks();
+            {
+                let mut driver = self.driver.borrow_mut();
+                driver.shutdown();
+                if driver.abandoned {
+                    ABANDONED.with(|a| a.set(true));
+                }
+            }
+            // The destructors of the buffers in there may start new tasks.
+            if !self.empty_trash() {
+                break;
+            }
+        }
+    }
+
+    fn cancel_tasks(&self) {
+        loop {
+            while let Some(h) = self.queue.pop() {
+                // SAFETY: `h` came off this core's own queue with the queue's reference, and
+                // nobody else can reach the queues any more (see `shutdown`).
+                unsafe {
                     if (*h).state.load(Acquire) & task::BOUND == 0 {
-                        (*h).state.fetch_or(task::BOUND, Relaxed);
-                        self.owned.push(h);
+                        self.bind(h);
+                        (*h).state.fetch_or(task::BOUND, Release);
                     }
                     task::ref_dec(h);
                 }
-                match self.owned.pop() {
-                    Some(h) => task::shutdown(h),
-                    None => break,
-                }
+            }
+            match self.owned.pop() {
+                // SAFETY: `pop` unlinked the task, whose list reference is ours to use up.
+                Some(h) => unsafe { task::shutdown(h) },
+                None => break,
             }
         }
-        self.driver.borrow_mut().shutdown();
     }
 }
 
@@ -742,13 +928,13 @@ unsafe fn main_waker_wake_by_ref(p: *const ()) {
     // SAFETY: the caller upholds this function's safety contract.
     unsafe {
         let shared = &*(p as *const Shared);
-        let c = current();
-        if !c.is_null() && (*c).shared_ptr == p as *const Shared {
+        match current_core_ref() {
             // Woken from its own core: no other thread to synchronise with.
-            shared.flags.main_woken.store(true, Relaxed);
-        } else {
-            shared.flags.main_woken.store(true, SeqCst);
-            shared.unpark();
+            Some(core) if ptr::eq(core.shared_ptr, shared) => core.main_woken.set(true),
+            _ => {
+                shared.main_woken.store(true, SeqCst);
+                shared.unpark();
+            }
         }
     }
 }
@@ -838,9 +1024,10 @@ impl Builder {
     /// times this if polling gets more work done, which it tries out for a
     /// moment now and then. So a quiet or lightly loaded core sleeps at
     /// once; under a steady stream of requests, or with clients that wait
-    /// for each reply, this saves the cost of waking it for each one. `Duration::ZERO` turns it
-    /// off, for the lowest CPU use at the price of throughput; a larger value
-    /// keeps busier cores polling, for lower latency at the price of CPU.
+    /// for each reply, this saves the cost of waking it for each one.
+    /// `Duration::ZERO` turns it off, for the lowest CPU use at the price of
+    /// throughput; a larger value keeps busier cores polling, for lower
+    /// latency at the price of CPU.
     pub fn spin(mut self, max: Duration) -> Self {
         self.spin = max;
         self
@@ -897,16 +1084,17 @@ impl Builder {
         self
     }
 
-    /// Size of each core's submission queue (rounded up to a power of two).
+    /// Size of each core's submission queue (rounded up to a power of two,
+    /// and at most 32768).
     pub fn entries(mut self, entries: u32) -> Self {
         self.entries = entries.max(8);
         self
     }
 
-    /// Number of cores (threads) for [`Builder::run`]. Defaults to every CPU
-    /// this process may use.
+    /// Number of cores (threads) for [`Builder::run`], at most 65536.
+    /// Defaults to every CPU this process may use.
     pub fn workers(mut self, n: usize) -> Self {
-        self.workers = n.max(1);
+        self.workers = n.clamp(1, crate::topology::MAX_CPUS);
         self
     }
 
@@ -930,10 +1118,12 @@ impl Builder {
         self
     }
 
-    /// Give each core `count` registered buffers of `size` bytes, available
-    /// through [`FixedBuf::get`](crate::buf::FixedBuf::get). If registration
-    /// fails (for example because of `RLIMIT_MEMLOCK`) the pool is disabled
-    /// unless [`require_fixed_buffers`](Self::require_fixed_buffers) is set.
+    /// Give each core `count` registered buffers (at most 65535) of `size`
+    /// bytes, available through
+    /// [`FixedBuf::get`](crate::buf::FixedBuf::get). If there cannot be such
+    /// a pool, or its registration fails (for example because of
+    /// `RLIMIT_MEMLOCK`), the pool is disabled unless
+    /// [`require_fixed_buffers`](Self::require_fixed_buffers) is set.
     pub fn fixed_buffers(mut self, count: usize, size: usize) -> Self {
         self.fixed_buffers = Some((count, size));
         self
@@ -1159,10 +1349,11 @@ impl Future for AllFinished<'_> {
         if f.left.load(Acquire) == 0 {
             return Poll::Ready(());
         }
-        f.wakers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(cx.waker().clone());
+        let mut wakers = f.wakers.lock().unwrap_or_else(|e| e.into_inner());
+        if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
+            wakers.push(cx.waker().clone());
+        }
+        drop(wakers);
         if f.left.load(Acquire) == 0 {
             Poll::Ready(())
         } else {
@@ -1263,13 +1454,20 @@ impl Runtime {
 
 impl Core {
     fn stats(&self) -> Stats {
-        let d = self.driver.borrow();
+        // Asked for by a waker that the driver or the timers are calling:
+        // there is nothing to read then.
+        let (Ok(d), Ok(timers)) = (self.driver.try_borrow(), self.timers.try_borrow()) else {
+            return Stats {
+                core: self.shared.index,
+                ..Stats::outside()
+            };
+        };
         Stats {
             core: self.shared.index,
             tasks: self.owned.len(),
             queued: self.queue.len(),
-            spawned: self.spawned.get() + self.shared.remote_spawned.load(Relaxed),
-            timers: self.timers.borrow().len(),
+            spawned: self.spawned.get(),
+            timers: timers.len(),
             io_in_flight: d.in_flight(),
             completions: d.completions,
             parks: d.parks,
@@ -1285,6 +1483,23 @@ impl Core {
     }
 }
 
+impl Drop for Core {
+    fn drop(&mut self) {
+        // Take the core off its thread's list.
+        let me: *const Core = self;
+        CORES.with(|head| {
+            let mut at = head;
+            while !at.get().is_null() && at.get() != me {
+                // SAFETY: the list holds only live cores of this thread (see `find_core`).
+                at = unsafe { &(*at.get()).next };
+            }
+            if at.get() == me {
+                at.set(self.next.get());
+            }
+        });
+    }
+}
+
 impl Drop for Runtime {
     fn drop(&mut self) {
         let prev = CURRENT.with(|c| c.replace(&*self.core as *const Core));
@@ -1292,13 +1507,16 @@ impl Drop for Runtime {
         CURRENT.with(|c| c.set(prev));
         // Tasks still referenced from outside (a JoinHandle returned out of
         // block_on, a waker parked in another thread's data structure) keep
-        // pointing at this core's shared state. Keep it alive for them by
-        // leaking one reference; this is rare and bounded per runtime.
+        // pointing at this core's shared state. Keep it alive for them with a
+        // reference that the last of them drops (see `task_freed`).
         let core = &self.core;
-        let born = core.spawned.get() + core.shared.remote_spawned.load(Acquire);
-        let gone = core.freed.get() + core.shared.remote_freed.load(Acquire);
-        if born != gone {
-            std::mem::forget(core.shared.clone());
+        let left = core.spawned.get() - core.freed.get();
+        let kept = Arc::into_raw(core.shared.clone());
+        if core.shared.remote_freed.fetch_sub(left, AcqRel) == left {
+            // There are none.
+            // SAFETY: this takes back the reference from `into_raw`, which no task drops: the
+            // count is zero, and grows only when a task of this core is freed.
+            drop(unsafe { Arc::from_raw(kept) });
         }
     }
 }
@@ -1424,11 +1642,10 @@ where
     if Arc::ptr_eq(target, &core.shared) {
         return core.spawn(future);
     }
-    target.remote_spawned.fetch_add(1, Relaxed);
-    let (h, join) = task::new_task(future, Arc::as_ptr(target), false);
-    // SAFETY: `h` is a fresh task carrying a queue reference, and its owner pointer is
-    // `target`, which the runtime keeps alive.
-    unsafe { schedule(h) };
+    let (h, join) = task::new_task(future, ptr::null(), false);
+    // SAFETY: `h` is a fresh task carrying a queue reference, and we are on a core of the
+    // runtime, which keeps `target` alive.
+    unsafe { send(Arc::as_ptr(target), h) };
     join
 }
 
@@ -1457,7 +1674,7 @@ where
     if core.siblings.len() == 1 {
         return core.spawn(future);
     }
-    let (h, join) = task::new_task(future, core.shared_ptr, false);
+    let (h, join) = task::new_task(future, ptr::null(), false);
     // SAFETY: `h` is a fresh, unbound task carrying a queue reference; we are on a core of the
     // runtime that owns the injector.
     unsafe { core.inject(h) };
@@ -1557,6 +1774,69 @@ pub fn try_block_on<F: Future>(future: F) -> io::Result<F::Output> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    thread_local! {
+        /// Runs once, when this thread has queued a task on another core
+        /// and is about to wake that core.
+        static BEFORE_WAKE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn before_wake() {
+        if let Some(f) = BEFORE_WAKE.take() {
+            f();
+        }
+    }
+
+    /// Once a task is in the queue of another core, that core may run it,
+    /// end, and be gone. It must be there still if it has to be woken.
+    #[test]
+    fn a_core_that_is_being_woken_stays_until_then() {
+        let (send, wakers) = std::sync::mpsc::channel::<Waker>();
+        let (ready, is_ready) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let is_asleep = is_ready.clone();
+        let done = ready.clone();
+        let core = std::thread::spawn(move || {
+            let rt = Builder::new().spin(Duration::ZERO).build().unwrap();
+            let shared = Arc::downgrade(&rt.core.shared);
+            rt.block_on(async move {
+                let task = spawn(std::future::poll_fn(move |cx| {
+                    if done.load(Acquire) {
+                        return Poll::Ready(());
+                    }
+                    send.send(cx.waker().clone()).unwrap();
+                    Poll::Pending
+                }));
+                // Wakes by itself while the other thread still means to.
+                is_asleep.store(true, Release);
+                crate::time::sleep(Duration::from_millis(100)).await;
+                task.await.unwrap();
+            });
+            drop(rt);
+            shared
+        });
+        let waker = wakers.recv().unwrap();
+        while !is_ready.load(Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        ready.store(true, Release);
+        let gone = Rc::new(RefCell::new(None));
+        BEFORE_WAKE.set(Some(Box::new({
+            let gone = gone.clone();
+            move || {
+                let shared = core.join().unwrap();
+                assert!(shared.strong_count() > 0, "about to use freed memory");
+                *gone.borrow_mut() = Some(shared);
+            }
+        })));
+        // Uses up the last reference to the task from outside its core.
+        waker.wake();
+        let shared = gone.take().expect("the core was asleep");
+        assert_eq!(shared.strong_count(), 0, "leaked");
+    }
 
     /// A failed call into the kernel is counted, reported to the hook, and
     /// does not stop the core.

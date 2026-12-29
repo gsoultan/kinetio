@@ -117,7 +117,8 @@ where
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(result)));
     }
     if let Some(w) = waker {
-        w.wake();
+        // A waker that panics must not take the pool thread down.
+        crate::task::wake(w);
     }
 }
 
