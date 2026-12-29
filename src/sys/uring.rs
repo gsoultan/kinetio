@@ -81,6 +81,13 @@ pub const POLLOUT: u32 = 0x004;
 pub const IORING_OP_SENDMSG: u8 = 9;
 pub const IORING_OP_RECVMSG: u8 = 10;
 pub const IORING_OP_OPENAT: u8 = 18;
+/// `fallocate` (5.6+).
+pub const IORING_OP_FALLOCATE: u8 = 17;
+/// `renameat2` and `unlinkat` (5.11+).
+pub const IORING_OP_RENAMEAT: u8 = 35;
+pub const IORING_OP_UNLINKAT: u8 = 36;
+/// `mkdirat` (5.15+).
+pub const IORING_OP_MKDIRAT: u8 = 37;
 /// `fsync` flag: data only (`fdatasync`).
 pub const IORING_FSYNC_DATASYNC: u32 = 1;
 pub const IORING_OP_READ_FIXED: u8 = 4;
