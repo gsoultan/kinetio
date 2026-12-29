@@ -43,6 +43,12 @@ pub fn pin_to_cpu(cpu: usize) -> std::io::Result<()> {
     run_on(&[cpu])
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    /// How often this thread has called `raw_recv`.
+    pub(crate) static RECEIVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(not(any(
     target_os = "linux",
     target_os = "macos",

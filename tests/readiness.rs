@@ -195,22 +195,24 @@ fn an_error_comes_with_the_data() {
     });
 }
 
+/// If a signal arrives while Linux reads from the place of urgent data, it
+/// says that there is nothing, whatever is behind that. A multishot receive
+/// believes it and waits until more comes. The end of an earlier ring counts
+/// as a signal, so this happens here now and then.
+#[cfg(unix)]
+const URING_MULTISHOT: (&str, By) = ("io_uring", By::RingStream);
+
 /// A read stops at urgent data, however much there is behind it.
 #[test]
 #[cfg(unix)]
 fn urgent_data_comes_with_the_data() {
-    // When a signal arrives while Linux reads from the place of urgent data,
-    // it says that there is nothing, whatever is behind that. A multishot
-    // receive believes it and waits until more comes. The end of an earlier
-    // ring counts as a signal, so that would happen here now and then.
-    let exempt = [("io_uring", By::RingStream)];
     let urgent: Peer = |mut s| {
         s.write_all(b"before").unwrap();
         send_urgent(&s);
         s.write_all(b"after").unwrap();
         Some(s)
     };
-    everywhere(&exempt, 11, urgent, |(data, end)| {
+    everywhere(&[URING_MULTISHOT], 11, urgent, |(data, end)| {
         assert_eq!(data, b"beforeafter");
         assert!(end.is_none());
     });
@@ -222,12 +224,77 @@ fn urgent_data_comes_with_the_data() {
         s.shutdown(std::net::Shutdown::Write).unwrap();
         Some(s)
     };
-    everywhere(&exempt, usize::MAX, urgent_first, |(data, end)| {
-        // A second urgent byte turns the first into an ordinary one.
-        let data: Vec<u8> = data.into_iter().filter(|b| *b != b'!').collect();
-        assert_eq!(data, b"afterthe end");
-        assert!(matches!(end, Some(Ok(()))));
-    });
+    everywhere(
+        &[URING_MULTISHOT],
+        usize::MAX,
+        urgent_first,
+        |(data, end)| {
+            // A second urgent byte turns the first into an ordinary one.
+            let data: Vec<u8> = data.into_iter().filter(|b| *b != b'!').collect();
+            assert_eq!(data, b"afterthe end");
+            assert!(matches!(end, Some(Ok(()))));
+        },
+    );
+}
+
+/// Reads must not wait for ever when a signal arrives in the middle of one.
+#[test]
+#[cfg(unix)]
+fn signals_do_not_hide_what_is_behind_urgent_data() {
+    use std::sync::atomic::{AtomicBool, Ordering::*};
+    extern "C" {
+        fn pthread_self() -> usize;
+        fn pthread_kill(thread: usize, signal: i32) -> i32;
+        fn signal(signal: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    const SIGUSR1: i32 = if cfg!(target_os = "linux") { 10 } else { 30 };
+    extern "C" fn ignore(_: i32) {}
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+        }
+    }
+
+    // SAFETY: the handler does nothing, and nobody else here uses the signal.
+    unsafe { signal(SIGUSR1, ignore) };
+    // SAFETY: this has no requirements.
+    let me = unsafe { pthread_self() };
+    let (kind, name) = common::fallback();
+    for by in [By::Read, By::PollStream, By::RingStream] {
+        let rt = runtime(kind);
+        let (mut client, server) = rt.block_on(connect());
+        let read = async {
+            let mut reader = Reader::new(by, server);
+            for round in 0..500 {
+                send_urgent(&client);
+                client.write_all(b"after").unwrap();
+                let mut got = Vec::new();
+                while !got.ends_with(b"after") {
+                    match timeout(Duration::from_secs(5), reader.next()).await {
+                        Ok(data) => got.extend(data.unwrap()),
+                        Err(_) => panic!("{name}, {by:?}, {round}: waits for ever"),
+                    }
+                }
+            }
+        };
+        let over = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !over.load(Relaxed) {
+                    // SAFETY: this thread ends before that one.
+                    unsafe { pthread_kill(me, SIGUSR1) };
+                    // Let it get on with its work.
+                    let sent = std::time::Instant::now();
+                    while sent.elapsed() < Duration::from_micros(10) {
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+            let _stop = Stop(&over);
+            rt.block_on(read);
+        });
+    }
 }
 
 #[cfg(unix)]

@@ -129,12 +129,13 @@ impl<S: AsRawSource> PollStream<S> {
                 };
                 match r {
                     r if r >= 0 => {
-                        // A short read means the socket is empty now. When
-                        // the poll reports live state, wait on it next time
-                        // instead of paying for a recv that returns EAGAIN.
-                        self.drained = r > 0
-                            && (r as usize) < dst.len()
-                            && crate::runtime::try_with_driver(|d| d.level_poll()).unwrap_or(false);
+                        // After a short read the socket is empty. Wait next
+                        // time, instead of paying for a recv that returns
+                        // EAGAIN.
+                        let (n, room) = (r as usize, dst.len());
+                        self.drained = n < room
+                            && crate::runtime::try_with_driver(|d| d.emptied(fd, n, room))
+                                .unwrap_or(false);
                         turn.done();
                         return Poll::Ready(Ok(r as usize));
                     }

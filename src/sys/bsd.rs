@@ -837,6 +837,13 @@ pub fn getsockopt_int(fd: i32, level: usize, name: usize) -> io::Result<i32> {
     Ok(value)
 }
 
+/// Whether `fd` is a TCP socket: a stream with an internet address.
+pub fn is_tcp(fd: i32) -> bool {
+    const SO_TYPE: usize = 0x1008;
+    matches!(getsockopt_int(fd, SOL_SOCKET, SO_TYPE), Ok(t) if t == SOCK_STREAM as i32)
+        && getsockname(fd).is_ok()
+}
+
 pub fn bind_raw(fd: i32, addr: &SockAddrBuf, len: u32) -> io::Result<()> {
     // SAFETY: `addr` is a live 128-byte buffer and `len` is at most its size.
     check(unsafe { c_bind(fd, addr.bytes.as_ptr(), len) }).map(|_| ())
@@ -885,6 +892,8 @@ pub fn shutdown(fd: i32, how: usize) -> io::Result<()> {
 /// Raw result of a call: the value, or `-errno`.
 #[inline(always)]
 pub unsafe fn raw_recv(fd: i32, buf: *mut u8, len: usize, flags: u32) -> isize {
+    #[cfg(test)]
+    super::RECEIVES.with(|n| n.set(n.get() + 1));
     // SAFETY: the caller upholds this function's safety contract.
     unsafe { raw(recv(fd, buf, len, flags as c_int)) }
 }
