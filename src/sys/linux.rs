@@ -78,6 +78,9 @@ mod nr {
     pub const EPOLL_PWAIT2: usize = 441;
     pub const RT_SIGPROCMASK: usize = 14;
     pub const SIGNALFD4: usize = 289;
+    pub const INOTIFY_INIT1: usize = 294;
+    pub const INOTIFY_ADD_WATCH: usize = 254;
+    pub const INOTIFY_RM_WATCH: usize = 255;
 }
 
 // aarch64, riscv64 and loongarch64 all use the kernel's generic system call
@@ -135,6 +138,9 @@ mod nr {
     pub const EPOLL_PWAIT2: usize = 441;
     pub const RT_SIGPROCMASK: usize = 135;
     pub const SIGNALFD4: usize = 74;
+    pub const INOTIFY_INIT1: usize = 26;
+    pub const INOTIFY_ADD_WATCH: usize = 27;
+    pub const INOTIFY_RM_WATCH: usize = 28;
 }
 
 #[cfg(not(any(
@@ -1556,6 +1562,72 @@ pub fn signal_take(source: i32) -> io::Result<Option<i32>> {
                 ])));
             }
             Ok(_) => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(EINTR) => continue,
+            Err(e) if e.raw_os_error() == Some(EAGAIN) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File changes: inotify
+// ---------------------------------------------------------------------------
+
+const IN_CLOEXEC: usize = 0o2000000;
+const IN_NONBLOCK: usize = 0o4000;
+
+/// A non-blocking descriptor that becomes readable when a file it watches
+/// changes.
+pub fn inotify() -> io::Result<i32> {
+    // SAFETY: no pointer arguments, so the kernel cannot touch our memory.
+    unsafe { syscall(nr::INOTIFY_INIT1, IN_NONBLOCK | IN_CLOEXEC, 0, 0, 0, 0, 0) }
+        .map(|fd| fd as i32)
+}
+
+/// Watch what is at `path` for the changes in `mask`. Returns the watch.
+///
+/// # Safety
+/// `path` must point to a NUL-terminated string.
+pub unsafe fn inotify_add(fd: i32, path: *const u8, mask: u32) -> io::Result<i32> {
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        syscall(
+            nr::INOTIFY_ADD_WATCH,
+            fd as usize,
+            path as usize,
+            mask as usize,
+            0,
+            0,
+            0,
+        )
+    }
+    .map(|w| w as i32)
+}
+
+/// End the watch `watch`.
+pub fn inotify_remove(fd: i32, watch: i32) -> io::Result<()> {
+    // SAFETY: no pointer arguments, so the kernel cannot touch our memory.
+    unsafe {
+        syscall(
+            nr::INOTIFY_RM_WATCH,
+            fd as usize,
+            watch as usize,
+            0,
+            0,
+            0,
+            0,
+        )
+    }
+    .map(|_| ())
+}
+
+/// Read the changes there are into `buf`. Returns how many bytes they take,
+/// or `None` if there are none.
+pub fn inotify_take(fd: i32, buf: &mut [u8]) -> io::Result<Option<usize>> {
+    loop {
+        // SAFETY: `buf` is live and writable for the length passed.
+        match unsafe { read(fd, buf.as_mut_ptr(), buf.len()) } {
+            Ok(n) => return Ok((n > 0).then_some(n)),
             Err(e) if e.raw_os_error() == Some(EINTR) => continue,
             Err(e) if e.raw_os_error() == Some(EAGAIN) => return Ok(None),
             Err(e) => return Err(e),
