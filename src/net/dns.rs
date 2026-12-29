@@ -44,6 +44,9 @@ const NAME_MAX: usize = 253;
 const MAX_JUMPS: usize = 32;
 /// Records read from one answer section before giving up.
 const MAX_RECORDS: usize = 128;
+/// Datagrams that do not answer the question, before it is asked over TCP.
+/// Whoever sends that many is guessing the ID of the query (RFC 5452 §9.3).
+const MAX_FORGED: usize = 16;
 
 const TYPE_A: u16 = 1;
 const TYPE_CNAME: u16 = 5;
@@ -418,19 +421,21 @@ impl Resolver {
             for &server in self.nameservers.iter() {
                 let id = next_id();
                 let q = build_query(id, name, qtype)?;
-                match self.ask_udp(server, &q).await {
-                    Ok(resp) => match parse_answer(&resp, id, name, qtype) {
-                        Ok(a) if a.truncated => match self.ask_tcp(server, &q).await {
-                            Ok(resp) => match parse_answer(&resp, id, name, qtype) {
-                                Ok(a) => return Ok(a),
-                                Err(e) => last = e,
-                            },
-                            Err(e) => last = e,
-                        },
-                        // An answer, or a definite "no such name", is final.
-                        Ok(a) => return Ok(a),
-                        Err(e) => last = e,
-                    },
+                let mut asked = match self.ask_udp(server, &q).await {
+                    Ok(Some(resp)) => parse_answer(&resp, id, name, qtype).map(Some),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                if matches!(&asked, Ok(a) if a.as_ref().map_or(true, |a| a.truncated)) {
+                    asked = match self.ask_tcp(server, &q).await {
+                        Ok(resp) => parse_answer(&resp, id, name, qtype).map(Some),
+                        Err(e) => Err(e),
+                    };
+                }
+                match asked {
+                    // An answer, or a definite "no such name", is final.
+                    Ok(Some(a)) => return Ok(a),
+                    Ok(None) => {}
                     Err(e) => last = e,
                 }
             }
@@ -438,7 +443,9 @@ impl Resolver {
         Err(last)
     }
 
-    async fn ask_udp(&self, server: SocketAddr, q: &[u8]) -> io::Result<Vec<u8>> {
+    /// Ask over UDP. `None` if so many datagrams came that are not the
+    /// answer that somebody must be forging them.
+    async fn ask_udp(&self, server: SocketAddr, q: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let local: SocketAddr = match server {
             SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
             SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
@@ -447,20 +454,23 @@ impl Resolver {
         sock.connect(server)?;
         let (r, _) = sock.send(q.to_vec()).await;
         r?;
-        let deadline = std::time::Instant::now() + self.timeout;
-        loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let buf = Vec::with_capacity(UDP_MAX);
-            let (r, buf) = crate::time::timeout(left, sock.recv(buf))
+        let deadline = crate::time::after(Instant::now(), self.timeout);
+        let mut buf = Vec::with_capacity(UDP_MAX);
+        for _ in 0..MAX_FORGED {
+            buf.clear();
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (r, b) = crate::time::timeout(left, sock.recv(buf))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS query timed out"))?;
-            let n = r?;
-            // Ignore stray datagrams that cannot be this answer; the ID and
-            // question are checked by the parser.
-            if n >= 12 {
-                return Ok(buf);
+            r?;
+            if is_answer(&b, q) {
+                return Ok(Some(b));
             }
+            // Anyone can send us datagrams in the server's name. The real
+            // answer may still come.
+            buf = b;
         }
+        Ok(None)
     }
 
     async fn ask_tcp(&self, server: SocketAddr, q: &[u8]) -> io::Result<Vec<u8>> {
@@ -677,7 +687,7 @@ fn cache_put(id: u64, qtype: u16, name: &str, ttl: Duration, answer: &Answer) {
                 id,
                 qtype,
                 name: name.to_owned(),
-                expires: now + ttl,
+                expires: crate::time::after(now, ttl),
                 answer: answer.clone(),
             },
         );
@@ -744,6 +754,24 @@ fn read_name(m: &[u8], mut at: usize) -> io::Result<(String, usize)> {
             _ => return Err(bad("DNS name uses an unknown label type")),
         }
     }
+}
+
+/// Whether the message `m` answers the query `q`: it has the same ID, and
+/// repeats the question. Some servers leave that out when they refuse.
+fn is_answer(m: &[u8], q: &[u8]) -> bool {
+    let is_response = m.get(2).is_some_and(|flags| flags & 0x80 != 0);
+    let question = q.get(12..);
+    is_response
+        && m.get(..2) == q.get(..2)
+        && match u16_at(m, 4) {
+            Ok(0) => true,
+            // Letters may come back in the other case.
+            Ok(_) => m
+                .get(12..q.len())
+                .zip(question)
+                .is_some_and(|(m, q)| m.eq_ignore_ascii_case(q)),
+            Err(_) => false,
+        }
 }
 
 fn parse_answer(m: &[u8], id: u16, qname: &str, qtype: u16) -> io::Result<Answer> {

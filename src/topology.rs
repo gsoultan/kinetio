@@ -89,21 +89,17 @@ pub fn node_of_cpu(cpu: usize) -> Option<usize> {
         .map(|n| n.id)
 }
 
-/// Parse the kernel's CPU list format, such as `0-3,8,10-11`.
+/// More CPUs than any machine has.
+pub(crate) const MAX_CPUS: usize = 1 << 16;
+
+/// Parse the kernel's CPU list format, such as `0-3,8,10-11`. Of a list of
+/// more than 65536 CPUs, which no machine has, only so many are returned.
 pub fn parse_cpu_list(s: &str) -> Vec<usize> {
     let mut out = Vec::new();
     for part in s.trim().split(',').filter(|p| !p.is_empty()) {
-        match part.split_once('-') {
-            Some((a, b)) => {
-                if let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
-                    out.extend(a..=b);
-                }
-            }
-            None => {
-                if let Ok(c) = part.trim().parse() {
-                    out.push(c);
-                }
-            }
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        if let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+            out.extend((a..=b).take(MAX_CPUS - out.len()));
         }
     }
     out
@@ -118,6 +114,7 @@ mod tests {
         assert_eq!(parse_cpu_list("0-3,8,10-11\n"), vec![0, 1, 2, 3, 8, 10, 11]);
         assert_eq!(parse_cpu_list(""), Vec::<usize>::new());
         assert_eq!(parse_cpu_list("5"), vec![5]);
+        assert_eq!(parse_cpu_list("x,3-1, 2 - 3 ,7"), vec![2, 3, 7]);
     }
 
     #[test]
