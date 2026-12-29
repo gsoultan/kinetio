@@ -1436,10 +1436,13 @@ fn close_now(fd: i32) {
     sys::close(fd);
 }
 
-/// Forget what this core knows about `fd`, which has no operation waiting
+/// Forget what the cores know about `fd`, which has no operation waiting
 /// and now belongs to another core, or to code that does not use kinetio.
+/// That code won't tell when it closes `fd`, and a core that `fd` was on
+/// before this one may still know it. So this counts as closing it.
 #[cfg(unix)]
 pub(crate) fn forget_fd(fd: i32) {
+    epoll::closing(fd);
     crate::runtime::try_with_driver(|d| d.epoll_forget(fd));
 }
 

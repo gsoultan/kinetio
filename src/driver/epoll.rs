@@ -188,8 +188,8 @@ static CLOSED: [AtomicU32; 1 << 16] = [const { AtomicU32::new(0) }; 1 << 16];
 /// Whether any core ever used this backend, so that `CLOSED` matters.
 static IN_USE: AtomicBool = AtomicBool::new(false);
 
-/// `fd` is about to be closed. To be called before that, while the number
-/// cannot belong to anything new yet.
+/// `fd` is about to be closed, or to leave kinetio. To be called before that,
+/// while the number cannot belong to anything new yet.
 #[inline]
 pub(super) fn closing(fd: i32) {
     if IN_USE.load(Relaxed) {

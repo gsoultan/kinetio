@@ -11,7 +11,7 @@ use std::time::Duration;
 use kinetio::io::{PollStream, RingStream};
 use kinetio::net::{TcpListener, TcpStream};
 use kinetio::time::{sleep, timeout};
-use kinetio::{spawn, yield_now, Builder, DriverKind};
+use kinetio::{spawn, yield_now, Builder, DriverKind, Runtime};
 
 // A read that gets less than it has room for has emptied the socket. The
 // drivers count on that. It is only right as long as nothing came along with
@@ -77,19 +77,25 @@ enum When {
 /// is still there.
 type Got = (Vec<u8>, Option<Result<(), std::io::Error>>);
 
+fn runtime(kind: DriverKind) -> Runtime {
+    let builder = Builder::new().driver(kind).buffer_ring(8, 4096);
+    builder.build().unwrap()
+}
+
+/// A connection: the end of a peer without a runtime, and ours.
+async fn connect() -> (std::net::TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_nodelay(true).unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    (client, server)
+}
+
 /// Have `peer` do something to a connection, and read `len` bytes from the
 /// other side, or up to the end if there are not as many.
 fn meet(kind: DriverKind, by: By, when: When, len: usize, peer: Peer) -> Option<Got> {
-    let rt = Builder::new()
-        .driver(kind)
-        .buffer_ring(8, 4096)
-        .build()
-        .unwrap();
     let all = async {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        client.set_nodelay(true).unwrap();
-        let (server, _) = listener.accept().await.unwrap();
+        let (mut client, server) = connect().await;
         // It arrives and is never read. That matters when the client closes.
         server.write_all(b"welcome".to_vec()).await.0.unwrap();
         client.peek(&mut [0]).unwrap();
@@ -134,7 +140,9 @@ fn meet(kind: DriverKind, by: By, when: When, len: usize, peer: Peer) -> Option<
         drop(client);
         (got, end)
     };
-    rt.block_on(timeout(Duration::from_secs(5), all)).ok()
+    runtime(kind)
+        .block_on(timeout(Duration::from_secs(5), all))
+        .ok()
 }
 
 /// Returns the socket unless it closed it.
@@ -376,5 +384,49 @@ fn a_socket_goes_on_working_without_its_poll_stream() {
         };
         let done = rt.block_on(timeout(Duration::from_secs(10), all));
         assert!(done.is_ok(), "{name}: waits for ever");
+    }
+}
+
+/// A socket goes to another core as it is, leaves kinetio there, and is
+/// closed. Its number is given to the next one, which this core must not
+/// take for the one it knew.
+#[test]
+#[cfg(unix)]
+fn a_socket_that_left_on_another_core_is_forgotten_on_all() {
+    use std::os::fd::AsRawFd;
+    for (kind, name) in common::drivers() {
+        runtime(kind).block_on(async {
+            let (mut client, server) = connect().await;
+            let number = server.as_raw_fd();
+            client.write_all(b"hello").unwrap();
+            let (n, _) = server.read(Vec::with_capacity(ROOM)).await;
+            assert_eq!(n.unwrap(), 5);
+            let moved = std::thread::spawn(move || {
+                drop(runtime(kind).block_on(async { std::net::TcpStream::from(server) }));
+            });
+            moved.join().unwrap();
+
+            // Others may be quicker to take the number, so try a few times.
+            let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut all = Vec::new();
+            for _ in 0..20 {
+                let connecting = TcpStream::connect(peer.local_addr().unwrap());
+                let next = timeout(Duration::from_secs(5), connecting).await;
+                let next = next.unwrap_or_else(|_| panic!("{name}: waits for ever"));
+                let next = next.unwrap();
+                let (mut client, _) = peer.accept().unwrap();
+                let found = next.as_raw_fd() == number;
+                let read = spawn(async move { next.read(Vec::with_capacity(ROOM)).await.1 });
+                yield_now().await;
+                client.write_all(b"hello").unwrap();
+                let got = timeout(Duration::from_secs(5), read).await;
+                let got = got.unwrap_or_else(|_| panic!("{name}: waits for ever"));
+                assert_eq!(got.unwrap(), b"hello");
+                all.push(client);
+                if found {
+                    break;
+                }
+            }
+        });
     }
 }
