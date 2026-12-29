@@ -176,7 +176,26 @@ the driver does not see what its caller does next; operations are tried, and
 a `POLL_ADD` registers the fd again, which makes epoll look at it and report
 it if it is ready. So a poll reports how things are, as io_uring's does, and
 no caller has to tell the driver what it did with the fd. `PollStream` does
-tell it about an `EAGAIN`, which saves asking.
+tell it about an `EAGAIN` and about short reads, which saves asking.
+
+A read that gets less than there was room for has emptied a TCP socket, so
+the fd is *Blocked* after that without another attempt: a request costs one
+`recv`, not a second one that fails. That is only true of data. The end of
+the stream, an error, or a byte marked as urgent (where reads stop) may have
+come along, and the edge for them is used up. So the driver keeps what the
+last edge said, and goes on reading after `EPOLLRDHUP`, `EPOLLHUP`,
+`EPOLLERR` or `EPOLLPRI`; kqueue says how many bytes there are, and whether
+the stream has ended. Other sockets are always read until one attempt fails,
+because a short read there is the end of a message, or data that came with a
+file descriptor. An `EAGAIN` is not always true either: if a signal arrives
+while Linux reads from the place of urgent data, it says so whatever is
+behind that. After an edge with `EPOLLPRI` the driver asks epoll once more
+before it believes one.
+
+A core registers an fd once and remembers that, and the system gives the
+number of a closed one to the next. So there is a count for every number of
+how often it was closed or handed out by kinetio, on any core. An entry with
+another count is not used.
 
 The wakeup eventfd sits in the epoll set level-triggered, and parking is a
 single `epoll_pwait2` (falling back to `epoll_pwait`) with the next timer
@@ -376,8 +395,8 @@ frees the block. Starting a pool thread still allocates.
      poll request (or the epoll driver's equivalent). It keeps no buffers,
      so a connection costs only what the library above it holds. After a
      short read it waits for readiness instead of making a `recv` that
-     would fail; this is limited to io_uring, whose poll reports the
-     socket's live state. The `tokio-io` feature implements
+     would fail; on epoll and kqueue only if the driver is sure that the
+     socket is empty. The `tokio-io` feature implements
      `tokio::io::AsyncRead`/`AsyncWrite` and the `hyper` feature
      `hyper::rt::Read`/`Write` plus `compat::HyperExecutor`, so hyper and
      axum run unchanged (`examples/hyper_hello.rs`, `examples/axum_hello.rs`).
@@ -506,9 +525,10 @@ would report it. Out-of-memory aborts as everywhere in Rust.
 * Registered buffers (`FixedBuf`), multishot accept and receive, and
   zero-copy send are io_uring features; elsewhere they fall back to the
   plain operations with the same results.
-* On the epoll backend each fd's registration is cached per core. An fd
-  taken out with `into_raw_fd` and closed elsewhere can leave a stale entry
-  if its number is reused on that core.
+* A multishot receive on io_uring (`io::RingStream`, `TcpStream::recv_stream`)
+  can miss data behind a byte marked as urgent until more arrives, if a
+  signal comes at the moment Linux reads that far. The kernel ends that
+  attempt with `EAGAIN` and does not look again.
 * A task blocked in synchronous code, or in a loop that awaits nothing but
   operations that never wait (`fs::metadata`, core-local `sync` types, timers
   already due), still stalls its core; use `spawn_blocking`, or `yield_now`
