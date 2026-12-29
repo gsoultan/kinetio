@@ -81,6 +81,8 @@ pub const POLLOUT: u32 = 0x004;
 pub const IORING_OP_SENDMSG: u8 = 9;
 pub const IORING_OP_RECVMSG: u8 = 10;
 pub const IORING_OP_OPENAT: u8 = 18;
+/// `sync_file_range` (5.2+).
+pub const IORING_OP_SYNC_FILE_RANGE: u8 = 8;
 /// `fallocate` (5.6+).
 pub const IORING_OP_FALLOCATE: u8 = 17;
 /// `renameat2` and `unlinkat` (5.11+).

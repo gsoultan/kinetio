@@ -538,6 +538,10 @@ impl Driver {
                     IORING_OP_MKDIRAT => sys::raw_mkdirat(fd, s.addr as *const u8, s.len),
                     #[cfg(target_os = "linux")]
                     IORING_OP_FALLOCATE => sys::raw_fallocate(fd, s.len, s.off, s.addr),
+                    #[cfg(target_os = "linux")]
+                    IORING_OP_SYNC_FILE_RANGE => {
+                        sys::raw_sync_file_range(fd, s.off, u64::from(s.len), s.op_flags)
+                    }
                     IORING_OP_ACCEPT => sys::raw_accept4(
                         fd,
                         s.addr as *mut u8,

@@ -386,6 +386,36 @@ impl File {
         }
     }
 
+    /// Have the system start to write the `len` bytes at `pos` to the disk,
+    /// and do not wait for that. A large file that is written like this as it
+    /// grows leaves little to do for the [`sync_data`](Self::sync_data) in the
+    /// end, which is still needed: only that makes the data safe.
+    ///
+    /// This is advice. It does nothing on systems other than Linux.
+    pub async fn start_sync(&self, pos: u64, len: u32) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            // To the system, zero is everything up to the end.
+            if len == 0 {
+                return Ok(());
+            }
+            let fd = self.fd;
+            let op = Op::submit((), |_, _| {
+                let mut sqe = io_uring_sqe::new(IORING_OP_SYNC_FILE_RANGE, fd);
+                sqe.off = pos;
+                sqe.len = len;
+                sqe.op_flags = sys::SYNC_FILE_RANGE_WRITE;
+                sqe
+            });
+            op.await.0.result().map(|_| ())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pos, len);
+            Ok(())
+        }
+    }
+
     async fn fsync(&self, flags: u32) -> io::Result<()> {
         let fd = self.fd;
         let op = Op::submit((), |_, _| {
