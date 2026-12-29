@@ -568,7 +568,10 @@ fn a_waker_that_panics_harms_nobody_else() {
                 let mut job =
                     kinetio::spawn_blocking(|| std::thread::sleep(Duration::from_millis(5)));
                 poll_broken(&broken, std::pin::Pin::new(&mut job));
-                sleep(Duration::from_millis(20)).await;
+                let end = std::time::Instant::now() + Duration::from_secs(10);
+                while broken.0.load(Ordering::SeqCst) < 5 && std::time::Instant::now() < end {
+                    sleep(Duration::from_millis(1)).await;
+                }
                 job.await;
                 assert_eq!(broken.0.load(Ordering::SeqCst), 5, "{name}");
             });
