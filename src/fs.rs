@@ -17,11 +17,15 @@
 //! To replace a file so that a crash leaves the old one or the new one, never
 //! a part: write a temporary file on the same file system, `sync_data` it,
 //! [`rename`] it into place, then [`sync_dir`] the directory.
+//!
+//! To learn that a file changed, wait on a [`Watcher`] instead of looking at
+//! it from time to time.
 
 #[cfg(unix)]
 mod cpath;
 mod dir;
 mod path;
+mod watch;
 
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
@@ -43,6 +47,7 @@ use crate::BufResult;
 use cpath::CPath;
 pub use dir::{read_dir, DirEntry, ReadDir};
 pub use path::{create_dir, remove_dir, remove_file, rename, sync_dir};
+pub use watch::{Change, Changes, WatchId, Watcher};
 
 /// An open file. Closed through the ring when dropped.
 #[derive(Debug)]

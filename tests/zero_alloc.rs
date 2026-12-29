@@ -416,3 +416,37 @@ fn replacing_a_file_does_not_allocate() {
     assert_eq!(n, 0, "replacing a file allocated {n} times");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Waiting for a file to change, over and over.
+#[cfg(target_os = "linux")]
+#[test]
+fn watching_a_file_does_not_allocate() {
+    use kinetio::fs::{Changes, Watcher};
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("kinetio-alloc-watch-{}", std::process::id()));
+    let mut file = std::fs::File::create(&path).unwrap();
+    let rt = Runtime::new().unwrap();
+    let watcher = Cell::new(rt.block_on(async {
+        let mut w = Watcher::new().unwrap();
+        w.add(&path, Changes::MODIFIED).unwrap();
+        Some(w)
+    }));
+    let file = std::cell::RefCell::new(&mut file);
+    let n = measure(&rt, || async {
+        let mut w = watcher.take().unwrap();
+        for _ in 0..100 {
+            // The wait first, so that it goes through the driver.
+            let wait = async { w.next().await.unwrap().what() };
+            let write = async {
+                kinetio::yield_now().await;
+                file.borrow_mut().write_all(b"x").unwrap();
+            };
+            let (what, ()) = kinetio::future::join(wait, write).await;
+            assert_eq!(what, Changes::MODIFIED);
+        }
+        watcher.set(Some(w));
+    });
+    assert_eq!(n, 0, "100 changes allocated {n} times");
+    rt.block_on(async { drop(watcher.take()) });
+    let _ = std::fs::remove_file(path);
+}
