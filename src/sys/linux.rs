@@ -200,7 +200,12 @@ unsafe fn raw6(n: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, 
             nr::FCNTL if a2 == F_GETFL => O_NONBLOCK as isize,
             nr::EVENTFD2 => eventfd(a1 as u32, i2 | EFD_NONBLOCK as i32) as isize,
             nr::EPOLL_CREATE1 => epoll_create1(i1) as isize,
-            nr::EPOLL_CTL => epoll_ctl(i1, i2, i3, p4.cast()) as isize,
+            nr::EPOLL_CTL => {
+                // Miri knows no urgent data.
+                let mut event = *p4.cast::<epoll_event>();
+                event.events &= !EPOLLPRI;
+                epoll_ctl(i1, i2, i3, &mut event) as isize
+            }
             nr::EPOLL_PWAIT => epoll_wait(i1, p2.cast(), i3, i4) as isize,
             nr::SOCKET => socket(i1, i2 | SOCK_NONBLOCK as i32, i3) as isize,
             nr::SOCKETPAIR => socketpair(i1, i2 | SOCK_NONBLOCK as i32, i3, p4.cast()) as isize,
@@ -211,6 +216,8 @@ unsafe fn raw6(n: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, 
             nr::GETSOCKNAME => getsockname(i1, p2, p3.cast()) as isize,
             nr::GETPEERNAME => getpeername(i1, p2, p3.cast()) as isize,
             nr::SETSOCKOPT => setsockopt(i1, i2, i3, p4, a5 as u32) as isize,
+            // It does not say what a socket is either.
+            nr::GETSOCKOPT if (a2, a3) == (SOL_SOCKET, SO_PROTOCOL) => return -(ENOSYS as isize),
             nr::GETSOCKOPT => getsockopt(i1, i2, i3, p4, a5 as *mut u32) as isize,
             nr::SHUTDOWN => shutdown(i1, i2) as isize,
             nr::RECVFROM if a5 == 0 => recv(i1, p2, a3, i4),
@@ -609,6 +616,7 @@ pub const SOL_SOCKET: usize = 1;
 pub const SO_REUSEADDR: usize = 2;
 const SO_SNDTIMEO: usize = 21;
 pub const SO_ERROR: usize = 4;
+pub const SO_PROTOCOL: usize = 38;
 pub const SO_REUSEPORT: usize = 15;
 pub const SO_BROADCAST: usize = 6;
 pub const SOL_UDP: usize = 17;
@@ -1071,6 +1079,11 @@ pub fn getsockopt_int(fd: i32, level: usize, name: usize) -> io::Result<i32> {
     Ok(value)
 }
 
+/// Whether `fd` is a plain TCP socket (and not a multipath one, say).
+pub fn is_tcp(fd: i32) -> bool {
+    matches!(getsockopt_int(fd, SOL_SOCKET, SO_PROTOCOL), Ok(p) if p == IPPROTO_TCP as i32)
+}
+
 pub fn bind(fd: i32, addr: &std::net::SocketAddr) -> io::Result<()> {
     let (buf, len) = SockAddrBuf::from_std(addr);
     // SAFETY: `buf` is a live encoded address and `len` its length.
@@ -1215,6 +1228,8 @@ pub fn set_nonblocking(fd: i32) -> io::Result<()> {
 /// Raw result of a syscall: the value, or `-errno`.
 #[inline(always)]
 pub unsafe fn raw_recv(fd: i32, buf: *mut u8, len: usize, flags: u32) -> isize {
+    #[cfg(test)]
+    super::RECEIVES.with(|n| n.set(n.get() + 1));
     // SAFETY: the caller upholds this function's safety contract.
     unsafe {
         raw6(
@@ -1478,6 +1493,7 @@ pub unsafe fn raw_connect(fd: i32, addr: *const u8, len: u32) -> isize {
 }
 
 pub const EPOLLIN: u32 = 0x001;
+pub const EPOLLPRI: u32 = 0x002;
 pub const EPOLLOUT: u32 = 0x004;
 pub const EPOLLERR: u32 = 0x008;
 pub const EPOLLHUP: u32 = 0x010;

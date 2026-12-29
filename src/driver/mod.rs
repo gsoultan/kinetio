@@ -686,12 +686,17 @@ impl Driver {
         }
     }
 
-    /// Whether `IORING_OP_POLL_ADD` finds out about a descriptor without a
-    /// call for just that. epoll and kqueue have to be asked if the driver
-    /// does not know how things are.
+    /// A read from `fd` that did not go through the driver got `n` bytes and
+    /// had room for `room`. Whether it is better to wait for more before the
+    /// next one than to try it, which would most likely fail.
     #[inline]
-    pub(crate) fn level_poll(&self) -> bool {
-        !matches!(self.backend, Backend::Epoll(_))
+    pub(crate) fn emptied(&mut self, fd: i32, n: usize, room: usize) -> bool {
+        match &mut self.backend {
+            // To wait takes a call too, unless the driver is sure.
+            Backend::Epoll(ep) => ep.emptied(fd, n, room),
+            // The request to wait finds what is there already.
+            _ => 0 < n && n < room,
+        }
     }
 
     /// Tell the driver that an operation on `fd` has just failed because it

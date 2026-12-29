@@ -5,7 +5,8 @@
 //! fd, to be retried when epoll reports the fd ready. Every fd is registered
 //! once, edge-triggered for both directions, so steady-state I/O costs the
 //! syscall itself plus one `epoll_wait` per batch of ready fds, and no
-//! `epoll_ctl` calls.
+//! `epoll_ctl` calls. A read that does not fill its buffer has emptied a TCP
+//! socket, so the next one waits at once, without an attempt that fails.
 //!
 //! Like the io_uring backend this allocates nothing per operation: waiters
 //! are intrusive lists threaded through the driver's slot slab, and the fd
@@ -26,15 +27,21 @@ use std::time::Duration;
 enum Ready {
     /// The core's wakeup notifier fired.
     Wake,
-    /// `fd` may be readable and/or writable now.
-    Fd { fd: i32, read: bool, write: bool },
+    /// `fd` may be readable and/or writable now. If it is readable, `unread`
+    /// says what reads will find; see [`FdEntry::unread`].
+    Fd {
+        fd: i32,
+        read: bool,
+        write: bool,
+        unread: u32,
+    },
 }
 
 /// epoll: one edge-triggered registration per fd for both directions, and
 /// the eventfd in the set, level-triggered, for wakeups.
 #[cfg(target_os = "linux")]
 mod os {
-    use super::Ready;
+    use super::{Ready, NO_END};
     use crate::sys;
     use std::io;
     use std::time::Duration;
@@ -64,7 +71,7 @@ mod os {
     /// Watch `fd` in both directions, edge-triggered. An event follows for
     /// what is ready already, also when this is done again.
     pub(super) fn register(epfd: i32, fd: i32, again: bool) -> io::Result<()> {
-        let ev = sys::EPOLLIN | sys::EPOLLOUT | sys::EPOLLRDHUP | sys::EPOLLET;
+        let ev = sys::EPOLLIN | sys::EPOLLPRI | sys::EPOLLOUT | sys::EPOLLRDHUP | sys::EPOLLET;
         let (likely, other, mistaken) = if again {
             (sys::EPOLL_CTL_MOD, sys::EPOLL_CTL_ADD, sys::ENOENT)
         } else {
@@ -93,10 +100,14 @@ mod os {
             unsafe { sys::raw_read(fd, &mut buf as *mut u64 as *mut u8, 8) };
             return Ready::Wake;
         }
+        let ended = events & (sys::EPOLLHUP | sys::EPOLLERR | sys::EPOLLRDHUP) != 0;
+        // Reads stop before urgent data, and again before what comes after.
+        let urgent = events & sys::EPOLLPRI != 0;
         Ready::Fd {
             fd,
-            read: events & (sys::EPOLLIN | sys::EPOLLHUP | sys::EPOLLERR | sys::EPOLLRDHUP) != 0,
+            read: events & sys::EPOLLIN != 0 || ended,
             write: events & (sys::EPOLLOUT | sys::EPOLLHUP | sys::EPOLLERR) != 0,
+            unread: if ended || urgent { NO_END } else { 0 },
         }
     }
 }
@@ -106,7 +117,7 @@ mod os {
 /// `EVFILT_USER` wakeup event, so it belongs to the runtime, not to us.
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 mod os {
-    use super::Ready;
+    use super::{Ready, NO_END};
     use crate::sys::{self, kevent};
     use std::io;
     use std::time::Duration;
@@ -154,22 +165,32 @@ mod os {
     }
 
     pub(super) fn decode(ev: &Event, _kq: i32) -> Ready {
+        let error = ev.flags & sys::EV_ERROR != 0;
         match ev.filter {
             sys::EVFILT_READ => Ready::Fd {
                 fd: ev.ident as i32,
                 read: true,
-                write: ev.flags & sys::EV_ERROR != 0,
+                write: error,
+                // For a socket, `data` is how many bytes there are.
+                unread: match u32::try_from(ev.data) {
+                    Ok(n) if ev.flags & sys::EV_EOF == 0 && !error => n,
+                    _ => NO_END,
+                },
             },
             sys::EVFILT_WRITE => Ready::Fd {
                 fd: ev.ident as i32,
-                read: ev.flags & sys::EV_ERROR != 0,
+                read: error,
                 write: true,
+                unread: NO_END,
             },
             // EVFILT_USER: a wakeup. `EV_CLEAR` already re-armed it.
             _ => Ready::Wake,
         }
     }
 }
+
+/// An [`FdEntry::unread`] that reads do not bring down.
+const NO_END: u32 = u32::MAX;
 
 const EVENTS: usize = 256;
 /// When tasks keep the core busy, look for I/O every this many ticks.
@@ -228,11 +249,27 @@ enum Readiness {
     Unknown,
 }
 
+/// What a descriptor is, as far as it matters here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Nobody has asked yet.
+    Unasked,
+    Tcp,
+    Other,
+}
+
 #[derive(Clone, Copy)]
 struct FdEntry {
     state: FdState,
+    kind: Kind,
     read: Readiness,
     write: Readiness,
+    /// What the last event has said about reads, less what they have taken
+    /// since: a number of bytes from kqueue, none from epoll, which does not
+    /// count them, or `NO_END` if there is more to find than data. That is
+    /// the end of the stream, an error, or a byte marked as urgent. A read
+    /// that gets data does not show that there is one of these behind it.
+    unread: u32,
     /// `times_closed` when `state` was set. If the count has moved on since,
     /// the number may belong to something else now.
     closed: u32,
@@ -244,8 +281,10 @@ struct FdEntry {
 
 const EMPTY: FdEntry = FdEntry {
     state: FdState::Unknown,
+    kind: Kind::Unasked,
     read: Readiness::Unknown,
     write: Readiness::Unknown,
+    unread: 0,
     closed: 0,
     read_head: NONE,
     read_tail: NONE,
@@ -317,6 +356,7 @@ impl Epoll {
         if e.closed != closed {
             e.closed = closed;
             e.state = FdState::Unknown;
+            e.kind = Kind::Unasked;
         }
         match e.state {
             FdState::Registered => true,
@@ -328,6 +368,7 @@ impl Epoll {
                 let r = os::register(epfd, fd, false);
                 e.read = Readiness::Unknown;
                 e.write = Readiness::Unknown;
+                e.unread = 0;
                 e.state = if r.is_ok() {
                     FdState::Registered
                 } else {
@@ -385,6 +426,68 @@ impl Epoll {
         asked
     }
 
+    /// An operation on `fd` would have blocked, so the next one waits for an
+    /// event first.
+    fn blocked(&mut self, fd: i32, write: bool) {
+        // Linux also says so if a signal arrives while it reads from the
+        // place of urgent data, whatever is behind that. There was an event
+        // for it already, so have another one if it is ready after all. That
+        // tells anew how things are, so do this once per event.
+        let doubtful = match self.entry(fd) {
+            Some(e) if !write && e.unread == NO_END => {
+                e.unread = 0;
+                true
+            }
+            _ => false,
+        };
+        if !doubtful || !self.ask(fd, write) {
+            self.set_readiness(fd, write, Readiness::Blocked);
+        }
+    }
+
+    /// What `fd` is. Asks the system once.
+    #[inline]
+    fn kind(&mut self, fd: i32) -> Kind {
+        let Some(e) = self.entry(fd) else {
+            return Kind::Other;
+        };
+        if e.kind == Kind::Unasked {
+            e.kind = match sys::is_tcp(fd) {
+                true => Kind::Tcp,
+                false => Kind::Other,
+            };
+        }
+        e.kind
+    }
+
+    /// A read from `fd` got `n` bytes and had room for `room`. True if that
+    /// has emptied it for sure, so that whoever wants more can wait.
+    ///
+    /// TCP hands out all it has, so a read that is not filled has taken
+    /// everything. An event follows for whatever comes later. What has come
+    /// already, together with the data or behind it, was in the last event
+    /// (see `unread`) or is in one that is still on its way. Other sockets
+    /// keep to the borders between messages, or stop where descriptors were
+    /// passed along, so there a short read proves nothing.
+    #[inline]
+    pub(crate) fn emptied(&mut self, fd: i32, n: usize, room: usize) -> bool {
+        let Some(e) = usize::try_from(fd).ok().and_then(|i| self.fds.get_mut(i)) else {
+            return false;
+        };
+        if e.unread != NO_END {
+            e.unread = e.unread.saturating_sub(n.min(NO_END as usize) as u32);
+        }
+        let emptied = 0 < n
+            && n < room
+            && e.unread == 0
+            && e.state == FdState::Registered
+            && self.kind(fd) == Kind::Tcp;
+        if emptied {
+            self.set_readiness(fd, false, Readiness::Blocked);
+        }
+        emptied
+    }
+
     /// Somebody has just tried an operation on `fd` without the driver, and
     /// it would have blocked.
     #[inline]
@@ -392,7 +495,7 @@ impl Epoll {
         // If this is the first the system hears of `fd`, it tells what has
         // changed since that attempt.
         if self.ensure(fd) {
-            self.set_readiness(fd, write, Readiness::Blocked);
+            self.blocked(fd, write);
         }
     }
 }
@@ -491,7 +594,9 @@ impl Driver {
                 }
                 let res = self.epoll_attempt(idx);
                 if res == -sys::EAGAIN && pollable {
-                    self.ep_set(fd, write, Readiness::Blocked);
+                    if let Some(ep) = self.ep() {
+                        ep.blocked(fd, write);
+                    }
                     self.epoll_enqueue(idx);
                 } else {
                     self.epoll_complete(idx, res);
@@ -504,6 +609,7 @@ impl Driver {
     fn epoll_attempt(&mut self, idx: u32) -> i32 {
         let s = self.slot(idx).sqe;
         let fd = s.fd;
+        let mut room = s.len;
         loop {
             // SAFETY: the SQE was built by an `Op`/`MultiOp` whose owned data
             // (or the slot's scratch, or the pool buffer picked below) keeps
@@ -519,9 +625,10 @@ impl Driver {
                         let Some(pool) = self.pool.clone() else {
                             return -sys::EINVAL;
                         };
-                        let Some((bid, off, room)) = pool.fill_target() else {
+                        let Some((bid, off, left)) = pool.fill_target() else {
                             return -sys::ENOBUFS;
                         };
+                        room = left;
                         let r = sys::raw_recv(
                             fd,
                             pool.ptr(bid).add(off as usize),
@@ -658,12 +765,25 @@ impl Driver {
             if r == -(sys::EINTR as isize) {
                 continue;
             }
-            if s.opcode == IORING_OP_ACCEPT && r >= 0 {
-                let closed = times_closed(r as i32).load(Acquire);
-                if let Some(e) = self.ep_entry(r as i32) {
-                    e.closed = closed;
-                    e.state = FdState::NonBlocking;
+            match s.opcode {
+                IORING_OP_RECV | IORING_OP_READ | IORING_OP_READ_FIXED if r > 0 => {
+                    if let Some(ep) = self.ep() {
+                        ep.emptied(fd, r as usize, room as usize);
+                    }
                 }
+                IORING_OP_ACCEPT if r >= 0 => {
+                    let closed = times_closed(r as i32).load(Acquire);
+                    if let Some(ep) = self.ep() {
+                        // It is what the listener is.
+                        let kind = ep.kind(fd);
+                        if let Some(e) = ep.entry(r as i32) {
+                            e.closed = closed;
+                            e.state = FdState::NonBlocking;
+                            e.kind = kind;
+                        }
+                    }
+                }
+                _ => {}
             }
             return r as i32;
         }
@@ -830,7 +950,9 @@ impl Driver {
             }
             let res = self.epoll_attempt(head);
             if res == -sys::EAGAIN {
-                self.ep_set(fd, write, Readiness::Blocked);
+                if let Some(ep) = self.ep() {
+                    ep.blocked(fd, write);
+                }
                 return;
             }
             let next = self.slot(head).next_waiter;
@@ -871,14 +993,24 @@ impl Driver {
                 let Some(ev) = ep.events.get(i) else {
                     break;
                 };
-                let Ready::Fd { fd, read, write } = os::decode(ev, ep.eventfd) else {
+                let Ready::Fd {
+                    fd,
+                    read,
+                    write,
+                    unread,
+                } = os::decode(ev, ep.eventfd)
+                else {
                     continue;
                 };
-                if ep.get(fd).map_or(true, |e| e.state != FdState::Registered) {
+                let Some(e) = usize::try_from(fd).ok().and_then(|i| ep.fds.get_mut(i)) else {
+                    continue;
+                };
+                if e.state != FdState::Registered {
                     continue;
                 }
                 if read {
-                    self.ep_set(fd, false, Readiness::News);
+                    e.read = Readiness::News;
+                    e.unread = unread;
                     self.epoll_retry(fd, false);
                 }
                 if write {
@@ -897,11 +1029,15 @@ impl Driver {
 
 #[cfg(test)]
 mod tests {
+    use super::{closing, Epoll, Kind};
     use crate::driver::Op;
+    use crate::io::{PollStream, RingStream};
     use crate::net::{TcpListener, TcpStream};
     use crate::sys::{self, uring::*};
     use crate::time::timeout;
-    use crate::{Builder, DriverKind};
+    use crate::{spawn, Builder, DriverKind};
+    use std::cell::Cell;
+    use std::io;
     use std::os::fd::AsRawFd;
     use std::time::Duration;
 
@@ -958,5 +1094,99 @@ mod tests {
             b.write_all(b"again".to_vec()).await.0.unwrap();
             assert!(ready(&a, POLLIN).await);
         });
+    }
+
+    /// The system gives the number of a closed socket to the next one,
+    /// which may be of another kind.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not say what a socket is")]
+    fn a_number_used_again_is_looked_at_again() {
+        let notifier = sys::notifier().unwrap();
+        let mut ep = Epoll::new(notifier).unwrap();
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (unix, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        for (fd, kind) in [
+            (tcp.as_raw_fd(), Kind::Tcp),
+            (unix.as_raw_fd(), Kind::Other),
+        ] {
+            assert!(ep.ensure(fd));
+            assert!(ep.kind(fd) == kind);
+            closing(fd);
+            assert!(ep.ensure(fd));
+            assert!(ep.get(fd).unwrap().kind == Kind::Unasked);
+        }
+        drop(ep);
+        sys::close(notifier);
+    }
+
+    /// Send back what comes from `s`, reading it in one of three ways.
+    async fn echo(s: TcpStream, by: &str) -> io::Result<()> {
+        let mut buf = vec![0; 100];
+        match by {
+            "TcpStream" => loop {
+                buf.clear();
+                let (n, b) = s.read(buf).await;
+                if n? == 0 {
+                    return Ok(());
+                }
+                let (r, b) = s.write_all(b).await;
+                r?;
+                buf = b;
+            },
+            "PollStream" => {
+                let mut s = PollStream::new(s);
+                loop {
+                    let n = s.read(&mut buf).await?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    s.write_all(&buf[..n]).await?;
+                }
+            }
+            _ => {
+                let mut s = RingStream::new(s)?;
+                loop {
+                    let n = s.read(&mut buf).await?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    s.write_all(&buf[..n]).await?;
+                }
+            }
+        }
+    }
+
+    /// Whoever got less than there was room for need not ask whether there
+    /// is more before waiting for it.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not say what a socket is")]
+    fn a_message_takes_one_receive() {
+        const MESSAGES: usize = 100;
+        for by in ["TcpStream", "PollStream", "RingStream"] {
+            let rt = Builder::new()
+                .driver(HERE)
+                .buffer_ring(4, 4096)
+                .build()
+                .unwrap();
+            let calls = rt.block_on(async {
+                let (a, b) = pair().await;
+                let server = spawn(async move { echo(b, by).await.unwrap() });
+                let mut buf = Vec::with_capacity(100);
+                let before = sys::RECEIVES.with(Cell::get);
+                for _ in 0..MESSAGES {
+                    a.write_all(b"hello".to_vec()).await.0.unwrap();
+                    buf.clear();
+                    let (n, b) = a.read(buf).await;
+                    assert_eq!(n.unwrap(), 5);
+                    buf = b;
+                }
+                let calls = sys::RECEIVES.with(Cell::get) - before;
+                drop(a);
+                server.await.unwrap();
+                calls
+            });
+            // One here and one there, and a few until both have settled.
+            assert!(calls < 2 * MESSAGES + 10, "{by}: {calls} calls");
+        }
     }
 }

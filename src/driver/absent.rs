@@ -84,6 +84,10 @@ pub(crate) mod epoll {
         pub(crate) fn would_block(&mut self, _fd: i32, _write: bool) {
             match *self {}
         }
+
+        pub(crate) fn emptied(&mut self, _fd: i32, _n: usize, _room: usize) -> bool {
+            match *self {}
+        }
     }
 
     impl Driver {
