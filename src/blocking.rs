@@ -60,7 +60,7 @@ struct Block<F, T> {
 /// A queued call. Every one is run, exactly once.
 struct Job {
     block: NonNull<()>,
-    run: unsafe fn(NonNull<()>),
+    run: unsafe fn(NonNull<()>, bool),
 }
 
 // SAFETY: `spawn_blocking` requires the closure and its result to be `Send`, and the block is
@@ -68,10 +68,12 @@ struct Job {
 unsafe impl Send for Job {}
 
 impl Job {
-    fn run(self) {
+    /// `pooled` says that this is a thread of the pool, which then counts as
+    /// free again.
+    fn run(self, pooled: bool) {
         // SAFETY: `run` was paired with this block by `spawn_blocking`, and `self` is consumed,
         // so it runs once.
-        unsafe { (self.run)(self.block) }
+        unsafe { (self.run)(self.block, pooled) }
     }
 }
 
@@ -80,7 +82,7 @@ impl Job {
 /// # Safety
 /// `block` must be a `Block<F, T>` made by `spawn_blocking`, and this must
 /// be called once for it.
-unsafe fn run<F, T>(block: NonNull<()>)
+unsafe fn run<F, T>(block: NonNull<()>, pooled: bool)
 where
     F: FnOnce() -> T,
 {
@@ -95,6 +97,11 @@ where
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
             *(*shared).result.get() = Some(r);
         }
+        // Before anybody can know the result: whoever gets it may make the
+        // next call at once, and that needs no other thread.
+        if pooled {
+            free_again();
+        }
         let waker = if state.fetch_or(FINISHING, AcqRel) & WAKER != 0 {
             (*(*shared).waker.get()).take()
         } else {
@@ -105,6 +112,11 @@ where
     // From here on the block may already be freed, unless the handle went
     // away first and left that to us.
     if state & HANDLE_GONE != 0 {
+        // The result's destructor may take its time, or even wait for
+        // another call.
+        if pooled {
+            busy_again();
+        }
         // SAFETY: both sides are done with the block, so it is ours alone. The result is moved
         // out first, so that dropping it cannot leave the block half freed.
         let result = unsafe {
@@ -117,6 +129,9 @@ where
         // Nobody is left to see a panic in the result's destructor; it must
         // not take the pool thread down.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(result)));
+        if pooled {
+            free_again();
+        }
     }
     if let Some(w) = waker {
         // A waker that panics must not take the pool thread down.
@@ -127,7 +142,9 @@ where
 struct State {
     queue: VecDeque<Job>,
     threads: usize,
-    idle: usize,
+    /// Threads that are free: they wait for a call, or are about to look for
+    /// one.
+    free: usize,
 }
 
 struct Pool {
@@ -141,7 +158,7 @@ fn pool() -> &'static Pool {
         state: Mutex::new(State {
             queue: VecDeque::with_capacity(64),
             threads: 0,
-            idle: 0,
+            free: 0,
         }),
         cond: Condvar::new(),
     })
@@ -171,25 +188,60 @@ fn worker() {
     }
     let pool = pool();
     let mut st = lock(pool);
+    st.free += 1;
     loop {
         if let Some(job) = st.queue.pop_front() {
+            st.free -= 1;
             drop(st);
-            job.run();
+            job.run(true);
             st = lock(pool);
             continue;
         }
-        st.idle += 1;
         let (guard, timeout) = pool
             .cond
             .wait_timeout(st, KEEP_ALIVE)
             .unwrap_or_else(PoisonError::into_inner);
         st = guard;
-        st.idle -= 1;
         if timeout.timed_out() && st.queue.is_empty() {
+            st.free -= 1;
             st.threads -= 1;
             return;
         }
     }
+}
+
+/// This thread of the pool will look for the next call right away.
+fn free_again() {
+    lock(pool()).free += 1;
+}
+
+/// This thread of the pool is not free after all. A call that counts on it
+/// gets another one.
+#[cold]
+fn busy_again() {
+    let mut st = lock(pool());
+    st.free -= 1;
+    staff(st);
+}
+
+/// See to it that there is a thread for every call in the queue, as far as
+/// the limit allows. At most one is missing. Returns false if there is none
+/// at all, and none can be started.
+fn staff(mut st: MutexGuard<'_, State>) -> bool {
+    if st.free >= st.queue.len() || st.threads >= MAX_THREADS {
+        return true;
+    }
+    st.threads += 1;
+    drop(st);
+    let started = std::thread::Builder::new()
+        .name("kinetio-blocking".into())
+        .spawn(worker);
+    if started.is_ok() {
+        return true;
+    }
+    let mut st = lock(pool());
+    st.threads -= 1;
+    st.threads > 0
 }
 
 /// Run `f` on the blocking pool and await its result.
@@ -231,27 +283,15 @@ where
     let pool = pool();
     let mut st = lock(pool);
     st.queue.push_back(job);
-    if st.idle >= st.queue.len() {
+    if st.free >= st.queue.len() {
         drop(st);
         pool.cond.notify_one();
-    } else if st.threads < MAX_THREADS {
-        st.threads += 1;
-        drop(st);
-        let spawned = std::thread::Builder::new()
-            .name("kinetio-blocking".into())
-            .spawn(worker);
-        if spawned.is_err() {
-            let mut st = lock(pool);
-            st.threads -= 1;
-            if st.threads == 0 {
-                // No thread could be started and none is running: nobody
-                // would ever take the job, so run it right here instead.
-                let job = st.queue.pop_back();
-                drop(st);
-                if let Some(job) = job {
-                    job.run();
-                }
-            }
+    } else if !staff(st) {
+        // Nobody would ever take the job, so run it right here instead, with
+        // those of others who failed at the same time.
+        let next = || lock(pool).queue.pop_front();
+        while let Some(job) = next() {
+            job.run(false);
         }
     }
     handle
