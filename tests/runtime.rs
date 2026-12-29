@@ -324,6 +324,19 @@ fn fixed_buffers_echo() {
     });
 }
 
+/// Blocking work must not share the CPU of the core it was handed over by.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn blocking_threads_are_not_pinned() {
+    let cpus = || std::thread::available_parallelism().unwrap().get();
+    let all = cpus();
+    let seen = Builder::new()
+        .workers(1)
+        .run(|_| async move { (cpus(), kinetio::spawn_blocking(cpus).await) })
+        .unwrap();
+    assert_eq!(seen, [(1, all)]);
+}
+
 #[test]
 fn multi_core_run_and_spawn_on() {
     let n = 4;

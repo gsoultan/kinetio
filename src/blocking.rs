@@ -151,7 +151,21 @@ fn lock(pool: &Pool) -> MutexGuard<'_, State> {
     pool.state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The CPUs this process may use, noted before a core is first pinned.
+static CPUS: OnceLock<Vec<usize>> = OnceLock::new();
+
+/// Keep pool threads off the CPU of the core that starts them. A thread
+/// inherits the CPUs it may run on from the one that starts it, so without
+/// this, all the work handed to the pool by one core would share that
+/// core's CPU, and take it from the core. Called before cores are pinned.
+pub(crate) fn stay_unpinned() {
+    CPUS.get_or_init(crate::sys::allowed_cpus);
+}
+
 fn worker() {
+    if let Some(cpus) = CPUS.get() {
+        let _ = crate::sys::run_on(cpus);
+    }
     let pool = pool();
     let mut st = lock(pool);
     loop {
