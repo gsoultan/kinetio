@@ -298,6 +298,16 @@ frees the block. Starting a pool thread still allocates.
      on the blocking pool, with a 64 KiB buffer that moves there and back,
      and lends each entry's name out of it. A listing whose read was
      dropped fails from then on instead of looking complete.
+   * File changes. Done on Linux: `fs::Watcher` waits on an `inotify`
+     descriptor with `IORING_OP_POLL_ADD` (or epoll), as `signal::Signals`
+     does on its `signalfd`, then reads up to 4 KiB of changes into a buffer
+     it keeps and lends the names out of it. It lets other tasks run after
+     each batch, so files that never stop changing cannot keep the core.
+     A dropped wait stays with the watcher, so no change is lost. macOS and
+     the BSDs only report changes to files that are held open (kqueue's
+     `EVFILT_VNODE`) and do not name what changed in a directory, and Windows
+     has another model again, so there `Watcher::new` is `Unsupported` and
+     callers look at files from time to time.
    * Files on sockets. Done: `TcpStream::send_file` runs `sendfile` on the
      blocking pool, because it may wait for the disk (io_uring's `splice`
      needs a pipe per connection and always takes a kernel worker too). The
