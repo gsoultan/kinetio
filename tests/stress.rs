@@ -6,7 +6,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -428,6 +428,97 @@ fn mpsc_values_are_never_lost_or_duplicated() {
             assert_eq!(out[0], 9_000, "round {round} (capacity {cap}): values lost");
         }
         assert_eq!(live.load(SeqCst), 0, "round {round}: values leaked");
+    }
+    dog.store(true, SeqCst);
+}
+
+/// Two threads wake the same task, each for something of its own. The second
+/// wake-up often finds that the first is still on its way, and leaves it at
+/// that. The task must see what both of them did all the same.
+#[test]
+fn two_wake_ups_at_once_are_not_one_too_few() {
+    const OVER: usize = usize::MAX;
+
+    #[derive(Default)]
+    struct Round {
+        /// Counts up from 1. The threads wait for it, and the task ends it.
+        current: OwnLine<AtomicUsize>,
+        /// The last round in which each thread was done.
+        done: [OwnLine<AtomicUsize>; 2],
+        /// Lines that everybody writes to. A CPU has to get them back from
+        /// another one first, and that keeps its next stores waiting too,
+        /// while its loads go ahead.
+        noise: [OwnLine<AtomicUsize>; 8],
+        waker: Mutex<Option<Waker>>,
+    }
+
+    impl Round {
+        fn write_noise(&self, value: usize) {
+            for line in &self.noise {
+                line.0.store(value, Relaxed);
+            }
+        }
+
+        /// Wait for `round` to start. Returns false if there is none.
+        fn wait(&self, round: usize) -> bool {
+            for spins in 1.. {
+                let current = self.current.0.load(Acquire);
+                if current >= round {
+                    return current != OVER;
+                }
+                match spins % 1_000 {
+                    0 => std::thread::yield_now(),
+                    _ => std::hint::spin_loop(),
+                }
+            }
+            false
+        }
+    }
+
+    let dog = watchdog("two_wake_ups_at_once_are_not_one_too_few", 60);
+    let shared: Arc<Round> = Arc::default();
+    let threads: Vec<_> = (0..2)
+        .map(|me| {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let mut rng = Rng::new(me as u64 + 1);
+                let mut waker = None;
+                for round in 1.. {
+                    if !shared.wait(round) {
+                        return;
+                    }
+                    let waker: &Waker =
+                        waker.get_or_insert_with(|| shared.waker.lock().unwrap().clone().unwrap());
+                    for _ in 0..rng.below(32) {
+                        std::hint::spin_loop();
+                    }
+                    shared.write_noise(round);
+                    shared.done[me].0.store(round, Release);
+                    waker.wake_by_ref();
+                }
+            })
+        })
+        .collect();
+    let rounds = rounds(20) * 20_000;
+    let end = Instant::now() + Duration::from_secs(10);
+    let rt = Builder::new().build().unwrap();
+    let task = rt.spawn(std::future::poll_fn(move |cx| {
+        let round = shared.current.0.load(Relaxed);
+        if round == 0 {
+            *shared.waker.lock().unwrap() = Some(cx.waker().clone());
+        } else if shared.done.iter().any(|t| t.0.load(Acquire) < round) {
+            return Poll::Pending;
+        } else if round == rounds || Instant::now() > end {
+            shared.current.0.store(OVER, Release);
+            return Poll::Ready(());
+        }
+        shared.write_noise(0);
+        shared.current.0.store(round + 1, Release);
+        Poll::Pending
+    }));
+    rt.block_on(task).unwrap();
+    for thread in threads {
+        thread.join().unwrap();
     }
     dog.store(true, SeqCst);
 }

@@ -932,7 +932,9 @@ unsafe fn main_waker_wake_by_ref(p: *const ()) {
             // Woken from its own core: no other thread to synchronise with.
             Some(core) if ptr::eq(core.shared_ptr, shared) => core.main_woken.set(true),
             _ => {
-                shared.main_woken.store(true, SeqCst);
+                // Not a store: that would hide an earlier wake-up which the
+                // core has not taken yet, and what that one was for.
+                shared.main_woken.swap(true, SeqCst);
                 shared.unpark();
             }
         }
@@ -1791,42 +1793,42 @@ mod tests {
     /// end, and be gone. It must be there still if it has to be woken.
     #[test]
     fn a_core_that_is_being_woken_stays_until_then() {
-        let (send, wakers) = std::sync::mpsc::channel::<Waker>();
-        let (ready, is_ready) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
-        let is_asleep = is_ready.clone();
+        let (send, on_core) = std::sync::mpsc::channel();
+        let ready = Arc::new(AtomicBool::new(false));
         let done = ready.clone();
         let core = std::thread::spawn(move || {
             let rt = Builder::new().spin(Duration::ZERO).build().unwrap();
             let shared = Arc::downgrade(&rt.core.shared);
+            let core = shared.clone();
             rt.block_on(async move {
+                // Ends the sleep without help from the other thread.
+                let bell = crate::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let addr = bell.local_addr().unwrap();
                 let task = spawn(std::future::poll_fn(move |cx| {
                     if done.load(Acquire) {
                         return Poll::Ready(());
                     }
-                    send.send(cx.waker().clone()).unwrap();
+                    let waker = cx.waker().clone();
+                    send.send((waker, core.clone(), addr)).unwrap();
                     Poll::Pending
                 }));
-                // Wakes by itself while the other thread still means to.
-                is_asleep.store(true, Release);
-                crate::time::sleep(Duration::from_millis(100)).await;
+                bell.recv_from(vec![0; 1]).await.0.unwrap();
                 task.await.unwrap();
             });
             drop(rt);
             shared
         });
-        let waker = wakers.recv().unwrap();
-        while !is_ready.load(Acquire) {
+        let (waker, shared, bell) = on_core.recv().unwrap();
+        while !shared.upgrade().unwrap().remote.is_asleep() {
             std::thread::yield_now();
         }
-        std::thread::sleep(Duration::from_millis(30));
         ready.store(true, Release);
         let gone = Rc::new(RefCell::new(None));
         BEFORE_WAKE.set(Some(Box::new({
             let gone = gone.clone();
             move || {
+                let ring = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                ring.send_to(b"x", bell).unwrap();
                 let shared = core.join().unwrap();
                 assert!(shared.strong_count() > 0, "about to use freed memory");
                 *gone.borrow_mut() = Some(shared);

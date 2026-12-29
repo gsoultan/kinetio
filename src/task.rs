@@ -309,18 +309,32 @@ unsafe fn wake_join(h: TaskRef) {
 }
 
 /// Mark the task notified and schedule it, unless it already is.
+///
+/// Also a wake-up that finds the task notified has to write to `state`, if
+/// only what is there already. The core clears `NOTIFIED` and then polls. If
+/// this only read the flag, it could do so before the core clears it, and yet
+/// the poll could miss what the caller had just stored: the CPU may let its
+/// loads overtake its stores. Then nobody would wake the task again. Two
+/// writes to one place always have an order: either the core sees all that
+/// came before this one, or this one finds the flag clear.
 #[inline]
 pub(crate) unsafe fn wake_by_ref(h: TaskRef) {
     // SAFETY: the caller upholds this function's safety contract.
     unsafe {
         let state = &(*h).state;
-        let mut cur = state.load(Acquire);
+        let mut cur = state.load(Relaxed);
         loop {
-            if cur & (NOTIFIED | COMPLETE | CANCELLED) != 0 {
+            if cur & (COMPLETE | CANCELLED) != 0 {
                 return;
             }
+            let queued = cur & NOTIFIED != 0;
             // Take a reference for the queue entry in the same step.
-            match state.compare_exchange_weak(cur, (cur | NOTIFIED) + REF_ONE, AcqRel, Acquire) {
+            let next = match queued {
+                true => cur,
+                false => (cur | NOTIFIED) + REF_ONE,
+            };
+            match state.compare_exchange_weak(cur, next, AcqRel, Relaxed) {
+                Ok(_) if queued => return,
                 Ok(_) => break,
                 Err(actual) => cur = actual,
             }
@@ -341,20 +355,30 @@ unsafe fn waker_clone(p: *const ()) -> RawWaker {
 }
 
 /// Wake by value: the waker's reference becomes the run queue entry's, so
-/// the common case is one atomic step instead of two.
+/// the common case is one atomic step instead of two. If there is an entry
+/// already, dropping the reference is the write that
+/// [`wake_by_ref`] tells of.
 unsafe fn waker_wake(p: *const ()) {
     // SAFETY: the caller upholds this function's safety contract.
     unsafe {
         let h = p as TaskRef;
         let state = &(*h).state;
-        let mut cur = state.load(Acquire);
+        let mut cur = state.load(Relaxed);
         loop {
-            if cur & (NOTIFIED | COMPLETE | CANCELLED) != 0 {
+            if cur & (COMPLETE | CANCELLED) != 0 {
                 // Nothing to queue: just let go of the waker's reference.
                 ref_dec(h);
                 return;
             }
-            match state.compare_exchange_weak(cur, cur | NOTIFIED, AcqRel, Acquire) {
+            let queued = cur & NOTIFIED != 0;
+            // The entry in the queue has a reference too, so this one is not
+            // the last.
+            let next = match queued {
+                true => cur - REF_ONE,
+                false => cur | NOTIFIED,
+            };
+            match state.compare_exchange_weak(cur, next, AcqRel, Relaxed) {
+                Ok(_) if queued => return,
                 Ok(_) => break,
                 Err(actual) => cur = actual,
             }
@@ -1199,6 +1223,11 @@ impl RemoteQueue {
         self.head
             .compare_exchange(ptr::null_mut(), ASLEEP as *mut Header, SeqCst, Relaxed)
             .is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_asleep(&self) -> bool {
+        ptr::eq(self.head.load(SeqCst), ASLEEP)
     }
 
     /// The core is up again, whoever woke it.
