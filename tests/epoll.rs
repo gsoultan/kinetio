@@ -226,3 +226,55 @@ async fn connect_from_a_chosen_port() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     drop(c);
 }
+
+/// Open a connection and send a byte each way, waiting for each, so that the
+/// core has to be told when the sockets are ready.
+async fn talk() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept = spawn(async move { listener.accept().await.unwrap().0 });
+    let client = TcpStream::connect(addr).await.unwrap();
+    let server = std::rc::Rc::new(accept.await.unwrap());
+    let echo = server.clone();
+    let echo = spawn(async move {
+        let (r, buf) = echo.read(Vec::with_capacity(1)).await;
+        assert_eq!(r.unwrap(), 1);
+        echo.write_all(buf).await.0.unwrap();
+    });
+    sleep(Duration::from_millis(1)).await;
+    client.write_all(b"x".to_vec()).await.0.unwrap();
+    let (r, _) = client.read(Vec::with_capacity(1)).await;
+    assert_eq!(r.unwrap(), 1);
+    echo.await.unwrap();
+    let server = std::rc::Rc::into_inner(server).unwrap();
+    (server, client)
+}
+
+/// A core watches each socket once, and must notice when the socket is gone:
+/// the system gives its number to the next one. It used to miss that for
+/// sockets closed out of its sight, and then waited for ever for the next.
+#[test]
+fn sockets_closed_out_of_sight_are_forgotten() {
+    type Close = fn(TcpStream);
+    let ways: [(&str, Close); 3] = [
+        ("outside a runtime", |s| drop(s)),
+        ("on another thread", |s| {
+            std::thread::spawn(move || drop(s)).join().unwrap();
+        }),
+        ("on another runtime", |s| {
+            let other = rt();
+            other.block_on(async move { drop(s) });
+        }),
+    ];
+    for (place, close) in ways {
+        let rt = rt();
+        for round in 0..3 {
+            let sockets = rt.block_on(timeout(Duration::from_secs(5), talk()));
+            let Ok((server, client)) = sockets else {
+                panic!("round {round}, sockets closed {place}: a socket is never ready");
+            };
+            close(server);
+            close(client);
+        }
+    }
+}

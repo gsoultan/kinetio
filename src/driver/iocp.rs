@@ -750,7 +750,7 @@ impl Driver {
                 queue.push_back((res, flags, off));
                 *done = true;
                 if let Some(w) = waker.take() {
-                    w.wake();
+                    crate::task::wake(w);
                 }
                 return;
             }
@@ -765,11 +765,12 @@ impl Driver {
         match std::mem::replace(&mut slot.state, SlotState::Done { res, flags }) {
             SlotState::Pending { waker } => {
                 if let Some(w) = waker {
-                    w.wake();
+                    crate::task::wake(w);
                 }
             }
-            SlotState::Orphan { .. } => {
+            SlotState::Orphan { keep } => {
                 super::release_item(pool.as_deref(), slot.result_is_fd, res, flags, off);
+                self.trash.extend(keep);
                 self.free_slot(idx);
             }
             other => slot.state = other,
@@ -883,16 +884,8 @@ impl Driver {
                 self.iocp_complete(idx, -sys::ECANCELED);
             }
         }
-        for chunk in self.chunks.iter_mut() {
-            for slot in chunk.iter_mut() {
-                if slot.win.kind != Kind::Idle {
-                    // The kernel never released it: leaking is the only
-                    // memory-safe choice.
-                    if let SlotState::Orphan { _keep } = &mut slot.state {
-                        std::mem::forget(_keep.take());
-                    }
-                }
-            }
+        if in_kernel(self) {
+            self.abandon();
         }
     }
 }

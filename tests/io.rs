@@ -1,3 +1,5 @@
+mod common;
+
 use std::time::Duration;
 
 use kinetio::fs::{self, File, OpenOptions};
@@ -222,4 +224,106 @@ fn sockets_dropped_last_are_closed_when_the_runtime_ends() {
             "still listening ({kind:?})"
         );
     }
+}
+
+/// A connection accepted by the kernel for an `accept` that is dropped
+/// before it is looked at again (the other branch of a `select!` won, or the
+/// task was aborted) is closed, not left open with nobody to serve it.
+#[test]
+fn a_connection_nobody_took_is_closed() {
+    use std::future::Future;
+    use std::io::Read;
+    for (kind, name) in common::drivers() {
+        let rt = kinetio::Builder::new().driver(kind).build().unwrap();
+        let mut client = rt.block_on(async {
+            let listener = kinetio::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut accept = Box::pin(listener.accept());
+            std::future::poll_fn(|cx| {
+                assert!(accept.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let client = std::net::TcpStream::connect(addr).unwrap();
+            // The accept completes while this task waits for something else.
+            kinetio::time::sleep(std::time::Duration::from_millis(20)).await;
+            drop(accept);
+            kinetio::time::sleep(std::time::Duration::from_millis(20)).await;
+            client
+        });
+        client
+            .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        match client.read(&mut [0u8; 1]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            r => panic!("{name}: the connection is still open: {r:?}"),
+        }
+    }
+}
+
+/// The same for a file whose `open` is dropped after it completed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_nobody_took_is_closed() {
+    use std::future::Future;
+    let path = tmp("nobody-took");
+    std::fs::write(&path, b"x").unwrap();
+    let open_here = || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+            .filter(|target| *target == path)
+            .count()
+    };
+    for (kind, name) in common::drivers() {
+        let rt = kinetio::Builder::new().driver(kind).build().unwrap();
+        rt.block_on(async {
+            let mut open = Box::pin(kinetio::fs::File::open(&path));
+            let ready = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(open.as_mut().poll(cx).is_ready())
+            })
+            .await;
+            if !ready {
+                kinetio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            drop(open);
+            kinetio::time::sleep(std::time::Duration::from_millis(20)).await;
+        });
+        assert_eq!(open_here(), 0, "{name}: the file is still open");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A registered buffer is known to one ring only. On other runtimes it is
+/// memory like any other, rather than the wrong buffer.
+#[test]
+fn a_fixed_buffer_works_on_another_runtime() {
+    use kinetio::buf::FixedBuf;
+    use kinetio::net::{TcpListener, TcpStream};
+    let build = || {
+        kinetio::Builder::new()
+            .fixed_buffers(4, 4096)
+            .build()
+            .unwrap()
+    };
+    let (one, two) = (build(), build());
+    let Some(mut out) = one.block_on(async { FixedBuf::get() }) else {
+        eprintln!("fixed buffers unavailable here; skipping");
+        return;
+    };
+    out.copy_from(b"registered elsewhere");
+    two.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c = kinetio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (s, _) = listener.accept().await.unwrap();
+        let client = c.await.unwrap();
+        let (r, mut buf) = client.write_all(out).await;
+        r.unwrap();
+        buf.clear();
+        let (r, buf) = s.read(buf).await;
+        assert_eq!(r.unwrap(), 20);
+        assert_eq!(&buf[..], b"registered elsewhere");
+    });
 }

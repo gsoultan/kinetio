@@ -29,6 +29,10 @@ pub(crate) mod ring {
             match *self {}
         }
 
+        pub(crate) fn pending(&self) -> u32 {
+            match *self {}
+        }
+
         pub(crate) fn submit(&mut self) -> io::Result<()> {
             match *self {}
         }

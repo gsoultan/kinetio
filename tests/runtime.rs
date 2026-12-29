@@ -494,3 +494,49 @@ fn spin_setting_keeps_cross_core_wakeups_working() {
         assert!(out.iter().any(|&v| v >= 2_000), "spin {spin:?}: {out:?}");
     }
 }
+
+/// A wake-up from another thread can come while the core starts to handle
+/// the one before. The future then sees what is new, or is polled again.
+#[test]
+fn a_wake_up_of_the_main_future_is_never_lost() {
+    use std::sync::atomic::AtomicU64;
+    const ROUNDS: u64 = 200_000;
+    let (value, seen) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (send, wakers) = std::sync::mpsc::channel::<std::task::Waker>();
+    let other = std::thread::spawn({
+        let (value, seen) = (value.clone(), seen.clone());
+        move || {
+            let waker = wakers.recv().unwrap();
+            for round in 1..=ROUNDS {
+                value.store(2 * round - 1, Ordering::Relaxed);
+                waker.wake_by_ref();
+                value.store(2 * round, Ordering::Relaxed);
+                waker.wake_by_ref();
+                let start = Instant::now();
+                while seen.load(Ordering::Relaxed) != 2 * round {
+                    if start.elapsed() > Duration::from_secs(2) {
+                        // Let the core go on, so that the test can end.
+                        value.store(2 * ROUNDS, Ordering::Relaxed);
+                        waker.wake();
+                        return Err(round);
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+            Ok(())
+        }
+    });
+    let mut send = Some(send);
+    kinetio::block_on(std::future::poll_fn(|cx| {
+        if let Some(send) = send.take() {
+            send.send(cx.waker().clone()).unwrap();
+        }
+        let v = value.load(Ordering::Relaxed);
+        seen.store(v, Ordering::Relaxed);
+        match v {
+            v if v == 2 * ROUNDS => std::task::Poll::Ready(()),
+            _ => std::task::Poll::Pending,
+        }
+    }));
+    assert_eq!(other.join().unwrap(), Ok(()), "lost in that round");
+}

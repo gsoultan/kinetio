@@ -19,6 +19,7 @@ use super::{Backend, Driver, SlotState, NONE, UD_EVENTFD};
 use crate::sys::{self, uring::*};
 use os::Event;
 use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::time::Duration;
 
 /// What one readiness event says.
@@ -169,6 +170,33 @@ const EVENTS: usize = 256;
 /// When tasks keep the core busy, look for I/O every this many ticks.
 const POLL_EVERY: u32 = 16;
 
+/// How often the descriptor with a number was closed, wherever that was. A
+/// core watches a descriptor once and remembers that; the system gives the
+/// number of a closed one to the next. A core that closes a socket forgets
+/// it, but sockets are also closed outside of runtimes and on other cores.
+/// Without this, the next socket with that number would seem to be watched
+/// already, and an operation on it would wait for ever.
+///
+/// Numbers too large for the table share a place with smaller ones. The worst
+/// that does is that a core asks the system to watch a socket once more.
+static CLOSED: [AtomicU32; 1 << 16] = [const { AtomicU32::new(0) }; 1 << 16];
+/// Whether any core ever used this backend, so that `CLOSED` matters.
+static IN_USE: AtomicBool = AtomicBool::new(false);
+
+/// `fd` is about to be closed. To be called before that, while the number
+/// cannot belong to anything new yet.
+#[inline]
+pub(super) fn closing(fd: i32) {
+    if IN_USE.load(Relaxed) {
+        times_closed(fd).fetch_add(1, Release);
+    }
+}
+
+#[inline]
+fn times_closed(fd: i32) -> &'static AtomicU32 {
+    &CLOSED[fd as usize % CLOSED.len()]
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FdState {
     /// Never seen.
@@ -184,6 +212,9 @@ enum FdState {
 #[derive(Clone, Copy)]
 struct FdEntry {
     state: FdState,
+    /// `times_closed` when `state` was set. If the count has moved on since,
+    /// the number may belong to something else now.
+    closed: u32,
     read_head: u32,
     read_tail: u32,
     write_head: u32,
@@ -197,6 +228,7 @@ struct FdEntry {
 
 const EMPTY: FdEntry = FdEntry {
     state: FdState::Unknown,
+    closed: 0,
     read_head: NONE,
     read_tail: NONE,
     write_head: NONE,
@@ -219,6 +251,7 @@ impl Epoll {
     /// into the epoll set, or on macOS the kqueue this backend uses.
     pub(crate) fn new(eventfd: i32) -> io::Result<Epoll> {
         let epfd = os::create(eventfd)?;
+        IN_USE.store(true, Relaxed);
         Ok(Epoll {
             epfd,
             eventfd,
@@ -264,6 +297,11 @@ impl Epoll {
         let Some(e) = self.entry(fd) else {
             return false;
         };
+        let closed = times_closed(fd).load(Acquire);
+        if e.closed != closed {
+            e.closed = closed;
+            e.state = FdState::Unknown;
+        }
         match e.state {
             FdState::Registered => true,
             FdState::Unpollable => false,
@@ -570,7 +608,9 @@ impl Driver {
                 continue;
             }
             if s.opcode == IORING_OP_ACCEPT && r >= 0 {
+                let closed = times_closed(r as i32).load(Acquire);
                 if let Some(e) = self.ep_entry(r as i32) {
+                    e.closed = closed;
                     e.state = FdState::NonBlocking;
                 }
             }
@@ -631,7 +671,7 @@ impl Driver {
                 queue.push_back((res, flags, off));
                 *done = true;
                 if let Some(w) = waker.take() {
-                    w.wake();
+                    crate::task::wake(w);
                 }
                 return;
             }
@@ -646,11 +686,12 @@ impl Driver {
         match std::mem::replace(&mut slot.state, SlotState::Done { res, flags }) {
             SlotState::Pending { waker } => {
                 if let Some(w) = waker {
-                    w.wake();
+                    crate::task::wake(w);
                 }
             }
-            SlotState::Orphan { .. } => {
+            SlotState::Orphan { keep } => {
                 super::release_item(pool.as_deref(), slot.result_is_fd, res, flags, off);
+                self.trash.extend(keep);
                 self.free_slot(idx);
             }
             other => slot.state = other,

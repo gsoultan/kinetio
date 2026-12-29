@@ -41,6 +41,9 @@ pub(crate) const JOIN_INTEREST: usize = 1 << 2;
 pub(crate) const BOUND: usize = 1 << 3;
 /// Cancellation was requested.
 pub(crate) const CANCELLED: usize = 1 << 4;
+/// The `JoinHandle` lives on another core (`spawn_on`), so the join waker
+/// must be exchanged atomically. Fixed at creation.
+const REMOTE_JOIN: usize = 1 << 5;
 pub(crate) const REF_ONE: usize = 1 << 6;
 const REF_MASK: usize = !(REF_ONE - 1);
 
@@ -50,28 +53,28 @@ pub(crate) type TaskRef = *const Header;
 pub(crate) struct Header {
     pub(crate) state: AtomicUsize,
     vtable: &'static Vtable,
-    /// Owning core. Fixed before the task is first polled: a task spawned
-    /// with `spawn_balanced` gets its owner when a core takes it.
+    /// Owning core. A task spawned with `spawn_on` or `spawn_balanced` gets it
+    /// when that core first runs it, and has none (null) before.
     pub(crate) owner: AtomicPtr<Shared>,
     /// Next task in whichever run queue (local or remote) holds this task.
     pub(crate) queue_next: UnsafeCell<TaskRef>,
     /// Links in the owner's list of live tasks. Owner thread only.
     pub(crate) owned_prev: Cell<TaskRef>,
     pub(crate) owned_next: Cell<TaskRef>,
-    /// True while the owner is polling the future. Owner thread only.
-    running: Cell<bool>,
-    /// The `JoinHandle` lives on another core (`spawn_on`), so the join
-    /// waker must be exchanged atomically. Fixed at creation.
-    remote_join: bool,
-    /// Join waker for local tasks: only the owner thread touches it.
-    local_join_waker: UnsafeCell<Option<Waker>>,
-    /// Join waker for `spawn_on` tasks.
+    /// Who awaits the `JoinHandle`. For a task joined on its own thread,
+    /// only that thread touches it, without atomics.
     join_waker: AtomicWaker,
+    /// The `JoinSet` that waits for the task, and the links in the list there
+    /// that the task is on. Only for tasks joined on their own thread, and
+    /// touched only there.
+    group: Cell<*const Group>,
+    group_prev: Cell<TaskRef>,
+    group_next: Cell<TaskRef>,
 }
 
 // SAFETY: a `Header` is shared between threads only through its atomics (`state`, `owner`,
-// `join_waker`) and, under the run-queue protocol, `queue_next`. The `Cell` fields and
-// `local_join_waker` are touched only on the owner thread, as documented on each field.
+// `join_waker`) and, under the run-queue protocol, `queue_next`. The `Cell` fields are touched
+// only on the owner thread, as documented on each field.
 unsafe impl Send for Header {}
 // SAFETY: see `Send` above.
 unsafe impl Sync for Header {}
@@ -118,29 +121,36 @@ impl<F: Future + 'static> TaskCell<F> {
         // SAFETY: the caller upholds this function's safety contract.
         unsafe {
             let stage = Self::stage(h);
-            let res = {
+            let waker = ManuallyDrop::new(Waker::from_raw(RawWaker::new(
+                h as *const (),
+                &WAKER_VTABLE,
+            )));
+            let polled = catch_unwind(AssertUnwindSafe(|| {
                 let fut = match stage {
                     Stage::Running(f) => Pin::new_unchecked(f),
                     _ => return true,
                 };
-                let waker = ManuallyDrop::new(Waker::from_raw(RawWaker::new(
-                    h as *const (),
-                    &WAKER_VTABLE,
-                )));
-                let mut cx = Context::from_waker(&waker);
-                catch_unwind(AssertUnwindSafe(|| fut.poll(&mut cx)))
+                match fut.poll(&mut Context::from_waker(&waker)) {
+                    Poll::Pending => false,
+                    Poll::Ready(v) => {
+                        // Drops the future. If its destructor panics, the
+                        // output is in its place all the same.
+                        *stage = Stage::Finished(Ok(v));
+                        true
+                    }
+                }
+            }));
+            let p = match polled {
+                Ok(done) => return done,
+                Err(p) => p,
             };
-            match res {
-                Ok(Poll::Pending) => false,
-                Ok(Poll::Ready(v)) => {
-                    *stage = Stage::Finished(Ok(v));
-                    true
-                }
-                Err(p) => {
-                    *stage = Stage::Finished(Err(JoinError::Panic(p)));
-                    true
-                }
+            if let Stage::Running(_) = stage {
+                contain(|| *stage = Stage::Consumed);
+                *stage = Stage::Finished(Err(JoinError::Panic(p)));
+            } else {
+                contain(|| drop(p));
             }
+            true
         }
     }
 
@@ -149,8 +159,7 @@ impl<F: Future + 'static> TaskCell<F> {
         unsafe {
             let stage = Self::stage(h);
             if let Stage::Running(_) = stage {
-                // Dropping a future can panic; contain it like a poll would.
-                let _ = catch_unwind(AssertUnwindSafe(|| *stage = Stage::Consumed));
+                contain(|| *stage = Stage::Consumed);
                 *stage = Stage::Finished(Err(JoinError::Cancelled));
             }
         }
@@ -173,12 +182,12 @@ impl<F: Future + 'static> TaskCell<F> {
         // SAFETY: the caller upholds this function's safety contract.
         unsafe {
             let stage = Self::stage(h);
-            let _ = catch_unwind(AssertUnwindSafe(|| *stage = Stage::Consumed));
+            contain(|| *stage = Stage::Consumed);
         }
     }
 
     /// Allocate a task in the recycler and return its header.
-    fn allocate(future: F, owner: *const Shared, state: usize, remote_join: bool) -> TaskRef {
+    fn allocate(future: F, owner: *const Shared, state: usize) -> TaskRef {
         let vtable: &'static Vtable = &Self::VTABLE;
         let p = crate::pool::allocate(vtable.layout) as *mut TaskCell<F>;
         // SAFETY: `allocate` returned a block of `vtable.layout`, which is `TaskCell<F>`'s
@@ -194,16 +203,36 @@ impl<F: Future + 'static> TaskCell<F> {
                         queue_next: UnsafeCell::new(ptr::null()),
                         owned_prev: Cell::new(ptr::null()),
                         owned_next: Cell::new(ptr::null()),
-                        running: Cell::new(false),
-                        remote_join,
-                        local_join_waker: UnsafeCell::new(None),
                         join_waker: AtomicWaker::new(),
+                        group: Cell::new(ptr::null()),
+                        group_prev: Cell::new(ptr::null()),
+                        group_next: Cell::new(ptr::null()),
                     },
                     stage: UnsafeCell::new(Stage::Running(future)),
                 },
             );
         }
         p as TaskRef
+    }
+}
+
+/// Wake whoever waits with `w`. That may be a waker of the user's, which may
+/// panic, and then only it is out of luck: the caller has others to wake, and
+/// may be in the middle of its bookkeeping.
+#[inline]
+pub(crate) fn wake(w: Waker) {
+    contain(|| w.wake());
+}
+
+/// Run a destructor or a waker of the user's. If it panics, that ends here:
+/// it must not take down the core, which has other tasks to run.
+pub(crate) fn contain(f: impl FnOnce()) {
+    if let Err(value) = catch_unwind(AssertUnwindSafe(f)) {
+        // Even the value it panicked with may have such a destructor. Then
+        // leak what that one panics with, rather than go on for ever.
+        if let Err(value) = catch_unwind(AssertUnwindSafe(|| drop(value))) {
+            std::mem::forget(value);
+        }
     }
 }
 
@@ -256,15 +285,25 @@ unsafe fn dealloc(h: TaskRef) {
     }
 }
 
+/// Whether the task's `JoinHandle` lives on another core.
+#[inline]
+unsafe fn joined_remotely(h: TaskRef) -> bool {
+    // SAFETY: the caller upholds this function's safety contract. The flag never changes.
+    unsafe { (*h).state.load(Relaxed) & REMOTE_JOIN != 0 }
+}
+
 /// Wake whoever awaits the task's `JoinHandle`.
 #[inline]
 unsafe fn wake_join(h: TaskRef) {
-    // SAFETY: the caller upholds this function's safety contract.
+    // SAFETY: the caller upholds this function's safety contract. A task joined on its own
+    // thread also completes there, so nobody else uses its waker.
     unsafe {
-        if (*h).remote_join {
-            (*h).join_waker.wake();
-        } else if let Some(w) = (*(*h).local_join_waker.get()).take() {
-            w.wake();
+        let waker = match joined_remotely(h) {
+            true => (*h).join_waker.take(),
+            false => (*h).join_waker.take_unshared(),
+        };
+        if let Some(w) = waker {
+            wake(w);
         }
     }
 }
@@ -347,8 +386,9 @@ unsafe fn waker_drop(p: *const ()) {
 ///
 /// The task starts with three references: one for the owner's task list,
 /// one for the run queue entry, one for the `JoinHandle`. `bound` is true for
-/// a local spawn (already on the owner's task list) and false for
-/// `spawn_on`, whose `JoinHandle` stays on the spawning core.
+/// a local spawn (already on the owner's task list). It is false for a task
+/// of another core, whose `JoinHandle` stays on the spawning core; it has no
+/// owner yet.
 pub(crate) fn new_task<F>(
     future: F,
     owner: *const Shared,
@@ -358,11 +398,9 @@ where
     F: Future + 'static,
     F::Output: 'static,
 {
-    let mut state = NOTIFIED | JOIN_INTEREST | (3 * REF_ONE);
-    if bound {
-        state |= BOUND;
-    }
-    let h = TaskCell::<F>::allocate(future, owner, state, !bound);
+    let kind = if bound { BOUND } else { REMOTE_JOIN };
+    let state = NOTIFIED | JOIN_INTEREST | kind | (3 * REF_ONE);
+    let h = TaskCell::<F>::allocate(future, owner, state);
     (
         h,
         JoinHandle {
@@ -375,7 +413,8 @@ where
 }
 
 /// Poll a task taken off a run queue. Consumes the queue's reference.
-/// Must run on the owner thread with the owner's context installed.
+/// Must run on the owner thread with the owner's context installed. `bind`
+/// makes that core the owner of a task that has none yet.
 pub(crate) unsafe fn run(h: TaskRef, bind: impl FnOnce(TaskRef)) {
     // SAFETY: the caller upholds this function's safety contract.
     unsafe {
@@ -383,13 +422,12 @@ pub(crate) unsafe fn run(h: TaskRef, bind: impl FnOnce(TaskRef)) {
         if (*h).state.load(Relaxed) & BOUND != 0 {
             return run_bound(h);
         }
-        let state = (*h).state.fetch_and(!NOTIFIED, AcqRel);
-        if state & COMPLETE != 0 {
-            ref_dec(h);
-            return;
-        }
-        (*h).state.fetch_or(BOUND, Relaxed);
+        // First: once NOTIFIED is clear, others may wake or abort the task,
+        // for which they have to know its owner.
         bind(h);
+        // One is set and the other is clear, so this changes both.
+        let state = (*h).state.fetch_xor(NOTIFIED | BOUND, AcqRel);
+        debug_assert!(state & (NOTIFIED | BOUND | COMPLETE) == NOTIFIED);
         if state & CANCELLED != 0 {
             ((*h).vtable.cancel)(h);
             complete(h);
@@ -397,9 +435,7 @@ pub(crate) unsafe fn run(h: TaskRef, bind: impl FnOnce(TaskRef)) {
             ref_dec_n(h, 2);
             return;
         }
-        (*h).running.set(true);
         let done = ((*h).vtable.poll)(h);
-        (*h).running.set(false);
         if done {
             complete(h);
             ref_dec_n(h, 2);
@@ -431,9 +467,7 @@ unsafe fn run_bound(h: TaskRef) {
             return;
         }
         if state & CANCELLED == 0 {
-            (*h).running.set(true);
             let done = ((*h).vtable.poll)(h);
-            (*h).running.set(false);
             if done {
                 complete_and_release(h);
                 return;
@@ -456,12 +490,13 @@ unsafe fn complete_and_release(h: TaskRef) {
     // SAFETY: the caller upholds this function's safety contract.
     unsafe {
         // Only this thread clears JOIN_INTEREST of a task joined locally.
-        if !(*h).remote_join && (*h).state.load(Relaxed) & JOIN_INTEREST != 0 {
+        if (*h).state.load(Relaxed) & (REMOTE_JOIN | JOIN_INTEREST) == JOIN_INTEREST {
             // COMPLETE is clear, so adding it sets it.
             let prev = (*h).state.fetch_add(COMPLETE.wrapping_sub(REF_ONE), AcqRel);
             debug_assert!(prev & COMPLETE == 0 && prev & REF_MASK >= 2 * REF_ONE);
-            wake_join(h);
             crate::runtime::unlink_owned(h);
+            // Last: the task is the handle's now, and the waker may drop it.
+            wake_join(h);
             return;
         }
         complete(h);
@@ -476,12 +511,12 @@ unsafe fn complete(h: TaskRef) {
     unsafe {
         let prev = (*h).state.fetch_or(COMPLETE, AcqRel);
         debug_assert!(prev & COMPLETE == 0);
+        crate::runtime::unlink_owned(h);
         if prev & JOIN_INTEREST == 0 {
             ((*h).vtable.drop_stage)(h);
         } else {
             wake_join(h);
         }
-        crate::runtime::unlink_owned(h);
     }
 }
 
@@ -604,6 +639,23 @@ pub struct JoinHandle<T> {
 impl<T> Unpin for JoinHandle<T> {}
 
 impl<T> JoinHandle<T> {
+    /// # Safety
+    /// The reference `raw` must be a handle's, its task's output `T`, and not
+    /// taken yet.
+    unsafe fn from_raw(raw: TaskRef) -> JoinHandle<T> {
+        JoinHandle {
+            raw,
+            taken: false,
+            rejected: "",
+            _p: PhantomData,
+        }
+    }
+
+    /// Whether awaiting the handle gave the output already.
+    pub(crate) fn is_taken(&self) -> bool {
+        self.taken
+    }
+
     /// A handle for a task that could not be started: awaiting it yields
     /// [`JoinError::Rejected`] with `why`.
     pub(crate) fn rejected(why: &'static str) -> JoinHandle<T> {
@@ -612,6 +664,32 @@ impl<T> JoinHandle<T> {
             taken: false,
             rejected: why,
             _p: PhantomData,
+        }
+    }
+
+    /// Have `waker` woken when the task finishes. Returns whether it has
+    /// finished already.
+    #[inline]
+    pub(crate) fn watch(&self, waker: &Waker) -> bool {
+        let h = self.raw;
+        if h.is_null() {
+            return true;
+        }
+        // SAFETY: the handle holds a reference, so the task is alive. The waker of a task that
+        // is joined locally is touched only on the owner thread, which is this one, as
+        // `JoinHandle` is `!Send`.
+        unsafe {
+            if (*h).state.load(Acquire) & COMPLETE != 0 {
+                return true;
+            }
+            if joined_remotely(h) {
+                (*h).join_waker.register(waker);
+                (*h).state.load(Acquire) & COMPLETE != 0
+            } else {
+                // Same thread as the task: completion cannot race us.
+                (*h).join_waker.register_unshared(waker);
+                false
+            }
         }
     }
 
@@ -671,27 +749,12 @@ impl<T> Future for JoinHandle<T> {
             self.taken = true;
             return Poll::Ready(Err(JoinError::Rejected(self.rejected)));
         }
-        // SAFETY: the handle holds a reference, so the task is alive. `local_join_waker` is
-        // touched only on the owner thread, which is this one for a local task (`JoinHandle` is
-        // `!Send`), and `read_output` writes an `Option<Result<T, JoinError>>`, the type of
-        // `out`.
+        if !self.watch(cx.waker()) {
+            return Poll::Pending;
+        }
+        // SAFETY: the handle holds a reference, so the task is alive. It has finished, and
+        // `read_output` writes an `Option<Result<T, JoinError>>`, the type of `out`.
         unsafe {
-            if (*h).state.load(Acquire) & COMPLETE == 0 {
-                if (*h).remote_join {
-                    (*h).join_waker.register(cx.waker());
-                    if (*h).state.load(Acquire) & COMPLETE == 0 {
-                        return Poll::Pending;
-                    }
-                } else {
-                    // Same thread as the task: completion cannot race us.
-                    let slot = &mut *(*h).local_join_waker.get();
-                    match slot {
-                        Some(w) if w.will_wake(cx.waker()) => {}
-                        _ => *slot = Some(cx.waker().clone()),
-                    }
-                    return Poll::Pending;
-                }
-            }
             let mut out: Option<Result<T, JoinError>> = None;
             ((*h).vtable.read_output)(h, &mut out as *mut _ as *mut ());
             self.taken = true;
@@ -715,7 +778,10 @@ impl<T> Drop for JoinHandle<T> {
         // below, which consume it.
         unsafe {
             let state = &(*h).state;
-            if !(*h).remote_join && (self.taken || state.load(Acquire) & COMPLETE == 0) {
+            if !joined_remotely(h) && (self.taken || state.load(Acquire) & COMPLETE == 0) {
+                // Nobody waits any more. Without this the waker would keep
+                // the memory of its task as long as this one runs.
+                let waker = (*h).join_waker.take_unshared();
                 // Nothing left to drop here, and (local task) completion
                 // cannot happen concurrently: clear interest and release our
                 // reference in one step. JOIN_INTEREST is set, so subtracting
@@ -724,6 +790,7 @@ impl<T> Drop for JoinHandle<T> {
                 if prev & REF_MASK == REF_ONE {
                     dealloc(h);
                 }
+                drop(waker);
                 return;
             }
             let prev = state.fetch_and(!JOIN_INTEREST, AcqRel);
@@ -741,6 +808,245 @@ impl<T> fmt::Debug for JoinHandle<T> {
         f.debug_struct("JoinHandle")
             .field("finished", &self.is_finished())
             .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Groups: the tasks of a `JoinSet`
+// ---------------------------------------------------------------------------
+
+/// The tasks of a [`JoinSet`](crate::JoinSet) that are joined on their own
+/// thread. Each is on one of two lists, linked through its header, and moves
+/// from one to the other the moment it finishes. So telling which task
+/// finished takes no search and no memory, however many there are.
+pub(crate) struct LocalTasks<T> {
+    /// Null until the first task comes.
+    group: *const Group,
+    _p: PhantomData<JoinHandle<T>>,
+}
+
+/// What the tasks of a [`LocalTasks`] know of it. Used by one thread only.
+struct Group {
+    running: TaskList,
+    /// In the order in which they finished.
+    finished: TaskList,
+    /// Who waits for the next one to finish.
+    waker: UnsafeCell<Option<Waker>>,
+}
+
+/// Tasks linked through `group_prev` and `group_next`. The list has the
+/// reference of their `JoinHandle`s.
+struct TaskList {
+    first: Cell<TaskRef>,
+    last: Cell<TaskRef>,
+}
+
+impl TaskList {
+    const fn new() -> TaskList {
+        TaskList {
+            first: Cell::new(ptr::null()),
+            last: Cell::new(ptr::null()),
+        }
+    }
+
+    /// # Safety
+    /// `h` must be alive, on no list, and joined on this thread.
+    unsafe fn push(&self, h: TaskRef) {
+        let last = self.last.replace(h);
+        // SAFETY: the caller upholds this function's safety contract, and tasks on the list are
+        // alive.
+        unsafe {
+            (*h).group_prev.set(last);
+            (*h).group_next.set(ptr::null());
+            match last.is_null() {
+                true => self.first.set(h),
+                false => (*last).group_next.set(h),
+            }
+        }
+    }
+
+    /// # Safety
+    /// `h` must be on this list.
+    unsafe fn unlink(&self, h: TaskRef) {
+        // SAFETY: the caller upholds this function's safety contract, and tasks on the list are
+        // alive.
+        unsafe {
+            let (prev, next) = ((*h).group_prev.get(), (*h).group_next.get());
+            match prev.is_null() {
+                true => self.first.set(next),
+                false => (*prev).group_next.set(next),
+            }
+            match next.is_null() {
+                true => self.last.set(prev),
+                false => (*next).group_prev.set(prev),
+            }
+        }
+    }
+
+    fn pop(&self) -> Option<TaskRef> {
+        let h = self.first.get();
+        if h.is_null() {
+            return None;
+        }
+        // SAFETY: `h` is on this list.
+        unsafe { self.unlink(h) };
+        Some(h)
+    }
+}
+
+/// The join waker of a task in a group. It lives in the task itself and holds
+/// no reference: whoever has the group's `JoinHandle`s keeps the task.
+static MEMBER_VTABLE: RawWakerVTable =
+    RawWakerVTable::new(member_clone, member_finished, member_finished, |_| {});
+
+unsafe fn member_clone(p: *const ()) -> RawWaker {
+    // Never happens: nothing but `wake_join` gets hold of this waker.
+    RawWaker::new(p, &MEMBER_VTABLE)
+}
+
+/// The task has finished: move it to the other list.
+unsafe fn member_finished(p: *const ()) {
+    let h = p as TaskRef;
+    // SAFETY: this is the join waker of `h`, which `LocalTasks::insert` put there. So `h` is
+    // among the group's running tasks, and the group exists: before it goes, it takes back the
+    // wakers of those.
+    let waker = unsafe {
+        let group = &*(*h).group.get();
+        group.running.unlink(h);
+        group.finished.push(h);
+        (*group.waker.get()).take()
+    };
+    // Last: this may do anything, also drop the group.
+    if let Some(w) = waker {
+        w.wake();
+    }
+}
+
+impl<T> LocalTasks<T> {
+    pub(crate) const fn new() -> LocalTasks<T> {
+        LocalTasks {
+            group: ptr::null(),
+            _p: PhantomData,
+        }
+    }
+
+    fn group(&self) -> Option<&Group> {
+        // SAFETY: `group` is null, or the group that `insert` made and `drop` frees.
+        unsafe { self.group.as_ref() }
+    }
+
+    /// Take over `handle`, unless its task is not joined on this thread, or
+    /// has given its output away.
+    pub(crate) fn insert(&mut self, handle: JoinHandle<T>) -> Result<(), JoinHandle<T>> {
+        let h = handle.raw;
+        // SAFETY: the handle holds a reference, so the task is alive.
+        if handle.taken || h.is_null() || unsafe { joined_remotely(h) } {
+            return Err(handle);
+        }
+        if self.group.is_null() {
+            let new = crate::pool::allocate(Layout::new::<Group>()) as *mut Group;
+            // SAFETY: `allocate` returned a block of this layout.
+            unsafe {
+                new.write(Group {
+                    running: TaskList::new(),
+                    finished: TaskList::new(),
+                    waker: UnsafeCell::new(None),
+                });
+            }
+            self.group = new;
+        }
+        // The list has its reference now.
+        std::mem::forget(handle);
+        // SAFETY: `group` is not null. `h` is alive and on no list, as only one handle exists,
+        // and this is the only thread that uses the task's waker and links.
+        unsafe {
+            let group = &*self.group;
+            if (*h).state.load(Acquire) & COMPLETE != 0 {
+                group.finished.push(h);
+                return Ok(());
+            }
+            group.running.push(h);
+            (*h).group.set(self.group);
+            let member = Waker::from_raw(RawWaker::new(h as *const (), &MEMBER_VTABLE));
+            // Last: whoever awaited the handle before may have a waker whose
+            // destructor does anything.
+            drop((*h).join_waker.set_unshared(member));
+        }
+        Ok(())
+    }
+
+    /// The handle of the task that finished first.
+    pub(crate) fn pop_finished(&mut self) -> Option<JoinHandle<T>> {
+        let h = self.group()?.finished.pop()?;
+        // SAFETY: the list had the handle's reference, and `insert` takes handles of `T` only.
+        Some(unsafe { JoinHandle::from_raw(h) })
+    }
+
+    /// The handle of the task that has been running for longest.
+    fn pop_running(&mut self) -> Option<JoinHandle<T>> {
+        let h = self.group()?.running.pop()?;
+        // SAFETY: as in `pop_finished`. The waker has to go with the membership: it leads to
+        // the group. It holds nothing, so there is nothing to drop.
+        unsafe {
+            (*h).join_waker.take_unshared();
+            Some(JoinHandle::from_raw(h))
+        }
+    }
+
+    /// Have `waker` woken when the next task finishes.
+    pub(crate) fn watch(&self, waker: &Waker) {
+        let Some(group) = self.group() else { return };
+        // SAFETY: only this thread uses the slot, and no reference to it is held while a waker
+        // is cloned or dropped.
+        unsafe {
+            if (*group.waker.get())
+                .as_ref()
+                .is_some_and(|w| w.will_wake(waker))
+            {
+                return;
+            }
+            let new = waker.clone();
+            let old = (*group.waker.get()).replace(new);
+            drop(old);
+        }
+    }
+
+    /// Abort every task that still runs.
+    pub(crate) fn abort_all(&self) {
+        let Some(group) = self.group() else { return };
+        let mut h = group.running.first.get();
+        while !h.is_null() {
+            // SAFETY: tasks on the list are alive, and `abort` only marks and queues them. The
+            // handle is lent: its reference stays the list's.
+            unsafe {
+                let next = (*h).group_next.get();
+                ManuallyDrop::new(JoinHandle::<T>::from_raw(h)).abort();
+                h = next;
+            }
+        }
+    }
+}
+
+impl<T> Drop for LocalTasks<T> {
+    /// Aborts the tasks that still run.
+    fn drop(&mut self) {
+        if self.group.is_null() {
+            return;
+        }
+        while let Some(handle) = self.pop_running() {
+            handle.abort();
+        }
+        // Drops the outputs nobody took, which may run any code. That cannot
+        // reach this group: we have the only way to it.
+        while self.pop_finished().is_some() {}
+        // SAFETY: `insert` made the group in memory of this layout, and no task leads to it any
+        // more. The memory is given back before the waker is dropped, which may run any code.
+        let waker = unsafe {
+            let waker = (*(*self.group).waker.get()).take();
+            crate::pool::deallocate(self.group as *mut u8, Layout::new::<Group>());
+            waker
+        };
+        drop(waker);
     }
 }
 
@@ -811,49 +1117,115 @@ impl LocalQueue {
 
 /// Sentinel stored in a closed remote queue.
 const CLOSED: TaskRef = 1 as TaskRef;
+/// Sentinel stored in an empty remote queue while its core sleeps, or is
+/// about to.
+const ASLEEP: TaskRef = 2 as TaskRef;
 
 /// Lock-free multi-producer, single-consumer intrusive stack used for wakes
 /// and spawns that come from other threads. The consumer takes the whole
 /// stack in one swap and reverses it to restore FIFO order.
+///
+/// It is also where the core says that it sleeps. So a thread that queues a
+/// task learns in the same atomic step whether it has to wake the core, and
+/// never has to look at the core again after that: it may be gone.
 pub(crate) struct RemoteQueue {
-    head: std::sync::atomic::AtomicPtr<Header>,
+    head: AtomicPtr<Header>,
 }
 
 impl RemoteQueue {
     pub(crate) const fn new() -> Self {
         RemoteQueue {
-            head: std::sync::atomic::AtomicPtr::new(ptr::null_mut()),
+            head: AtomicPtr::new(ptr::null_mut()),
         }
     }
 
-    /// Push a task. Returns false if the queue is closed.
-    pub(crate) unsafe fn push(&self, h: TaskRef) -> bool {
+    /// Queue a task. If the core is asleep, `wake` must wake it. Returns
+    /// false if the queue is closed, and then does nothing.
+    ///
+    /// The queue may be freed before this returns, but not before `wake` does.
+    pub(crate) unsafe fn push(&self, h: TaskRef, wake: impl FnOnce()) -> bool {
         // SAFETY: the caller upholds this function's safety contract.
         unsafe {
-            let mut cur = self.head.load(Relaxed);
-            loop {
-                if std::ptr::eq(cur, CLOSED) {
-                    return false;
+            let mut cur = self.head.load(Relaxed) as TaskRef;
+            let mut kept = false;
+            let queued = loop {
+                if cur == CLOSED {
+                    break false;
                 }
-                *(*h).queue_next.get() = cur;
-                match self
-                    .head
-                    .compare_exchange_weak(cur, h as *mut Header, Release, Relaxed)
-                {
-                    Ok(_) => return true,
+                let asleep = cur == ASLEEP;
+                if asleep && !kept {
+                    // The core may wake up by itself, run the task and end
+                    // before we get to wake it. This reference to the task
+                    // keeps what `wake` needs.
+                    ref_inc(h);
+                    kept = true;
+                }
+                *(*h).queue_next.get() = if asleep { ptr::null() } else { cur };
+                match self.head.compare_exchange_weak(
+                    cur as *mut Header,
+                    h as *mut Header,
+                    Release,
+                    Relaxed,
+                ) {
+                    Ok(_) => {
+                        if asleep {
+                            wake();
+                        }
+                        break true;
+                    }
                     Err(actual) => cur = actual,
                 }
+            };
+            if kept {
+                ref_dec(h);
             }
+            queued
         }
     }
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         let h = self.head.load(SeqCst) as TaskRef;
-        h.is_null() || h == CLOSED
+        h.is_null() || h == ASLEEP || h == CLOSED
     }
 
-    /// Move everything into `local` in arrival order.
+    /// The core is about to sleep, and whoever has work for it must wake it.
+    /// Returns false if there are tasks in the queue: then it must not sleep.
+    ///
+    /// `SeqCst` here and in [`wake_owner`](Self::wake_owner), because other
+    /// kinds of work are told in other places. Either the core sees them after
+    /// this, or whoever brought them sees that it sleeps.
+    pub(crate) fn set_asleep(&self) -> bool {
+        self.head
+            .compare_exchange(ptr::null_mut(), ASLEEP as *mut Header, SeqCst, Relaxed)
+            .is_ok()
+    }
+
+    /// The core is up again, whoever woke it.
+    pub(crate) fn set_awake(&self) {
+        if ptr::eq(self.head.load(Relaxed), ASLEEP) {
+            // Fails if somebody queues a task now or wakes the core, which has
+            // the same effect.
+            let _ = self.head.compare_exchange(
+                ASLEEP as *mut Header,
+                ptr::null_mut(),
+                Relaxed,
+                Relaxed,
+            );
+        }
+    }
+
+    /// Mark the core as awake if it sleeps. Returns whether it did: then the
+    /// caller must wake it.
+    pub(crate) fn wake_owner(&self) -> bool {
+        ptr::eq(self.head.load(SeqCst), ASLEEP)
+            && self
+                .head
+                .compare_exchange(ASLEEP as *mut Header, ptr::null_mut(), SeqCst, Relaxed)
+                .is_ok()
+    }
+
+    /// Move everything into `local` in arrival order. The core must be awake.
     pub(crate) unsafe fn drain_into(&self, local: &LocalQueue) -> usize {
         // SAFETY: the caller upholds this function's safety contract.
         unsafe {
@@ -870,9 +1242,6 @@ impl RemoteQueue {
         // SAFETY: the caller upholds this function's safety contract.
         unsafe {
             let top = self.head.swap(CLOSED as *mut Header, Acquire) as TaskRef;
-            if top == CLOSED {
-                return 0;
-            }
             self.splice(top, local)
         }
     }
@@ -880,6 +1249,9 @@ impl RemoteQueue {
     unsafe fn splice(&self, top: TaskRef, local: &LocalQueue) -> usize {
         // SAFETY: the caller upholds this function's safety contract.
         unsafe {
+            if top == ASLEEP || top == CLOSED {
+                return 0;
+            }
             // Reverse the LIFO chain.
             let mut prev: TaskRef = ptr::null();
             let mut cur = top;
@@ -956,14 +1328,15 @@ impl Injector {
                 *(*q.tail).queue_next.get() = h;
             }
             q.tail = h;
-            self.len.fetch_add(1, Release);
+            // `SeqCst`: see `RemoteQueue::set_asleep`.
+            self.len.fetch_add(1, SeqCst);
             true
         }
     }
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.len.load(Acquire)
+        self.len.load(SeqCst)
     }
 
     /// Take up to `max` tasks in one lock, as a chain linked through

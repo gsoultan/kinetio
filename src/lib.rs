@@ -77,6 +77,7 @@ mod task;
 pub mod time;
 pub mod topology;
 mod trial;
+mod wait_list;
 
 pub use blocking::{spawn_blocking, BlockingHandle};
 pub use driver::DriverKind;
