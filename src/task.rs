@@ -1172,6 +1172,13 @@ impl<T> Drop for LocalTasks<T> {
 // Queues
 // ---------------------------------------------------------------------------
 
+/// The end of a [`LocalQueue`] at some moment.
+#[derive(Clone, Copy)]
+pub(crate) struct QueueEnd {
+    last: TaskRef,
+    len: usize,
+}
+
 /// Intrusive FIFO run queue. Owner thread only.
 pub(crate) struct LocalQueue {
     head: Cell<TaskRef>,
@@ -1230,6 +1237,50 @@ impl LocalQueue {
 
     pub(crate) fn len(&self) -> usize {
         self.len.get()
+    }
+
+    #[inline]
+    pub(crate) fn end(&self) -> QueueEnd {
+        QueueEnd {
+            last: self.tail.get(),
+            len: self.len.get(),
+        }
+    }
+
+    /// If tasks were queued since `end`, move them to `fresh`, and those
+    /// that are still in there to the end of this queue.
+    ///
+    /// # Safety
+    /// No task may have left this queue since `end`.
+    #[inline]
+    pub(crate) unsafe fn move_new(&self, end: QueueEnd, fresh: &LocalQueue) {
+        let new = self.len.get() - end.len;
+        if new == 0 {
+            return;
+        }
+        let first = if end.last.is_null() {
+            self.head.replace(ptr::null())
+        } else {
+            // SAFETY: the task is still in this queue, which holds a reference to it.
+            unsafe { (*end.last).queue_next.replace(ptr::null()) }
+        };
+        let last = self.tail.replace(end.last);
+        self.len.set(end.len);
+
+        let left = fresh.head.replace(first);
+        let left_last = fresh.tail.replace(last);
+        let left_len = fresh.len.replace(new);
+        if left.is_null() {
+            return;
+        }
+        if end.last.is_null() {
+            self.head.set(left);
+        } else {
+            // SAFETY: as above.
+            unsafe { (*end.last).queue_next.set(left) };
+        }
+        self.tail.set(left_last);
+        self.len.set(end.len + left_len);
     }
 }
 

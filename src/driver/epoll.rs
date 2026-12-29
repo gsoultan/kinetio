@@ -16,7 +16,7 @@
 //! (`EV_CLEAR`) read and write filters once, and the core sleeps in
 //! `kevent`. Only the small `os` module below differs between the two.
 
-use super::{Backend, Driver, SlotState, NONE, UD_EVENTFD};
+use super::{Backend, Driver, Looks, SlotState, NONE, UD_EVENTFD};
 use crate::sys::{self, uring::*};
 use os::Event;
 use std::io;
@@ -193,8 +193,6 @@ mod os {
 const NO_END: u32 = u32::MAX;
 
 const EVENTS: usize = 256;
-/// When tasks keep the core busy, look for I/O every this many ticks.
-const POLL_EVERY: u32 = 16;
 
 /// How often the descriptor with a number was closed, wherever that was. A
 /// core watches a descriptor once and remembers that; the system gives the
@@ -298,7 +296,7 @@ pub(crate) struct Epoll {
     events: Box<[Event]>,
     fds: Vec<FdEntry>,
     have_pwait2: bool,
-    ticks: u32,
+    looks: Looks,
 }
 
 impl Epoll {
@@ -313,15 +311,14 @@ impl Epoll {
             events: vec![os::empty_event(); EVENTS].into_boxed_slice(),
             fds: vec![EMPTY; 1024],
             have_pwait2: true,
-            ticks: 0,
+            looks: Looks::new(),
         })
     }
 
     /// Whether a busy core should check for I/O on this tick.
     #[inline]
     pub(crate) fn should_poll(&mut self) -> bool {
-        self.ticks = self.ticks.wrapping_add(1);
-        self.ticks % POLL_EVERY == 0
+        self.looks.due()
     }
 
     /// The entry for `fd`, growing the table to hold it. `None` for a
@@ -977,6 +974,7 @@ impl Driver {
     /// Wait for readiness (up to `timeout`; `None` blocks) and run whatever
     /// became possible.
     pub(super) fn epoll_wait(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
+        let mut any = false;
         loop {
             let Some(ep) = self.ep() else {
                 return Ok(());
@@ -986,6 +984,8 @@ impl Driver {
                 Err(e) if e.raw_os_error() == Some(sys::EINTR) => 0,
                 Err(e) => return Err(e),
             };
+            any |= n > 0;
+            ep.looks.done(any);
             for i in 0..n {
                 let Some(ep) = self.ep() else {
                     return Ok(());

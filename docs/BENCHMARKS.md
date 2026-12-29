@@ -136,6 +136,7 @@ What this shows, and what it does not:
   (939 ms at 5000 connections). kinetio and Monoio serve every connection
   in turn, so p50 and p99 stay close, which is what Little's law predicts
   for a fair server (5000 connections / 61k requests/s ≈ 82 ms).
+  (kinetio no longer goes strictly in turn, see "The order of tasks".)
 * Server CPU per request is noisy between runs (Monoio at 1000 connections
   moved from 13.0 µs to 7.6 µs between the two runs). Profiling shows over
   90% of the server's CPU in the kernel TCP stack for every runtime, and
@@ -891,3 +892,54 @@ trials find that out, so throughput stays as it was:
 
 (± is the standard error.) A limit on the gaps alone, without the trials, cost
 6% in the first row and up to 25% in the second.
+
+## The order of tasks
+
+After 0.3.5, tasks that I/O just woke run first, and 24 of the 64 places in
+every pass go to those that wait longest (docs/DESIGN.md). Before, all ran
+strictly in turn. `load`, 2 server cores and 2 cores for the load generator,
+64-byte echo, on 2026-12-29 on a 4-vCPU x86-64 VM. The speed of this machine
+changes by a factor of two within minutes. So every runtime ran for 0.7 s in
+each round, in a new random order every time. Medians of all rounds (20 with
+5,000 connections, 16 with 1,000 and 100, 12 with one), 0 errors:
+
+| connections | server | requests/s | p50 | p99 | server CPU/request |
+|---:|---|---:|---:|---:|---:|
+| 5,000 | io_uring, strictly in turn | 206,643 | 21.5 ms | 28.8 ms | 9.64 µs |
+| 5,000 | io_uring | 248,868 | 25.4 ms | 32.8 ms | 8.01 µs |
+| 5,000 | epoll, strictly in turn | 189,814 | 26.2 ms | 34.0 ms | 10.50 µs |
+| 5,000 | epoll | 283,348 | 3.3 ms | 49.0 ms | 6.94 µs |
+| 5,000 | tokio | **302,436** | 13.7 ms | 38.2 ms | **6.03 µs** |
+| 5,000 | monoio | 233,416 | 19.3 ms | 30.6 ms | 8.38 µs |
+| 1,000 | io_uring, strictly in turn | 396,512 | 2.5 ms | 3.6 ms | 5.04 µs |
+| 1,000 | io_uring | 422,764 | 2.4 ms | 3.9 ms | 4.69 µs |
+| 1,000 | epoll, strictly in turn | 435,492 | 2.2 ms | 3.6 ms | 4.50 µs |
+| 1,000 | epoll | **450,055** | 1.9 ms | 4.5 ms | **4.35 µs** |
+| 1,000 | tokio | 432,173 | 1.7 ms | 14.4 ms | 4.37 µs |
+| 1,000 | monoio | 412,731 | 2.3 ms | 3.9 ms | 4.81 µs |
+| 100 | io_uring | 515,225 | 192 µs | 323 µs | 3.87 µs |
+| 100 | epoll | **547,590** | 174 µs | 340 µs | **3.66 µs** |
+| 100 | tokio | 475,186 | 208 µs | 432 µs | 4.04 µs |
+| 100 | monoio | 484,186 | 196 µs | 377 µs | 4.11 µs |
+| 1 | io_uring | 42,555 | 18 µs | 46 µs | 22.99 µs |
+| 1 | epoll | **44,746** | 17 µs | 46 µs | 22.02 µs |
+| 1 | tokio | 31,056 | 29 µs | 59 µs | **16.05 µs** |
+| 1 | monoio | 30,670 | 29 µs | 60 µs | 16.74 µs |
+
+* Compared within each round, the new order gives 16% more requests on
+  io_uring and 46% more on epoll with 5,000 connections, for 14% and 32% less
+  CPU time each. The p99 goes up by a fifth on io_uring and by more than half
+  on epoll. With 1,000 connections the requests change by less than the noise,
+  and the p99 on epoll goes up by almost half. With 100 or fewer nothing
+  changes, because all tasks that can run do so in every pass.
+* The longest wait of all with 5,000 connections was 1.2 s on io_uring before,
+  and is 59 ms now. New connections were accepted one per trip around all the
+  others. Monoio shows the same 1.2 s. Tokio's longest wait was 449 ms.
+* With 5,000 connections Tokio still answers the most requests here. Part of
+  that comes from the load generator on the same machine: whenever a client
+  thread has nothing left to do it falls asleep, and waking it costs the
+  server's `send` several microseconds. With clients that never sleep, and a
+  share of 16 instead of 24, io_uring answered 23% more requests than Tokio and
+  epoll 34% more (14 rounds).
+* With one connection kinetio is faster mainly because an idle core polls for
+  up to 50 µs before it sleeps, which also costs the additional CPU time.

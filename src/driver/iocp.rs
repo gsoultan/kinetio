@@ -32,14 +32,10 @@ use std::cell::UnsafeCell;
 use std::io;
 use std::time::Duration;
 
-use super::{Backend, Driver, SlotState, UD_EVENTFD};
+use super::{Backend, Driver, Looks, SlotState, UD_EVENTFD};
 use crate::sys::{self, handles, uring::*, HANDLE, OVERLAPPED, OVERLAPPED_ENTRY, WSABUF};
 
 const EVENTS: usize = 256;
-/// When tasks keep the core busy, look for completions every this many
-/// ticks (most operations complete inline, so this only bounds latency for
-/// those that waited).
-const POLL_EVERY: u32 = 16;
 const INFINITE: u32 = u32::MAX;
 const WAIT_TIMEOUT: i32 = 258;
 /// `ERROR_MORE_DATA`: a datagram longer than the buffer (it is cut, as on
@@ -114,7 +110,7 @@ pub(crate) struct Iocp {
     events: Box<[OVERLAPPED_ENTRY]>,
     /// Handle to the AFD driver for readiness polls, opened on first use.
     afd: HANDLE,
-    ticks: u32,
+    looks: Looks,
     /// The last listener seen and its address family, so `AcceptEx` can
     /// make a socket of the right kind without asking each time.
     listener: (i32, u16),
@@ -131,7 +127,7 @@ impl Iocp {
             port: sys::handle(port),
             events: vec![OVERLAPPED_ENTRY::zeroed(); EVENTS].into_boxed_slice(),
             afd: std::ptr::null_mut(),
-            ticks: 0,
+            looks: Looks::new(),
             listener: (-1, 0),
             timer: sys::HiResTimer::new(),
         })
@@ -140,8 +136,7 @@ impl Iocp {
     /// Whether a busy core should check for completions on this tick.
     #[inline]
     pub(crate) fn should_poll(&mut self) -> bool {
-        self.ticks = self.ticks.wrapping_add(1);
-        self.ticks % POLL_EVERY == 0
+        self.looks.due()
     }
 
     fn afd(&mut self) -> io::Result<HANDLE> {
@@ -780,6 +775,7 @@ impl Driver {
     /// Wait for completions (up to `timeout`; `None` blocks) and finish
     /// their operations.
     pub(super) fn iocp_wait(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
+        let mut any = false;
         loop {
             let io = self.io();
             let mut armed = false;
@@ -821,6 +817,8 @@ impl Driver {
                     e => return Err(io::Error::from_raw_os_error(e)),
                 }
             }
+            any |= n > 0;
+            io.looks.done(any);
             for i in 0..n as usize {
                 let io = self.io();
                 let e = io.events[i];
