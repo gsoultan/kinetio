@@ -686,20 +686,22 @@ impl Driver {
         }
     }
 
-    /// Whether `IORING_OP_POLL_ADD` reports the socket's current state.
-    /// io_uring's does, and so does the IOCP backend's (an AFD poll); the
-    /// epoll and kqueue emulation reports edges seen since the last
-    /// `EAGAIN`, so callers there must not skip that `EAGAIN`.
+    /// Whether `IORING_OP_POLL_ADD` finds out about a descriptor without a
+    /// call for just that. epoll and kqueue have to be asked if the driver
+    /// does not know how things are.
     #[inline]
     pub(crate) fn level_poll(&self) -> bool {
         !matches!(self.backend, Backend::Epoll(_))
     }
 
-    /// Tell the epoll emulation that `fd` may have room for a write, after
-    /// one that did not go through the driver.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn set_writable(&mut self, fd: i32) {
-        self.ep_set_ready(fd, true, true);
+    /// Tell the driver that an operation on `fd` has just failed because it
+    /// would block, one that did not go through the driver. That spares
+    /// epoll and kqueue a call when somebody waits for readiness next.
+    #[inline]
+    pub(crate) fn would_block(&mut self, fd: i32, write: bool) {
+        if let Backend::Epoll(ep) = &mut self.backend {
+            ep.would_block(fd, write);
+        }
     }
 
     pub(crate) fn kind_name(&self) -> &'static str {

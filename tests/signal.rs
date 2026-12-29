@@ -42,6 +42,16 @@ fn main() {
             });
             assert_eq!(sigs.recv().await.unwrap(), Signal::User2);
             sender.await.unwrap();
+            // The next wait is no different, and does nothing until then.
+            let before = kinetio::stats().completions;
+            let sender = kinetio::spawn(async move {
+                kinetio::time::sleep(std::time::Duration::from_millis(20)).await;
+                send("USR1");
+            });
+            assert_eq!(sigs.recv().await.unwrap(), Signal::User1);
+            sender.await.unwrap();
+            let done = kinetio::stats().completions - before;
+            assert!(done < 10, "{done} completions for one signal");
             // A blocked signal nobody watches does not end the process.
             send("HUP");
             kinetio::time::sleep(std::time::Duration::from_millis(20)).await;

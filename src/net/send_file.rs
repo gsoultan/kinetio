@@ -26,20 +26,16 @@ pub(super) async fn send_file(socket: &Fd, file: File, pos: u64, len: u64) -> Bu
     }
     let fd = socket.0;
     let mut file = file;
-    // Wait for room here and not on a pool thread, of which slow receivers
-    // could otherwise take up any number. The epoll backend knows about room
-    // only once a send has failed for the lack of it.
-    let mut wait = crate::runtime::try_with_driver(|d| d.level_poll()).unwrap_or(false);
     loop {
-        if std::mem::replace(&mut wait, true) {
-            let room = Op::submit((), |_, _| {
-                let mut sqe = io_uring_sqe::new(IORING_OP_POLL_ADD, fd);
-                sqe.op_flags = POLLOUT;
-                sqe
-            });
-            if let Err(e) = room.await.0.result() {
-                return (Err(e), file);
-            }
+        // Wait for room here and not on a pool thread, of which slow
+        // receivers could otherwise take up any number.
+        let room = Op::submit((), |_, _| {
+            let mut sqe = io_uring_sqe::new(IORING_OP_POLL_ADD, fd);
+            sqe.op_flags = POLLOUT;
+            sqe
+        });
+        if let Err(e) = room.await.0.result() {
+            return (Err(e), file);
         }
         // The pool thread gets its own descriptor: if this future is
         // dropped, the caller's may be closed and its number used again.
@@ -59,11 +55,7 @@ pub(super) async fn send_file(socket: &Fd, file: File, pos: u64, len: u64) -> Bu
         .await;
         file = back;
         match sent {
-            Ok(n) => {
-                // The wait used up what the epoll backend knew.
-                crate::runtime::try_with_driver(|d| d.set_writable(fd));
-                return (Ok(n as u64), file);
-            }
+            Ok(n) => return (Ok(n as u64), file),
             Err(e) if matches!(e.kind(), Interrupted | WouldBlock | TimedOut) => {}
             Err(e) if matches!(e.raw_os_error(), Some(sys::EINVAL | sys::ENOSYS)) => {
                 return copy(socket, file, pos, len).await;
