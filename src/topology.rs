@@ -117,6 +117,7 @@ mod tests {
         assert_eq!(parse_cpu_list("x,3-1, 2 - 3 ,7"), vec![2, 3, 7]);
     }
 
+    #[cfg_attr(miri, ignore = "Miri has a machine of its own")]
     #[test]
     fn every_allowed_cpu_is_on_a_node() {
         let mut all: Vec<usize> = numa_nodes().into_iter().flat_map(|n| n.cpus).collect();

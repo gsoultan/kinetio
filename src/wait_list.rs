@@ -328,7 +328,7 @@ mod tests {
         let mut out: Vec<(Ticket, Arc<Count>, Fate)> = Vec::new();
         // Counters of the waiters, in order.
         let mut waiting: Vec<Arc<Count>> = Vec::new();
-        for step in 0..100_000 {
+        for step in 0..if cfg!(miri) { 200 } else { 100_000 } {
             // Grow for a while, then shrink.
             let grow = if step / 5000 % 2 == 0 { 6 } else { 2 };
             match rng() % 10 {
@@ -386,8 +386,9 @@ mod tests {
             }
             list.0.borrow().entries.capacity()
         };
-        let peak = room(10_000, 1);
-        assert_eq!(room(10_000, 20), peak);
+        let many = if cfg!(miri) { 100 } else { 10_000 };
+        let peak = room(many, 1);
+        assert_eq!(room(many, 20), peak);
         assert_eq!(room(1, 20), KEEP);
     }
 

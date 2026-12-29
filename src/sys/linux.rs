@@ -155,7 +155,75 @@ compile_error!("kinetio supports Linux on x86_64, aarch64, riscv64 and loongarch
 // Raw syscall entry
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
+/// Miri interprets the code to find undefined behaviour in it. It cannot run
+/// assembly, but it plays the part of the C library for some functions, and
+/// those are enough for cores with the epoll driver. Everything else is a
+/// system call the kernel does not have.
+#[cfg(miri)]
+unsafe fn raw6(n: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, _: usize) -> isize {
+    use std::ffi::c_void;
+    extern "C" {
+        fn __errno_location() -> *mut i32;
+        fn read(fd: i32, buf: *mut c_void, len: usize) -> isize;
+        fn write(fd: i32, buf: *const c_void, len: usize) -> isize;
+        fn close(fd: i32) -> i32;
+        fn eventfd(value: u32, flags: i32) -> i32;
+        fn epoll_create1(flags: i32) -> i32;
+        fn epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut epoll_event) -> i32;
+        fn epoll_wait(epfd: i32, events: *mut epoll_event, max: i32, timeout: i32) -> i32;
+        fn socket(family: i32, ty: i32, protocol: i32) -> i32;
+        fn socketpair(family: i32, ty: i32, protocol: i32, fds: *mut i32) -> i32;
+        fn bind(fd: i32, addr: *const c_void, len: u32) -> i32;
+        fn listen(fd: i32, backlog: i32) -> i32;
+        fn accept4(fd: i32, addr: *mut c_void, len: *mut u32, flags: i32) -> i32;
+        fn connect(fd: i32, addr: *const c_void, len: u32) -> i32;
+        fn getsockname(fd: i32, addr: *mut c_void, len: *mut u32) -> i32;
+        fn getpeername(fd: i32, addr: *mut c_void, len: *mut u32) -> i32;
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const c_void, len: u32) -> i32;
+        fn getsockopt(fd: i32, level: i32, name: i32, value: *mut c_void, len: *mut u32) -> i32;
+        fn shutdown(fd: i32, how: i32) -> i32;
+        fn recv(fd: i32, buf: *mut c_void, len: usize, flags: i32) -> isize;
+        fn send(fd: i32, buf: *const c_void, len: usize, flags: i32) -> isize;
+    }
+    let [i1, i2, i3, i4] = [a1, a2, a3, a4].map(|a| a as i32);
+    let [p2, p3, p4] = [a2, a3, a4].map(|a| a as *mut c_void);
+    // SAFETY: the caller upholds this function's safety contract, and these functions take what
+    // the system calls of the same name take.
+    let ret = unsafe {
+        match n {
+            nr::READ => read(i1, p2, a3),
+            nr::WRITE => write(i1, p2, a3),
+            nr::CLOSE => close(i1) as isize,
+            // Nothing here ever blocks, as that cannot be changed later.
+            nr::FCNTL if a2 == F_GETFL => O_NONBLOCK as isize,
+            nr::EVENTFD2 => eventfd(a1 as u32, i2 | EFD_NONBLOCK as i32) as isize,
+            nr::EPOLL_CREATE1 => epoll_create1(i1) as isize,
+            nr::EPOLL_CTL => epoll_ctl(i1, i2, i3, p4.cast()) as isize,
+            nr::EPOLL_PWAIT => epoll_wait(i1, p2.cast(), i3, i4) as isize,
+            nr::SOCKET => socket(i1, i2 | SOCK_NONBLOCK as i32, i3) as isize,
+            nr::SOCKETPAIR => socketpair(i1, i2 | SOCK_NONBLOCK as i32, i3, p4.cast()) as isize,
+            nr::BIND => bind(i1, p2, a3 as u32) as isize,
+            nr::LISTEN => listen(i1, i2) as isize,
+            nr::ACCEPT4 => accept4(i1, p2, p3.cast(), i4) as isize,
+            nr::CONNECT => connect(i1, p2, a3 as u32) as isize,
+            nr::GETSOCKNAME => getsockname(i1, p2, p3.cast()) as isize,
+            nr::GETPEERNAME => getpeername(i1, p2, p3.cast()) as isize,
+            nr::SETSOCKOPT => setsockopt(i1, i2, i3, p4, a5 as u32) as isize,
+            nr::GETSOCKOPT => getsockopt(i1, i2, i3, p4, a5 as *mut u32) as isize,
+            nr::SHUTDOWN => shutdown(i1, i2) as isize,
+            nr::RECVFROM if a5 == 0 => recv(i1, p2, a3, i4),
+            nr::SENDTO if a5 == 0 => send(i1, p2, a3, i4 & !(MSG_WAITALL as i32)),
+            _ => return -(ENOSYS as isize),
+        }
+    };
+    if ret == -1 {
+        // SAFETY: a thread may always read its own `errno`.
+        return -(unsafe { *__errno_location() } as isize);
+    }
+    ret
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline(always)]
 unsafe fn raw6(
     n: usize,
@@ -186,7 +254,7 @@ unsafe fn raw6(
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline(always)]
 unsafe fn raw6(
     n: usize,
@@ -215,7 +283,7 @@ unsafe fn raw6(
     }
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline(always)]
 unsafe fn raw6(
     n: usize,
@@ -244,7 +312,7 @@ unsafe fn raw6(
     }
 }
 
-#[cfg(target_arch = "loongarch64")]
+#[cfg(all(target_arch = "loongarch64", not(miri)))]
 #[inline(always)]
 unsafe fn raw6(
     n: usize,

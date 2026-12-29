@@ -1,7 +1,10 @@
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::times;
 use kinetio::sync::{mpsc, oneshot};
 use kinetio::{spawn, Builder};
 
@@ -54,7 +57,7 @@ fn oneshot_unread_value_is_dropped() {
 
 #[test]
 fn oneshot_across_threads() {
-    for _ in 0..1000 {
+    for _ in 0..times(1000) {
         let (tx, rx) = oneshot::channel();
         let t = std::thread::spawn(move || tx.send(7u64).unwrap());
         assert_eq!(kinetio::block_on(rx), Ok(7));
@@ -64,10 +67,11 @@ fn oneshot_across_threads() {
 
 #[test]
 fn mpsc_in_order_and_ends() {
+    const N: usize = times(1_000);
     kinetio::block_on(async {
         let (tx, mut rx) = mpsc::channel(4);
         spawn(async move {
-            for i in 0..1000u32 {
+            for i in 0..N {
                 tx.send(i).await.unwrap();
             }
         });
@@ -76,7 +80,7 @@ fn mpsc_in_order_and_ends() {
             assert_eq!(v, next);
             next += 1;
         }
-        assert_eq!(next, 1000);
+        assert_eq!(next, N);
     });
 }
 
@@ -99,7 +103,7 @@ fn mpsc_try_send_full_and_closed() {
 
 #[test]
 fn mpsc_many_producers_across_cores() {
-    const PER: u64 = 50_000;
+    const PER: u64 = times(50_000) as u64;
     let (tx, rx) = mpsc::channel::<u64>(64);
     let rx = std::sync::Mutex::new(Some(rx));
     let senders = std::sync::Mutex::new(vec![tx.clone(), tx.clone(), tx]);
@@ -159,7 +163,7 @@ fn mpsc_dropping_receiver_drops_values_and_frees_senders() {
 /// exercises the receiver's waiting bit and the senders' wait queue.
 #[test]
 fn mpsc_tiny_ring_stress_across_cores() {
-    const PER: u64 = 50_000;
+    const PER: u64 = times(50_000) as u64;
     for cap in [1usize, 2, 8] {
         let (tx, rx) = kinetio::sync::mpsc::channel::<u64>(cap);
         // One sender per producing core; the original is dropped here.
@@ -263,7 +267,7 @@ fn mpsc_repolled_sender_does_not_starve_others() {
 /// forever.
 #[test]
 fn mpsc_a_value_does_not_outlive_the_receiver() {
-    let rounds = 20_000;
+    let rounds = times(20_000);
     for round in 0..rounds {
         let (tx, rx) = mpsc::channel::<oneshot::Sender<()>>(4);
         let start = Arc::new(std::sync::Barrier::new(2));
@@ -309,7 +313,7 @@ fn mpsc_a_closed_channel_ends_once_drained() {
 /// Serving a sender that waits must not cost more the more others wait.
 #[test]
 fn mpsc_a_crowd_of_waiting_senders_is_served() {
-    const N: usize = 50_000;
+    const N: usize = times(50_000);
     let start = std::time::Instant::now();
     kinetio::block_on(async {
         let (tx, mut rx) = mpsc::channel(2);

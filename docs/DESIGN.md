@@ -42,6 +42,10 @@ intrusive links for run queues and the core's task list, and the join waker.
   one store; completion drops two references in one atomic step.
 * `JoinHandle` is `!Send`. For local tasks the join waker is used without
   atomics, so awaiting a local task does no atomic waker exchange.
+* A wake-up always ends in a write to the task's state, also when the task is
+  queued already. If it only read the flag, the CPU could do that before the
+  waker's earlier writes reach other CPUs. The core could then poll without
+  seeing them, and nobody would wake the task again.
 * Tasks point at their core by raw pointer. Instead of a refcount per task,
   each core counts the tasks it took and those it saw freed. If any outlive
   the runtime (a waker kept on another thread, for example), the count of the
@@ -386,8 +390,12 @@ frees the block. Starting a pool thread still allocates.
   referenced (a `JoinHandle` or waker kept elsewhere) keeps its small
   shared state alive, because tasks point at it without a reference
   count; the last of those tasks to go frees it.
-* Miri cannot run kinetio's tests, since every one of them makes raw
-  syscalls through inline assembly.
+* `ci/miri.sh` runs the unit tests and the tests of tasks, join sets,
+  channels, timers, panics and TCP under Miri, which finds undefined
+  behaviour and data races, and lets loads return every old value that the
+  memory model allows. Miri cannot run inline assembly. So there the few
+  system calls that a core with the epoll driver needs go to the C library
+  functions that Miri knows. io_uring, files and UDP are not covered.
 
 ## Errors, not panics
 

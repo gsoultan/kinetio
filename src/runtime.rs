@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
 use std::pin::{pin, Pin};
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,6 +22,10 @@ use crate::trial::Trial;
 /// Tasks run per scheduler tick before the core checks I/O, timers and
 /// cross-thread work again.
 const BUDGET: usize = 64;
+
+/// Submission entries of a core, unless the program sets another number. Few
+/// under Miri, where setting up a thousand takes seconds.
+const ENTRIES: u32 = if cfg!(miri) { 16 } else { 1024 };
 
 /// Reads, writes and channel messages one task may finish in one poll. A
 /// task whose socket or channel always has more for it would otherwise never
@@ -141,6 +145,33 @@ pub(crate) struct Core {
     trial: Trial,
     /// Failed calls into the kernel's I/O interface in a row.
     io_failures: Cell<u32>,
+}
+
+/// Owns a core. A `Box` would claim to be the only way to its content each
+/// time it is moved, but `CURRENT` and `CORES` point there too.
+struct OwnedCore(NonNull<Core>);
+
+impl OwnedCore {
+    fn new(core: Core) -> OwnedCore {
+        OwnedCore(NonNull::from(Box::leak(Box::new(core))))
+    }
+}
+
+impl std::ops::Deref for OwnedCore {
+    type Target = Core;
+
+    fn deref(&self) -> &Core {
+        // SAFETY: the pointer is from `new`, and only `drop` frees the core.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl Drop for OwnedCore {
+    fn drop(&mut self) {
+        // SAFETY: `new` leaked this box, and nobody uses the core any more: it is not the
+        // current one, and takes itself off the list of cores.
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+    }
 }
 
 /// Names a core. No two cores of a process ever have the same name, also not
@@ -435,12 +466,12 @@ pub(crate) unsafe fn unlink_owned(h: TaskRef) {
 }
 
 impl Core {
-    fn new(
+    fn create(
         builder: &Builder,
         shared: Arc<Shared>,
         siblings: Arc<[Arc<Shared>]>,
         injector: Arc<Injector>,
-    ) -> io::Result<Box<Core>> {
+    ) -> io::Result<OwnedCore> {
         let mut driver = Driver::new(builder.entries, shared.eventfd, builder.driver)?;
         if let Some((count, size)) = builder.buffer_ring {
             driver.setup_pool(count, size)?;
@@ -460,7 +491,7 @@ impl Core {
             None => None,
         };
         let shared_ptr = Arc::as_ptr(&shared);
-        let core = Box::new(Core {
+        let core = OwnedCore::new(Core {
             home: Home::new(),
             next: Cell::new(CORES.with(Cell::get)),
             shared,
@@ -1006,7 +1037,7 @@ impl Builder {
     /// [`DriverKind::Auto`], and no fixed or provided buffers.
     pub fn new() -> Builder {
         Builder {
-            entries: 1024,
+            entries: ENTRIES,
             workers: sys::allowed_cpus().len().max(1),
             pin: true,
             fixed_buffers: None,
@@ -1175,7 +1206,7 @@ impl Builder {
         let shared = Shared::new(0)?;
         let siblings: Arc<[Arc<Shared>]> = Arc::from(vec![shared.clone()]);
         Ok(Runtime {
-            core: Core::new(self, shared, siblings, Arc::new(Injector::new(1)))?,
+            core: Core::create(self, shared, siblings, Arc::new(Injector::new(1)))?,
             _not_send: PhantomData,
         })
     }
@@ -1236,14 +1267,18 @@ impl Builder {
                             let Some(shared) = siblings.get(i).cloned() else {
                                 return Err(io::Error::other("kinetio: core index out of range"));
                             };
-                            let core =
-                                match Core::new(self, shared.clone(), siblings, injector.clone()) {
-                                    Ok(core) => core,
-                                    Err(e) => {
-                                        abandon_core(&shared, &injector);
-                                        return Err(e);
-                                    }
-                                };
+                            let core = match Core::create(
+                                self,
+                                shared.clone(),
+                                siblings,
+                                injector.clone(),
+                            ) {
+                                Ok(core) => core,
+                                Err(e) => {
+                                    abandon_core(&shared, &injector);
+                                    return Err(e);
+                                }
+                            };
                             let rt = Runtime {
                                 core,
                                 _not_send: PhantomData,
@@ -1369,7 +1404,7 @@ impl Future for AllFinished<'_> {
 /// Dropping it cancels every task still on it and waits (up to a few
 /// seconds) for the kernel to release their I/O buffers.
 pub struct Runtime {
-    core: Box<Core>,
+    core: OwnedCore,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -1802,7 +1837,7 @@ mod tests {
             let core = shared.clone();
             rt.block_on(async move {
                 // Ends the sleep without help from the other thread.
-                let bell = crate::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let bell = crate::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 let addr = bell.local_addr().unwrap();
                 let task = spawn(std::future::poll_fn(move |cx| {
                     if done.load(Acquire) {
@@ -1812,7 +1847,7 @@ mod tests {
                     send.send((waker, core.clone(), addr)).unwrap();
                     Poll::Pending
                 }));
-                bell.recv_from(vec![0; 1]).await.0.unwrap();
+                bell.accept().await.unwrap();
                 task.await.unwrap();
             });
             drop(rt);
@@ -1827,8 +1862,7 @@ mod tests {
         BEFORE_WAKE.set(Some(Box::new({
             let gone = gone.clone();
             move || {
-                let ring = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-                ring.send_to(b"x", bell).unwrap();
+                std::net::TcpStream::connect(bell).unwrap();
                 let shared = core.join().unwrap();
                 assert!(shared.strong_count() > 0, "about to use freed memory");
                 *gone.borrow_mut() = Some(shared);

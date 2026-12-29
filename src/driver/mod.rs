@@ -119,7 +119,9 @@ impl Backend {
     }
 }
 
-const CHUNK: usize = 1024;
+/// Slots are made this many at a time. Fewer under Miri, for which a thousand
+/// is a lot of work.
+const CHUNK: usize = if cfg!(miri) { 16 } else { 1024 };
 /// CQEs with this user_data carry nothing we wait for.
 const UD_IGNORE: u64 = u64::MAX;
 /// The internal eventfd read used for cross-thread wakeups.

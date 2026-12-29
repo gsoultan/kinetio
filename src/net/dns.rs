@@ -1126,6 +1126,7 @@ mod tests {
         assert_eq!(a.ttl, Some(60));
     }
 
+    #[cfg_attr(miri, ignore = "slow, and nothing in it is unsafe")]
     #[test]
     fn cache_hits_expiry_and_bound() {
         let ans = Answer {
@@ -1217,6 +1218,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "slow, and nothing in it is unsafe")]
     #[test]
     fn compression_loops_and_garbage_do_not_panic() {
         let mut m = answer(
