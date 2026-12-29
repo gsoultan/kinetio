@@ -150,6 +150,25 @@ fn a_dropped_listing_fails() {
 }
 
 #[test]
+fn start_sync_changes_nothing() {
+    let dir = Dir::new("start_sync");
+    let path = dir.0.join("file");
+    kinetio::block_on(async move {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        let file = options.open(&path).await.unwrap();
+        for (pos, len) in [(0, 1), (0, 0), (1 << 20, u32::MAX)] {
+            let (result, _) = file.write_all_at(vec![7; 100_000], pos).await;
+            result.unwrap();
+            file.start_sync(pos, len).await.unwrap();
+        }
+        assert_eq!(file.metadata().await.unwrap().len(), (1 << 20) + 100_000);
+        let (result, content) = file.read_at(Vec::with_capacity(10), 1 << 20).await;
+        assert_eq!((result.unwrap(), &content[..]), (10, &[7; 10][..]));
+    });
+}
+
+#[test]
 fn allocate_keeps_the_length() {
     let dir = Dir::new("allocate");
     let path = dir.0.join("file");

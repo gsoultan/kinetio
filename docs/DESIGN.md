@@ -265,8 +265,9 @@ frees the block. Starting a pool thread still allocates.
      returns the sender as an inline `UnixAddr`. `fs::metadata` calls
      `statx` inline (see Known limits for why).
    * Paths and directories. Done: `fs::rename`, `remove_file`,
-     `remove_dir`, `create_dir` and `File::allocate` submit
-     `IORING_OP_RENAMEAT`, `UNLINKAT`, `MKDIRAT` and `FALLOCATE`; on epoll
+     `remove_dir`, `create_dir`, `File::allocate` and `File::start_sync`
+     submit `IORING_OP_RENAMEAT`, `UNLINKAT`, `MKDIRAT`, `FALLOCATE` and
+     `SYNC_FILE_RANGE`; on epoll
      they are direct system calls and on other systems they run on the
      blocking pool. `MKDIRAT` came with Linux 5.15, so `create_dir` falls
      back to the pool on older kernels. Paths are copied into a recycled
