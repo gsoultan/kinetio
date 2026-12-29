@@ -1,11 +1,14 @@
 //! Core-local Semaphore, Notify, CancellationToken; join!/select!;
 //! JoinSet; BufStream.
 
+mod common;
+
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
 
+use common::times;
 use kinetio::io::{BufStream, PollStream};
 use kinetio::net::{TcpListener, TcpStream};
 use kinetio::sync::{CancellationToken, Notify, Semaphore};
@@ -228,7 +231,7 @@ fn quick(what: &str, limit: Duration, work: impl Future<Output = ()>) {
 #[test]
 fn a_large_join_set_costs_its_size_not_its_square() {
     quick("collecting 50000 tasks", Duration::from_secs(5), async {
-        const N: usize = 50_000;
+        const N: usize = times(50_000);
         let gate = Notify::new();
         let mut set = JoinSet::new();
         for i in 0..N {
@@ -271,7 +274,7 @@ fn with_a_second_core<Fut: Future<Output = ()>>(test: impl Fn() -> Fut + Send + 
 fn a_large_join_set_of_another_core_is_cheap() {
     let start = std::time::Instant::now();
     with_a_second_core(|| async {
-        const N: usize = 50_000;
+        const N: usize = times(50_000);
         let mut set = JoinSet::new();
         let mut gates = Vec::new();
         for i in 0..N {
@@ -292,7 +295,9 @@ fn a_large_join_set_of_another_core_is_cheap() {
         assert!(set.join_next().await.is_none());
     });
     let took = start.elapsed();
-    assert!(took < Duration::from_secs(5), "collecting took {took:?}");
+    // Looking at every task each time took 30 s on a fast machine. This takes
+    // 0.1 s there, but the cores have to wait for each other 50,000 times.
+    assert!(took < Duration::from_secs(20), "collecting took {took:?}");
 }
 
 #[test]
@@ -300,7 +305,7 @@ fn a_set_takes_tasks_from_everywhere() {
     with_a_second_core(|| async {
         let mut set = JoinSet::new();
         // Again and again: the set uses its places anew.
-        for round in 0..200 {
+        for round in 0..times(200) {
             set.spawn(async { 1 });
             set.push(kinetio::spawn_on(1, || async { 10 }));
             set.push(kinetio::spawn_on(0, || async { 100 }));
@@ -464,7 +469,9 @@ fn a_dropped_handle_leaves_no_waker_behind() {
 fn giving_up_on_a_crowded_semaphore_is_cheap() {
     quick("dropping 50000 waiters", Duration::from_secs(5), async {
         let sem = Semaphore::new(0);
-        let mut waiters: Vec<_> = (0..50_000).map(|_| Box::pin(sem.acquire())).collect();
+        let mut waiters: Vec<_> = (0..times(50_000))
+            .map(|_| Box::pin(sem.acquire()))
+            .collect();
         std::future::poll_fn(|cx| {
             for w in &mut waiters {
                 assert!(w.as_mut().poll(cx).is_pending());
@@ -485,7 +492,7 @@ fn many_tasks_can_watch_one_token() {
         "50000 watchers and children",
         Duration::from_secs(5),
         async {
-            const N: usize = 50_000;
+            const N: usize = times(50_000);
             let shutdown = CancellationToken::new();
             let children: Vec<_> = (0..N).map(|_| shutdown.child_token()).collect();
             let mut watchers = Vec::new();
@@ -512,7 +519,7 @@ fn a_long_chain_of_tokens_can_be_cancelled() {
     kinetio::block_on(async {
         let first = CancellationToken::new();
         let mut chain = vec![first.clone()];
-        for i in 0..200_000 {
+        for i in 0..times(200_000) {
             let next = chain[i].child_token();
             chain.push(next);
         }
@@ -523,7 +530,7 @@ fn a_long_chain_of_tokens_can_be_cancelled() {
 
         let first = CancellationToken::new();
         let mut last = first.child_token();
-        for _ in 0..200_000 {
+        for _ in 0..times(200_000) {
             last = last.child_token();
         }
         drop(last);

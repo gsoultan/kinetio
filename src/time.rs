@@ -553,6 +553,7 @@ mod tests {
 
     /// Every timer fires at the first step at or after its deadline, never
     /// before, across all levels and with uneven jumps in time.
+    #[cfg_attr(miri, ignore = "slow, and nothing in it is unsafe")]
     #[test]
     fn wheel_fires_exactly_when_due() {
         let waker = Waker::noop();

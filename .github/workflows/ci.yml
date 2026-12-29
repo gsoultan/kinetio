@@ -95,6 +95,14 @@ jobs:
           CARGO_TARGET_DIR: target/tsan
           TSAN_OPTIONS: halt_on_error=1 report_signal_unsafe=0 suppressions=${{ github.workspace }}/ci/tsan.supp
 
+  miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal --component miri --component rust-src
+      - run: ci/miri.sh
+
   freebsd:
     # kqueue, the FreeBSD constants and `struct kevent` layout, run for real.
     runs-on: ubuntu-24.04

@@ -602,7 +602,7 @@ fn a_waker_that_panics_does_not_repeat_completions() {
                 let enter = rt.block_on(async { server.recv_stream() });
                 enter.unwrap()
             });
-            for round in 0u8..20 {
+            for round in 0..if cfg!(miri) { 2 } else { 20 } {
                 let mut read = None;
                 calm(&mut || {
                     rt.block_on(async {
@@ -676,6 +676,7 @@ fn a_waker_may_drop_the_handle_it_waits_with() {
     });
 }
 
+#[cfg_attr(miri, ignore = "fills too much memory")]
 #[test]
 fn extreme_settings_are_not_fatal() {
     for (kind, name) in common::drivers() {
