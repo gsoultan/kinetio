@@ -61,6 +61,47 @@ impl AtomicWaker {
         }
     }
 
+    /// Take the waker, without atomics.
+    ///
+    /// # Safety
+    /// No other thread may use `self` at the same time, here and in the two
+    /// functions below.
+    #[inline]
+    pub(crate) unsafe fn take_unshared(&self) -> Option<Waker> {
+        // SAFETY: the caller guarantees that nobody else touches the cell.
+        unsafe { (*self.waker.get()).take() }
+    }
+
+    /// Put `w` in place of the waker that is returned.
+    ///
+    /// # Safety
+    /// See [`take_unshared`](Self::take_unshared).
+    #[inline]
+    pub(crate) unsafe fn set_unshared(&self, w: Waker) -> Option<Waker> {
+        // SAFETY: the caller guarantees that nobody else touches the cell.
+        unsafe { (*self.waker.get()).replace(w) }
+    }
+
+    /// [`register`](Self::register) without atomics.
+    ///
+    /// # Safety
+    /// See [`take_unshared`](Self::take_unshared).
+    #[inline]
+    pub(crate) unsafe fn register_unshared(&self, w: &Waker) {
+        // SAFETY: the caller guarantees that nobody else touches the cell. No reference to it
+        // is held while a waker is cloned or dropped, which may run other code.
+        unsafe {
+            if (*self.waker.get())
+                .as_ref()
+                .is_some_and(|old| old.will_wake(w))
+            {
+                return;
+            }
+            let new = w.clone();
+            drop(self.set_unshared(new));
+        }
+    }
+
     /// Take the registered waker, if any.
     pub(crate) fn take(&self) -> Option<Waker> {
         match self.state.fetch_or(WAKING, AcqRel) {
@@ -77,7 +118,7 @@ impl AtomicWaker {
 
     pub(crate) fn wake(&self) {
         if let Some(w) = self.take() {
-            w.wake();
+            crate::task::wake(w);
         }
     }
 }

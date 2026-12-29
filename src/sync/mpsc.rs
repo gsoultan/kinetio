@@ -3,9 +3,9 @@
 //! Values travel through a fixed ring of slots allocated when the channel
 //! is created, so sending and receiving never allocate. Senders claim slots
 //! with one compare-and-swap, which also tells them whether the receiver
-//! is waiting, so a send costs one atomic read-modify-write and wakes the
-//! receiver only when it is actually waiting. Senders that find the ring full wait in a queue that is only
-//! touched on that slow path.
+//! is waiting or gone, so a send costs one atomic read-modify-write and
+//! wakes the receiver only when it is actually waiting. Senders that find
+//! the ring full wait in a queue that is only touched on that slow path.
 //!
 //! ```
 //! # kinetio::block_on(async {
@@ -24,16 +24,16 @@
 //! ```
 
 use std::cell::{Cell, UnsafeCell};
-use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::mem::MaybeUninit;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{ready, Context, Poll, Waker};
 
 use crate::atomic_waker::AtomicWaker;
+use crate::wait_list::{Fate, Ticket, Waiting};
 
 /// Keeps the producers' and the consumer's hot counters on separate cache
 /// lines.
@@ -41,30 +41,37 @@ use crate::atomic_waker::AtomicWaker;
 struct Padded<T>(T);
 
 struct Slot<T> {
-    /// `pos` when free for the sender claiming `pos`; `pos + 1` once that
-    /// sender has written it.
+    /// The position this slot is free for, or, once that position's sender
+    /// has written it, that plus `WRITTEN`.
     seq: AtomicUsize,
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
-/// Low bit of `tail`: the receiver found the ring empty and waits.
+/// Positions in the endless sequence of values count in steps of this. That
+/// leaves the low bits free for flags, and all counting may wrap around.
+const STEP: usize = 4;
+/// In `Slot::seq`: the value is there.
+const WRITTEN: usize = 1;
+/// In `Chan::tail`: the receiver found the ring empty and waits.
 const RX_WAITING: usize = 1;
+/// In `Chan::tail`: no more values will come, because the receiver is gone
+/// or refuses them, or because every sender is gone. Nothing can be claimed
+/// after this is set.
+const CLOSED: usize = 2;
 
 struct Chan<T> {
-    /// Next position to claim, shifted left by one, plus `RX_WAITING`.
+    /// Next position to claim, plus `RX_WAITING` and `CLOSED`.
     tail: Padded<AtomicUsize>,
-    /// Receiver only.
+    /// Next position to receive. Receiver only.
     head: Padded<Cell<usize>>,
     slots: Box<[Slot<T>]>,
     mask: usize,
     senders: AtomicUsize,
-    rx_closed: AtomicBool,
     rx_waker: AtomicWaker,
-    /// Senders waiting for room, by ticket. Slow path only.
-    tx_waiters: Mutex<VecDeque<(u64, Waker)>>,
-    tx_waiting: AtomicUsize,
-    /// Hands out the tickets that name entries in `tx_waiters`.
-    next_ticket: AtomicU64,
+    /// Senders waiting for room. Slow path only.
+    tx_waiters: Mutex<Waiting>,
+    /// Whether there are any.
+    tx_waiting: AtomicBool,
 }
 
 // SAFETY: values only move through the slots (a sender writes a slot it claimed, the receiver
@@ -74,18 +81,17 @@ unsafe impl<T: Send> Send for Chan<T> {}
 // SAFETY: see `Send` above.
 unsafe impl<T: Send> Sync for Chan<T> {}
 
-/// Create a channel holding up to `capacity` values (rounded up to a power
-/// of two, and at least 2: with a single slot, "written" and "free again"
-/// would look the same to the ring).
+/// Create a channel holding up to `capacity` values, rounded up to a power
+/// of two and at least 2.
 ///
 /// # Panics
-/// If `capacity` is 0.
+/// If there cannot be a ring that large, as `Vec::with_capacity`.
 pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
-    assert!(capacity > 0, "mpsc capacity must be at least 1");
-    let cap = capacity.next_power_of_two().max(2);
+    let most = 1 << (usize::BITS - 3);
+    let cap = capacity.clamp(2, most).next_power_of_two();
     let slots = (0..cap)
         .map(|i| Slot {
-            seq: AtomicUsize::new(i),
+            seq: AtomicUsize::new(i * STEP),
             value: UnsafeCell::new(MaybeUninit::uninit()),
         })
         .collect();
@@ -95,41 +101,46 @@ pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
         slots,
         mask: cap - 1,
         senders: AtomicUsize::new(1),
-        rx_closed: AtomicBool::new(false),
         rx_waker: AtomicWaker::new(),
-        tx_waiters: Mutex::new(VecDeque::new()),
-        tx_waiting: AtomicUsize::new(0),
-        next_ticket: AtomicU64::new(0),
+        tx_waiters: Mutex::new(Waiting::new()),
+        tx_waiting: AtomicBool::new(false),
     });
     (Sender { chan: chan.clone() }, Receiver { chan })
 }
 
 impl<T> Chan<T> {
-    /// Claim a slot and write `value`, or hand it back if the ring is full.
-    fn push(&self, value: T) -> Result<(), T> {
+    #[inline]
+    fn slot(&self, pos: usize) -> &Slot<T> {
+        &self.slots[(pos / STEP) & self.mask]
+    }
+
+    /// Claim a slot and write `value`, or hand it back if the ring is full
+    /// or closed.
+    fn push(&self, value: T) -> Result<(), TrySendError<T>> {
         let mut t = self.tail.0.load(Relaxed);
         loop {
-            let pos = t >> 1;
-            let slot = &self.slots[pos & self.mask];
+            if t & CLOSED != 0 {
+                return Err(TrySendError::Closed(value));
+            }
+            let pos = t & !RX_WAITING;
+            let slot = self.slot(pos);
             // SeqCst against `tx_waiting` (see `notify_tx`); a plain load
             // on x86.
             let seq = slot.seq.load(SeqCst);
-            let diff = seq.wrapping_sub(pos) as isize;
-            if diff == 0 {
+            if seq == pos {
                 // Claiming the slot also clears RX_WAITING: if it was set,
                 // waking the receiver is now our job.
-                match self.tail.0.compare_exchange_weak(
-                    t,
-                    pos.wrapping_add(1) << 1,
-                    SeqCst,
-                    Relaxed,
-                ) {
+                match self
+                    .tail
+                    .0
+                    .compare_exchange_weak(t, pos.wrapping_add(STEP), SeqCst, Relaxed)
+                {
                     Ok(_) => {
                         // SAFETY: winning the compare-exchange gave this sender exclusive
                         // ownership of the slot until it publishes `seq` below, and the slot is
                         // empty (its sequence was `pos`).
                         unsafe { (*slot.value.get()).write(value) };
-                        slot.seq.store(pos.wrapping_add(1), Release);
+                        slot.seq.store(pos | WRITTEN, Release);
                         if t & RX_WAITING != 0 {
                             self.rx_waker.wake();
                         }
@@ -137,8 +148,8 @@ impl<T> Chan<T> {
                     }
                     Err(actual) => t = actual,
                 }
-            } else if diff < 0 {
-                return Err(value);
+            } else if (seq.wrapping_sub(pos) as isize) < 0 {
+                return Err(TrySendError::Full(value));
             } else {
                 t = self.tail.0.load(Relaxed);
             }
@@ -146,13 +157,13 @@ impl<T> Chan<T> {
     }
 
     /// Receiver only, with its waker registered. Mark the receiver as
-    /// waiting unless a value has been claimed since `head`. Returns false
-    /// if one has: it is on its way and nobody will wake us for it.
+    /// waiting. Returns false if there is no point: a value has been claimed
+    /// since `head`, or none will come any more. Nobody would wake us then.
     fn set_rx_waiting(&self) -> bool {
         let head = self.head.0.get();
         let mut t = self.tail.0.load(Relaxed);
         loop {
-            if t >> 1 != head {
+            if t & !RX_WAITING != head {
                 return false;
             }
             if t & RX_WAITING != 0 {
@@ -172,59 +183,113 @@ impl<T> Chan<T> {
     /// Receiver only.
     fn pop(&self) -> Option<T> {
         let pos = self.head.0.get();
-        let slot = &self.slots[pos & self.mask];
-        if slot.seq.load(Acquire) != pos.wrapping_add(1) {
+        let slot = self.slot(pos);
+        if slot.seq.load(Acquire) != pos | WRITTEN {
             return None;
         }
-        // SAFETY: the slot's sequence is `pos + 1` (Acquire), so its sender finished writing
-        // the value; only the receiver reads it, once, before marking the slot free.
+        // SAFETY: the slot's sequence is that of a written `pos` (Acquire), so its sender
+        // finished writing the value; only the receiver reads it, once, before marking the slot
+        // free.
         let v = unsafe { (*slot.value.get()).assume_init_read() };
         // SeqCst for the same reason as in `push`, against `tx_waiting`.
-        slot.seq
-            .swap(pos.wrapping_add(self.mask).wrapping_add(1), SeqCst);
-        self.head.0.set(pos.wrapping_add(1));
+        let free = pos.wrapping_add((self.mask + 1) * STEP);
+        slot.seq.swap(free, SeqCst);
+        self.head.0.set(pos.wrapping_add(STEP));
         Some(v)
+    }
+
+    /// Receiver only. Whether the ring is empty and stays so.
+    fn ended(&self) -> bool {
+        self.tail.0.load(Acquire) & !RX_WAITING == self.head.0.get() | CLOSED
+    }
+
+    /// Let nobody claim a slot any more.
+    fn close(&self) {
+        let t = self.tail.0.fetch_or(CLOSED, SeqCst);
+        if t & RX_WAITING != 0 {
+            self.rx_waker.wake();
+        }
+    }
+
+    fn lock_waiters(&self) -> MutexGuard<'_, Waiting> {
+        // Nothing inside can panic while the lock is held.
+        self.tx_waiters.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// After a receive made room: wake one waiting sender.
     #[inline]
     fn notify_tx(&self) {
-        if self.tx_waiting.load(SeqCst) == 0 {
-            return;
-        }
-        let w = {
-            let mut q = self.tx_waiters.lock().unwrap_or_else(|e| e.into_inner());
-            let w = q.pop_front();
-            self.tx_waiting.store(q.len(), SeqCst);
-            w
-        };
-        if let Some((_, w)) = w {
-            w.wake();
+        if self.tx_waiting.load(SeqCst) {
+            self.wake_tx();
         }
     }
 
-    /// Take the waiter with `ticket` out of the queue. Returns false if it
-    /// was no longer there: a receive woke it.
-    fn dequeue(&self, ticket: u64) -> bool {
-        let mut q = self.tx_waiters.lock().unwrap_or_else(|e| e.into_inner());
-        match q.iter().position(|(t, _)| *t == ticket) {
-            Some(i) => {
-                q.remove(i);
-                self.tx_waiting.store(q.len(), SeqCst);
-                true
+    /// Wake the sender that has waited longest. Returns whether there was
+    /// one.
+    #[cold]
+    fn wake_tx(&self) -> bool {
+        let first = {
+            let mut waiters = self.lock_waiters();
+            let first = waiters.choose_first();
+            self.tx_waiting.store(!waiters.is_empty(), SeqCst);
+            first
+        };
+        first.map(Waker::wake).is_some()
+    }
+
+    /// Wait for room. `again`: ahead of all others.
+    fn join_waiters(&self, waker: &Waker, again: bool) -> Ticket {
+        let waker = waker.clone();
+        let mut waiters = self.lock_waiters();
+        self.tx_waiting.store(true, SeqCst);
+        waiters.join(1, waker, again)
+    }
+
+    fn leave_waiters(&self, ticket: Ticket) -> Fate {
+        let (fate, waker) = {
+            let mut waiters = self.lock_waiters();
+            let left = waiters.leave(ticket);
+            self.tx_waiting.store(!waiters.is_empty(), SeqCst);
+            left
+        };
+        drop(waker);
+        fate
+    }
+
+    /// What became of a sender that waits. As long as it does, wake `waker`.
+    fn poll_waiter(&self, ticket: &Ticket, waker: &Waker) -> Fate {
+        let (fate, other) = self.lock_waiters().fate(ticket, waker);
+        if !other {
+            return fate;
+        }
+        let new = waker.clone();
+        let old = self.lock_waiters().replace_waker(ticket, new);
+        drop(old);
+        let (fate, _) = self.lock_waiters().fate(ticket, waker);
+        fate
+    }
+
+    /// Receiver only, after `close`: drop every value in the ring, and those
+    /// that senders are writing to it right now. Nobody else would before the
+    /// last sender is gone, and a sender may itself wait for its value to
+    /// be dropped.
+    fn drain(&self) {
+        let mut idle = 0;
+        while !self.ended() {
+            if let Some(value) = self.pop() {
+                crate::task::contain(|| drop(value));
+                idle = 0;
+                continue;
             }
-            None => false,
-        }
-    }
-
-    fn wake_all_tx(&self) {
-        let ws: Vec<Waker> = {
-            let mut q = self.tx_waiters.lock().unwrap_or_else(|e| e.into_inner());
-            self.tx_waiting.store(0, SeqCst);
-            q.drain(..).map(|(_, w)| w).collect()
-        };
-        for w in ws {
-            w.wake();
+            // A sender has claimed the slot and is about to write it, which
+            // takes it a few instructions, unless its thread was stopped in
+            // the middle. Then make sure that it can run.
+            idle += 1;
+            match idle {
+                0..=100 => std::hint::spin_loop(),
+                101..=110 => std::thread::yield_now(),
+                _ => std::thread::sleep(std::time::Duration::from_micros(50)),
+            }
         }
     }
 }
@@ -290,13 +355,7 @@ pub struct Sender<T> {
 impl<T> Sender<T> {
     /// Send `value` without waiting.
     pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
-        if self.chan.rx_closed.load(Relaxed) {
-            return Err(TrySendError::Closed(value));
-        }
-        match self.chan.push(value) {
-            Ok(()) => Ok(()),
-            Err(v) => Err(TrySendError::Full(v)),
-        }
+        self.chan.push(value)
     }
 
     /// Send `value`, waiting for room if the ring is full.
@@ -310,7 +369,7 @@ impl<T> Sender<T> {
 
     /// Whether the receiver is gone.
     pub fn is_closed(&self) -> bool {
-        self.chan.rx_closed.load(Acquire)
+        self.chan.tail.0.load(Acquire) & CLOSED != 0
     }
 
     /// The most values the ring holds.
@@ -332,7 +391,7 @@ impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
         if self.chan.senders.fetch_sub(1, AcqRel) == 1 {
             // Last sender: let the receiver see the end.
-            self.chan.rx_waker.wake();
+            self.chan.close();
         }
     }
 }
@@ -342,8 +401,8 @@ impl<T> Drop for Sender<T> {
 pub struct Sending<'a, T> {
     tx: &'a Sender<T>,
     value: Option<T>,
-    /// Our ticket in the waiter queue, once we have queued.
-    ticket: Option<u64>,
+    /// The place in the queue, while it waits.
+    ticket: Option<Ticket>,
 }
 
 impl<T> Unpin for Sending<'_, T> {}
@@ -361,65 +420,62 @@ impl<T> Future for Sending<'_, T> {
         let this = &mut *self;
         let chan = &*this.tx.chan;
         let turn = ready!(crate::runtime::poll_turn(cx));
+        let mut again = false;
+        if let Some(ticket) = &this.ticket {
+            let fate = chan.poll_waiter(ticket, cx.waker());
+            if fate == Fate::Waiting {
+                // There may be room, but then another one was woken for it.
+                return Poll::Pending;
+            }
+            if let Some(ticket) = this.ticket.take() {
+                chan.leave_waiters(ticket);
+            }
+            again = fate == Fate::Chosen;
+        }
         // Polled again after it finished: nothing left to send.
-        let Some(mut value) = this.value.take() else {
+        let Some(value) = this.value.take() else {
             return Poll::Pending;
         };
-        for attempt in 0..2 {
-            match this.tx.try_send(value) {
-                Ok(()) => {
-                    turn.done();
-                    // Leave the queue. If a receive already took us out,
-                    // its wake was for the room we just used.
-                    if let Some(t) = this.ticket.take() {
-                        chan.dequeue(t);
-                    }
-                    return Poll::Ready(Ok(()));
-                }
-                Err(TrySendError::Closed(v)) => {
-                    if let Some(t) = this.ticket.take() {
-                        chan.dequeue(t);
-                    }
-                    return Poll::Ready(Err(SendError(v)));
-                }
-                Err(TrySendError::Full(v)) => value = v,
+        let value = match chan.push(value) {
+            Ok(()) => {
+                turn.done();
+                return Poll::Ready(Ok(()));
             }
-            if attempt == 0 {
-                // Queue the waker (once: refresh it if we are still in
-                // line), then look again so a receive that made room in
-                // between is not missed.
-                let mut q = chan.tx_waiters.lock().unwrap_or_else(|e| e.into_inner());
-                let entry = this
-                    .ticket
-                    .and_then(|t| q.iter_mut().find(|(id, _)| *id == t));
-                match entry {
-                    Some((_, w)) => {
-                        if !w.will_wake(cx.waker()) {
-                            *w = cx.waker().clone();
-                        }
-                    }
-                    None => {
-                        let t = *this
-                            .ticket
-                            .get_or_insert_with(|| chan.next_ticket.fetch_add(1, Relaxed));
-                        q.push_back((t, cx.waker().clone()));
-                    }
-                }
-                chan.tx_waiting.store(q.len(), SeqCst);
+            Err(TrySendError::Closed(v)) => return Poll::Ready(Err(SendError(v))),
+            Err(TrySendError::Full(v)) => v,
+        };
+        // Get in line, then look again, so a receive that made room in
+        // between is not missed.
+        let ticket = chan.join_waiters(cx.waker(), again);
+        let result = match chan.push(value) {
+            Ok(()) => {
+                turn.done();
+                Ok(())
             }
+            Err(TrySendError::Closed(v)) => Err(SendError(v)),
+            Err(TrySendError::Full(v)) => {
+                this.value = Some(v);
+                this.ticket = Some(ticket);
+                return Poll::Pending;
+            }
+        };
+        if chan.leave_waiters(ticket) == Fate::Chosen {
+            // More room, on top of what we just used.
+            chan.notify_tx();
         }
-        this.value = Some(value);
-        Poll::Pending
+        Poll::Ready(result)
     }
 }
 
 impl<T> Drop for Sending<'_, T> {
     fn drop(&mut self) {
-        if let Some(t) = self.ticket {
-            if self.value.is_some() && !self.tx.chan.dequeue(t) {
-                // A receive woke us for room we will not use: pass it on.
-                self.tx.chan.notify_tx();
-            }
+        let Some(ticket) = self.ticket.take() else {
+            return;
+        };
+        let chan = &*self.tx.chan;
+        if chan.leave_waiters(ticket) == Fate::Chosen {
+            // A receive woke us for room we will not use: pass it on.
+            chan.notify_tx();
         }
     }
 }
@@ -430,8 +486,9 @@ pub struct Receiver<T> {
 }
 
 impl<T> Receiver<T> {
-    /// Take a value if one is ready. `Err(())` means every sender is gone
-    /// and the ring is empty.
+    /// Take a value if one is ready. `Err(())` means that the ring is empty
+    /// and no value will come any more: every sender is gone, or
+    /// [`close`](Self::close) was called.
     #[allow(clippy::result_unit_err)]
     pub fn try_recv(&mut self) -> Result<Option<T>, ()> {
         match self.chan.pop() {
@@ -439,16 +496,14 @@ impl<T> Receiver<T> {
                 self.chan.notify_tx();
                 Ok(Some(v))
             }
-            None if self.chan.senders.load(Acquire) == 0 => match self.chan.pop() {
-                Some(v) => Ok(Some(v)),
-                None => Err(()),
-            },
+            None if self.chan.ended() => Err(()),
             None => Ok(None),
         }
     }
 
-    /// Wait for the next value. `None` once every sender is gone and the
-    /// ring is empty.
+    /// Wait for the next value. `None` once the ring is empty and no value
+    /// will come any more: every sender is gone, or [`close`](Self::close)
+    /// was called.
     pub fn recv(&mut self) -> Recv<'_, T> {
         Recv { rx: self }
     }
@@ -456,52 +511,41 @@ impl<T> Receiver<T> {
     /// Poll for the next value.
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
         let turn = ready!(crate::runtime::poll_turn(cx));
-        if let Ok(v) = self.try_recv() {
-            if let Some(v) = v {
-                turn.done();
-                return Poll::Ready(Some(v));
-            }
-        } else {
-            return Poll::Ready(None);
-        }
-        self.chan.rx_waker.register(cx.waker());
-        if !self.chan.set_rx_waiting() {
-            // A sender claimed a slot and is still writing it. It saw no
-            // waiting receiver, so it will not wake us: look again soon.
-            return match self.try_recv() {
+        for registered in [false, true] {
+            match self.try_recv() {
                 Ok(Some(v)) => {
                     turn.done();
-                    Poll::Ready(Some(v))
+                    return Poll::Ready(Some(v));
                 }
-                Ok(None) => {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-                Err(()) => Poll::Ready(None),
-            };
-        }
-        // Senders that dropped before our waker was registered.
-        match self.try_recv() {
-            Ok(Some(v)) => {
-                turn.done();
-                Poll::Ready(Some(v))
+                Ok(None) => {}
+                Err(()) => return Poll::Ready(None),
             }
-            Ok(None) => Poll::Pending,
-            Err(()) => Poll::Ready(None),
+            if !registered {
+                self.chan.rx_waker.register(cx.waker());
+                if self.chan.set_rx_waiting() {
+                    // Whoever sends or closes from now on wakes us.
+                    return Poll::Pending;
+                }
+            }
         }
+        // A sender claimed a slot and is still writing it. It saw no
+        // waiting receiver, so it will not wake us: look again soon.
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
-    /// Stop accepting values. Waiting senders get their values back.
+    /// Stop accepting values. Waiting senders get their values back. What is
+    /// in the ring can still be received.
     pub fn close(&mut self) {
-        self.chan.rx_closed.store(true, SeqCst);
-        self.chan.wake_all_tx();
+        self.chan.close();
+        while self.chan.wake_tx() {}
     }
 }
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
         self.close();
-        while self.chan.pop().is_some() {}
+        self.chan.drain();
     }
 }
 

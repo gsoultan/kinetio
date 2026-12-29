@@ -8,102 +8,16 @@
 //!
 //! Waiting takes one small record per waiter, only when it has to wait, and
 //! the records are reused, so after warmup it allocates nothing. Waking is
-//! FIFO.
+//! FIFO, and joining, waking and giving up cost the same however many wait.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
-/// One parked task.
-#[derive(Debug, Default)]
-struct Waiter {
-    waker: RefCell<Option<Waker>>,
-    /// Set by the waker side: permits granted, or a notification delivered.
-    done: Cell<bool>,
-    /// Permits wanted (semaphores only).
-    want: Cell<usize>,
-}
-
-impl Waiter {
-    fn wake(&self) {
-        self.done.set(true);
-        if let Some(w) = self.waker.borrow_mut().take() {
-            w.wake();
-        }
-    }
-
-    fn register(&self, cx: &Context<'_>) {
-        let mut slot = self.waker.borrow_mut();
-        match &*slot {
-            Some(w) if w.will_wake(cx.waker()) => {}
-            _ => *slot = Some(cx.waker().clone()),
-        }
-    }
-}
-
-/// Finished waiters kept for reuse; more than this are freed.
-const SPARE_WAITERS: usize = 64;
-
-/// The tasks waiting on one object, in order, and records to reuse.
-#[derive(Debug, Default)]
-struct Waiters {
-    queue: RefCell<VecDeque<Rc<Waiter>>>,
-    spare: RefCell<Vec<Rc<Waiter>>>,
-}
-
-impl Waiters {
-    /// Queue the current task at the back.
-    fn wait(&self, want: usize, cx: &Context<'_>) -> Rc<Waiter> {
-        let w = self.spare.borrow_mut().pop().unwrap_or_default();
-        w.want.set(want);
-        w.register(cx);
-        self.queue.borrow_mut().push_back(w.clone());
-        w
-    }
-
-    fn pop(&self) -> Option<Rc<Waiter>> {
-        self.queue.borrow_mut().pop_front()
-    }
-
-    fn remove(&self, w: &Rc<Waiter>) {
-        self.queue.borrow_mut().retain(|x| !Rc::ptr_eq(x, w));
-    }
-
-    /// Wake every task waiting now.
-    fn wake_all(&self) {
-        let mut queue = std::mem::take(&mut *self.queue.borrow_mut());
-        for w in queue.drain(..) {
-            w.wake();
-        }
-        // Put the emptied queue back, to keep its memory.
-        let mut now = self.queue.borrow_mut();
-        if now.is_empty() {
-            *now = queue;
-        }
-    }
-
-    /// Keep a finished waiter for the next task that waits.
-    fn recycle(&self, w: Rc<Waiter>) {
-        // Only if nothing else refers to it, so that it cannot be woken
-        // for its previous user.
-        if Rc::strong_count(&w) != 1 {
-            return;
-        }
-        let old = w.waker.take();
-        w.done.set(false);
-        let mut spare = self.spare.borrow_mut();
-        if spare.len() < SPARE_WAITERS {
-            spare.push(w);
-        }
-        drop(spare);
-        // Dropped last: it may free a task, which may run other code.
-        drop(old);
-    }
-}
+use crate::wait_list::{Fate, Ticket, WaitList};
 
 // ---------------------------------------------------------------------------
 // Semaphore
@@ -124,21 +38,18 @@ impl std::error::Error for AcquireError {}
 struct SemInner {
     permits: Cell<usize>,
     closed: Cell<bool>,
-    waiters: Waiters,
+    waiters: WaitList,
 }
 
 impl SemInner {
     /// Hand permits to waiters at the front, in order, while they fit.
     fn grant(&self) {
-        loop {
-            let want = match self.waiters.queue.borrow().front() {
-                Some(w) if w.want.get() <= self.permits.get() => w.want.get(),
-                _ => return,
+        while let Some(want) = self.waiters.first_wants() {
+            let Some(rest) = self.permits.get().checked_sub(want) else {
+                return;
             };
-            self.permits.set(self.permits.get() - want);
-            if let Some(w) = self.waiters.pop() {
-                w.wake();
-            }
+            self.permits.set(rest);
+            self.waiters.wake_first();
         }
     }
 
@@ -192,7 +103,7 @@ impl Semaphore {
             inner: Rc::new(SemInner {
                 permits: Cell::new(permits),
                 closed: Cell::new(false),
-                waiters: Waiters::default(),
+                waiters: WaitList::default(),
             }),
         }
     }
@@ -218,7 +129,7 @@ impl Semaphore {
         Acquire {
             sem: self,
             n,
-            waiter: None,
+            ticket: None,
         }
     }
 
@@ -230,7 +141,7 @@ impl Semaphore {
     /// `n` permits if free now and nobody is waiting.
     pub fn try_acquire_many(&self, n: usize) -> Option<SemaphorePermit> {
         let s = &self.inner;
-        if s.closed.get() || !s.waiters.queue.borrow().is_empty() || s.permits.get() < n {
+        if s.closed.get() || !s.waiters.is_empty() || s.permits.get() < n {
             return None;
         }
         s.permits.set(s.permits.get() - n);
@@ -259,7 +170,8 @@ impl Semaphore {
 pub struct Acquire<'a> {
     sem: &'a Semaphore,
     n: usize,
-    waiter: Option<Rc<Waiter>>,
+    /// The place in the queue, while it waits.
+    ticket: Option<Ticket>,
 }
 
 impl Future for Acquire<'_> {
@@ -268,21 +180,25 @@ impl Future for Acquire<'_> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let s = &this.sem.inner;
-        if let Some(w) = &this.waiter {
-            if w.done.get() {
-                if let Some(w) = this.waiter.take() {
-                    s.waiters.recycle(w);
-                }
-                if s.closed.get() {
-                    return Poll::Ready(Err(AcquireError(())));
-                }
-                return Poll::Ready(Ok(SemaphorePermit {
+        if let Some(ticket) = &this.ticket {
+            let fate = s.waiters.poll(ticket, cx.waker());
+            if fate == Fate::Waiting {
+                return Poll::Pending;
+            }
+            if let Some(ticket) = this.ticket.take() {
+                s.waiters.leave(ticket);
+            }
+            if fate == Fate::Chosen {
+                let permit = SemaphorePermit {
                     sem: s.clone(),
                     n: this.n,
-                }));
+                };
+                // Closed since: the permits go back with `permit`.
+                if !s.closed.get() {
+                    return Poll::Ready(Ok(permit));
+                }
             }
-            w.register(cx);
-            return Poll::Pending;
+            return Poll::Ready(Err(AcquireError(())));
         }
         if s.closed.get() {
             return Poll::Ready(Err(AcquireError(())));
@@ -290,26 +206,25 @@ impl Future for Acquire<'_> {
         if let Some(p) = this.sem.try_acquire_many(this.n) {
             return Poll::Ready(Ok(p));
         }
-        this.waiter = Some(s.waiters.wait(this.n, cx));
+        this.ticket = Some(s.waiters.join(this.n, cx.waker()));
         Poll::Pending
     }
 }
 
 impl Drop for Acquire<'_> {
     fn drop(&mut self) {
-        let Some(w) = self.waiter.take() else { return };
+        let Some(ticket) = self.ticket.take() else {
+            return;
+        };
         let s = &self.sem.inner;
-        if w.done.get() {
-            // Granted but never taken: give the permits back.
-            if !s.closed.get() {
-                s.release(self.n);
-            }
-        } else {
-            s.waiters.remove(&w);
+        match s.waiters.leave(ticket) {
             // A big request leaving the front may unblock smaller ones.
-            s.grant();
+            Fate::Waiting => s.grant(),
+            // Granted but never taken: give the permits back.
+            Fate::Chosen => s.release(self.n),
+            // The semaphore was closed.
+            Fate::Released => {}
         }
-        s.waiters.recycle(w);
     }
 }
 
@@ -319,7 +234,7 @@ impl Drop for Acquire<'_> {
 #[derive(Debug, Default)]
 struct NotifyInner {
     permit: Cell<bool>,
-    waiters: Waiters,
+    waiters: WaitList,
 }
 
 /// Wake one waiting task, or all of them, without passing a value.
@@ -340,9 +255,8 @@ impl Notify {
 
     /// Wake the longest waiting task, or store a permit if none waits.
     pub fn notify_one(&self) {
-        match self.inner.waiters.pop() {
-            Some(w) => w.wake(),
-            None => self.inner.permit.set(true),
+        if !self.inner.waiters.wake_first() {
+            self.inner.permit.set(true);
         }
     }
 
@@ -355,7 +269,7 @@ impl Notify {
     pub fn notified(&self) -> Notified<'_> {
         Notified {
             notify: self,
-            waiter: None,
+            ticket: None,
         }
     }
 }
@@ -365,7 +279,8 @@ impl Notify {
 #[must_use = "futures do nothing unless awaited"]
 pub struct Notified<'a> {
     notify: &'a Notify,
-    waiter: Option<Rc<Waiter>>,
+    /// The place in the queue, while it waits.
+    ticket: Option<Ticket>,
 }
 
 impl Future for Notified<'_> {
@@ -373,61 +288,141 @@ impl Future for Notified<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
-        if let Some(w) = &this.waiter {
-            if w.done.get() {
-                if let Some(w) = this.waiter.take() {
-                    this.notify.inner.waiters.recycle(w);
-                }
-                return Poll::Ready(());
-            }
-            w.register(cx);
-            return Poll::Pending;
-        }
         let n = &this.notify.inner;
+        if let Some(ticket) = &this.ticket {
+            if n.waiters.poll(ticket, cx.waker()) == Fate::Waiting {
+                return Poll::Pending;
+            }
+            if let Some(ticket) = this.ticket.take() {
+                n.waiters.leave(ticket);
+            }
+            return Poll::Ready(());
+        }
         if n.permit.replace(false) {
             return Poll::Ready(());
         }
-        this.waiter = Some(n.waiters.wait(0, cx));
+        this.ticket = Some(n.waiters.join(0, cx.waker()));
         Poll::Pending
     }
 }
 
 impl Drop for Notified<'_> {
     fn drop(&mut self) {
-        let Some(w) = self.waiter.take() else { return };
-        if w.done.get() {
-            // Woken by notify_one but dropped before seeing it: pass it on
+        let Some(ticket) = self.ticket.take() else {
+            return;
+        };
+        if self.notify.inner.waiters.leave(ticket) == Fate::Chosen {
+            // Woken by `notify_one` but dropped before seeing it: pass it on
             // so the notification is not lost.
             self.notify.notify_one();
-        } else {
-            self.notify.inner.waiters.remove(&w);
         }
-        self.notify.inner.waiters.recycle(w);
     }
 }
 
 // ---------------------------------------------------------------------------
 // CancellationToken
 
-#[derive(Debug, Default)]
+/// One token. A child keeps its parent, so that cancelling an outer token
+/// reaches it however many tokens in between are gone. A parent only knows
+/// its children while they exist.
+#[derive(Default)]
 struct Node {
     cancelled: Cell<bool>,
-    waiters: RefCell<Vec<Waker>>,
+    waiters: WaitList,
+    /// None for a token without a parent, and once cancelled.
+    parent: Cell<Option<Rc<Node>>>,
+    /// Where the parent's `children` has this one.
+    place: Cell<usize>,
     children: RefCell<Vec<Weak<Node>>>,
+    /// The next token to wake up the waiters of, during `cancel`.
+    next: Cell<Option<Rc<Node>>>,
+}
+
+impl fmt::Debug for Node {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Node")
+            .field("cancelled", &self.cancelled.get())
+            .field("children", &self.children.borrow().len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Node {
-    fn cancel(&self) {
+    /// The child at `place` is gone, or cancelled.
+    fn forget_child(&self, place: usize) {
+        let mut children = self.children.borrow_mut();
+        if place < children.len() {
+            children.swap_remove(place);
+        }
+        if let Some(moved) = children.get(place).and_then(Weak::upgrade) {
+            moved.place.set(place);
+        }
+    }
+
+    fn cancel(self: &Rc<Self>) {
         if self.cancelled.replace(true) {
             return;
         }
-        for w in self.waiters.borrow_mut().drain(..) {
-            w.wake();
+        if let Some(parent) = self.parent.take() {
+            parent.forget_child(self.place.get());
         }
-        let children: Vec<_> = self.children.borrow_mut().drain(..).collect();
-        for c in children.iter().filter_map(Weak::upgrade) {
-            c.cancel();
+        // First mark all tokens below, as a list, and only then wake those
+        // who wait: they may do anything, and find all tokens cancelled.
+        // No step calls itself, as tokens can be nested to any depth.
+        let mut list = CancelList(Some(self.clone()));
+        let mut last = self.clone();
+        let mut node = self.clone();
+        loop {
+            for child in node.children.take() {
+                let Some(child) = child.upgrade() else {
+                    continue;
+                };
+                child.cancelled.set(true);
+                child.parent.set(None);
+                last.next.set(Some(child.clone()));
+                last = child;
+            }
+            let Some(next) = node.next.take() else { break };
+            node.next.set(Some(next.clone()));
+            node = next;
         }
+        drop((node, last));
+        while let Some(node) = list.pop() {
+            node.waiters.wake_all();
+        }
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        // This may have been all that kept the parent, and so on. Again
+        // without recursion.
+        let mut place = self.place.get();
+        let mut parent = self.parent.take();
+        while let Some(p) = parent {
+            p.forget_child(place);
+            let Ok(p) = Rc::try_unwrap(p) else { return };
+            place = p.place.get();
+            parent = p.parent.take();
+        }
+    }
+}
+
+/// Cancelled tokens, linked through `next`. Emptied one by one even if a
+/// waker panics.
+struct CancelList(Option<Rc<Node>>);
+
+impl CancelList {
+    fn pop(&mut self) -> Option<Rc<Node>> {
+        let node = self.0.take()?;
+        self.0 = node.next.take();
+        Some(node)
+    }
+}
+
+impl Drop for CancelList {
+    fn drop(&mut self) {
+        while self.pop().is_some() {}
     }
 }
 
@@ -451,11 +446,10 @@ impl CancellationToken {
         if self.is_cancelled() {
             child.node.cancelled.set(true);
         } else {
-            let mut kids = self.node.children.borrow_mut();
-            // Drop records of children that are gone, so a long-lived
-            // parent does not grow without bound.
-            kids.retain(|w| w.strong_count() > 0);
-            kids.push(Rc::downgrade(&child.node));
+            let mut children = self.node.children.borrow_mut();
+            child.node.place.set(children.len());
+            children.push(Rc::downgrade(&child.node));
+            child.node.parent.set(Some(self.node.clone()));
         }
         child
     }
@@ -472,7 +466,10 @@ impl CancellationToken {
 
     /// Wait until the token is cancelled.
     pub fn cancelled(&self) -> Cancelled<'_> {
-        Cancelled { token: self }
+        Cancelled {
+            token: self,
+            ticket: None,
+        }
     }
 
     /// A guard that cancels the token when dropped.
@@ -486,21 +483,34 @@ impl CancellationToken {
 #[must_use = "futures do nothing unless awaited"]
 pub struct Cancelled<'a> {
     token: &'a CancellationToken,
+    /// The place among those who wait, until it is woken.
+    ticket: Option<Ticket>,
 }
 
 impl Future for Cancelled<'_> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let n = &self.token.node;
+        let this = self.get_mut();
+        let n = &this.token.node;
         if n.cancelled.get() {
             return Poll::Ready(());
         }
-        let mut ws = n.waiters.borrow_mut();
-        if !ws.iter().any(|w| w.will_wake(cx.waker())) {
-            ws.push(cx.waker().clone());
+        match &this.ticket {
+            Some(ticket) => {
+                n.waiters.poll(ticket, cx.waker());
+            }
+            None => this.ticket = Some(n.waiters.join(0, cx.waker())),
         }
         Poll::Pending
+    }
+}
+
+impl Drop for Cancelled<'_> {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            self.token.node.waiters.leave(ticket);
+        }
     }
 }
 

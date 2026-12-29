@@ -11,7 +11,9 @@ use std::task::{Context, Poll};
 use crate::buf_ring::{BufPool, Lent, RingBuf, BGID};
 use crate::driver::{MultiOp, Op};
 use crate::fs::File;
+use crate::runtime::Home;
 use crate::sys::{self, uring::*, SockAddrBuf};
+use crate::wait_list::{Fate, Ticket};
 use crate::BufResult;
 
 use super::Fd;
@@ -603,8 +605,12 @@ impl RecvStream<'_> {
 /// multishot where the kernel has it.
 pub(crate) struct RecvCore {
     pool: Rc<BufPool>,
+    /// The core whose pool that is. No other can fill its buffers.
+    home: Home,
+    /// The place in the queue for a free buffer.
+    ticket: Option<Ticket>,
     op: Option<MultiOp>,
-    user_op: Option<Op<Lent>>,
+    user_op: Option<UserOp>,
     multishot: bool,
     uring: bool,
     delivered: u64,
@@ -613,10 +619,20 @@ pub(crate) struct RecvCore {
     pub(crate) paused: bool,
 }
 
+/// How a receive goes on io_uring without a registered buffer ring.
+enum UserOp {
+    /// Try to receive into this buffer, without waiting for data.
+    Receive(Op<Lent>),
+    /// Wait for data. This needs no buffer, so idle connections do not take
+    /// them away from busy ones.
+    Wait(Op<()>),
+}
+
 impl RecvCore {
     pub(crate) fn new() -> io::Result<RecvCore> {
-        let (pool, uring) = crate::runtime::try_with_driver(|d| (d.pool().cloned(), d.is_uring()))
-            .ok_or_else(crate::runtime::no_runtime_error)?;
+        let (home, (pool, uring)) =
+            crate::runtime::start_on_driver(|d| (d.pool().cloned(), d.is_uring()))
+                .ok_or_else(crate::runtime::no_runtime_error)?;
         let pool = pool.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -627,6 +643,8 @@ impl RecvCore {
             uring,
             multishot: pool.kernel_mode(),
             pool,
+            home,
+            ticket: None,
             op: None,
             user_op: None,
             delivered: 0,
@@ -640,9 +658,38 @@ impl RecvCore {
     pub(crate) fn pause(&mut self) {
         if !self.paused {
             self.paused = true;
+            self.stop_waiting();
             if let Some(op) = self.op.as_mut() {
                 op.cancel();
             }
+        }
+    }
+
+    /// Wait until a buffer comes back to the pool. Pending until then; ready
+    /// once if it was this one's turn.
+    fn poll_buffer(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        match &self.ticket {
+            None => self.ticket = Some(self.pool.waiters.join(0, cx.waker())),
+            Some(ticket) if self.pool.waiters.poll(ticket, cx.waker()) == Fate::Waiting => {}
+            Some(_) => {
+                if let Some(ticket) = self.ticket.take() {
+                    self.pool.waiters.leave(ticket);
+                }
+                return Poll::Ready(());
+            }
+        }
+        Poll::Pending
+    }
+
+    /// No longer wait for a buffer.
+    fn stop_waiting(&mut self) {
+        let Some(ticket) = self.ticket.take() else {
+            return;
+        };
+        if self.pool.waiters.leave(ticket) == Fate::Chosen {
+            // A buffer came back, and this one was woken for it: the next in
+            // line can have it.
+            self.pool.waiters.wake_first();
         }
     }
 
@@ -652,17 +699,25 @@ impl RecvCore {
         cx: &mut Context<'_>,
         fd: i32,
     ) -> Poll<Option<io::Result<RingBuf>>> {
+        if !crate::runtime::at_home(self.home) {
+            return Poll::Ready(Some(Err(io::Error::other(
+                "a receive stream works only on the runtime it was made on",
+            ))));
+        }
+        // The epoll backend emulates buffer selection; only io_uring without
+        // a registered ring has to lend a buffer per receive.
+        if !self.pool.kernel_mode() && self.uring {
+            return self.poll_user(cx, fd);
+        }
         loop {
             if self.eof {
                 return Poll::Ready(None);
             }
-            // The epoll backend emulates buffer selection; only io_uring
-            // without a registered ring has to lend a buffer per receive.
-            if !self.pool.kernel_mode() && self.uring {
-                return self.poll_user(cx, fd);
-            }
             if self.op.is_none() {
                 if self.paused {
+                    return Poll::Pending;
+                }
+                if self.ticket.is_some() && self.poll_buffer(cx).is_pending() {
                     return Poll::Pending;
                 }
                 self.delivered = 0;
@@ -721,15 +776,14 @@ impl RecvCore {
                     if err == sys::ENOBUFS {
                         // The pool ran dry. That is backpressure, not an
                         // error: re-arm once a buffer comes back. The data
-                        // waits in the socket meanwhile.
+                        // waits in the socket meanwhile. (If some came back
+                        // while this result was on its way, the core notices
+                        // before it sleeps.)
                         self.op = None;
-                        if !self.pool.exhausted() {
-                            // Buffers came back while this result was on
-                            // its way: nobody would wake us, so try again.
-                            continue;
+                        if self.poll_buffer(cx).is_pending() {
+                            return Poll::Pending;
                         }
-                        self.pool.wait_for_buffer(cx.waker());
-                        return Poll::Pending;
+                        continue;
                     }
                     return Poll::Ready(Some(Err(io::Error::from_raw_os_error(err))));
                 }
@@ -737,48 +791,138 @@ impl RecvCore {
         }
     }
 
+    /// [`poll_next`](Self::poll_next) for io_uring before Linux 5.19: first
+    /// try, then wait for data if there is none.
     fn poll_user(&mut self, cx: &mut Context<'_>, fd: i32) -> Poll<Option<io::Result<RingBuf>>> {
-        if self.user_op.is_none() {
-            if self.paused {
-                return Poll::Pending;
+        loop {
+            if self.eof {
+                return Poll::Ready(None);
             }
-            let Some(bid) = self.pool.take() else {
-                self.pool.wait_for_buffer(cx.waker());
-                return Poll::Pending;
-            };
-            let lent = Lent {
-                pool: self.pool.clone(),
-                bid,
-            };
-            let ptr = self.pool.ptr(bid);
-            let len = self.pool.buf_size() as u32;
-            self.user_op = Some(Op::submit(lent, |_, _| {
-                let mut sqe = io_uring_sqe::new(IORING_OP_RECV, fd);
-                sqe.addr = ptr as u64;
-                sqe.len = len;
-                sqe
-            }));
+            match self.user_op.as_mut() {
+                None => {
+                    if self.paused {
+                        return Poll::Pending;
+                    }
+                    if self.ticket.is_some() && self.poll_buffer(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    let Some(bid) = self.pool.take() else {
+                        if self.poll_buffer(cx).is_pending() {
+                            return Poll::Pending;
+                        }
+                        continue;
+                    };
+                    let ptr = self.pool.ptr(bid);
+                    let len = self.pool.buf_size() as u32;
+                    let lent = Lent {
+                        pool: self.pool.clone(),
+                        bid,
+                    };
+                    self.user_op = Some(UserOp::Receive(Op::submit(lent, |_, _| {
+                        let mut sqe = io_uring_sqe::new(IORING_OP_RECV, fd);
+                        sqe.addr = ptr as u64;
+                        sqe.len = len;
+                        sqe.op_flags = sys::MSG_DONTWAIT;
+                        sqe
+                    })));
+                }
+                Some(UserOp::Receive(op)) => {
+                    let Poll::Ready((c, mut lent)) = Pin::new(op).poll(cx) else {
+                        return Poll::Pending;
+                    };
+                    self.user_op = None;
+                    match c.result() {
+                        Ok(0) => self.eof = true,
+                        Ok(n) => {
+                            let bid = std::mem::replace(&mut lent.bid, u16::MAX);
+                            let off = self.pool.adopt(bid);
+                            let buf = RingBuf::new(self.pool.clone(), bid, off, n);
+                            return Poll::Ready(Some(Ok(buf)));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            // The buffer goes back while this one waits.
+                            drop(lent);
+                            self.user_op = Some(UserOp::Wait(Op::submit((), |_, _| {
+                                let mut sqe = io_uring_sqe::new(IORING_OP_POLL_ADD, fd);
+                                sqe.op_flags = POLLIN;
+                                sqe
+                            })));
+                        }
+                        Err(e) => return Poll::Ready(Some(Err(e))),
+                    }
+                }
+                Some(UserOp::Wait(op)) => {
+                    let Poll::Ready((c, ())) = Pin::new(op).poll(cx) else {
+                        return Poll::Pending;
+                    };
+                    self.user_op = None;
+                    if let Err(e) = c.result() {
+                        return Poll::Ready(Some(Err(e)));
+                    }
+                }
+            }
         }
-        // Set just above when it was not.
-        let Some(op) = self.user_op.as_mut() else {
-            return Poll::Pending;
-        };
-        let (c, mut lent) = match Pin::new(op).poll(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(r) => r,
-        };
-        self.user_op = None;
-        match c.result() {
-            Ok(0) => {
-                self.eof = true;
-                Poll::Ready(None)
+    }
+}
+
+impl Drop for RecvCore {
+    fn drop(&mut self) {
+        self.stop_waiting();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::driver::NO_BUFFER_RINGS;
+    use crate::{spawn, time, Builder, DriverKind};
+    use std::time::Duration;
+
+    /// io_uring before Linux 5.19 has no buffer rings, so each receive takes
+    /// a buffer along. Connections without data must not: here there are
+    /// four of them for each buffer.
+    #[test]
+    fn idle_connections_leave_the_buffers_to_busy_ones() {
+        NO_BUFFER_RINGS.with(|n| n.set(true));
+        let rt = Builder::new()
+            .driver(DriverKind::IoUring)
+            .buffer_ring(2, 64)
+            .build();
+        NO_BUFFER_RINGS.with(|n| n.set(false));
+        let Ok(rt) = rt else { return };
+        assert!(!rt.stats().buffer_ring);
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut clients = Vec::new();
+            let mut readers = Vec::new();
+            for _ in 0..8 {
+                let c = spawn(async move { TcpStream::connect(addr).await.unwrap() });
+                let (s, _) = listener.accept().await.unwrap();
+                clients.push(c.await.unwrap());
+                readers.push(spawn(async move {
+                    let mut rx = s.recv_stream().unwrap();
+                    let mut got = Vec::new();
+                    while let Some(b) = rx.next().await {
+                        got.extend_from_slice(&b.unwrap());
+                    }
+                    got
+                }));
             }
-            Ok(n) => {
-                let bid = std::mem::replace(&mut lent.bid, u16::MAX);
-                let off = self.pool.adopt(bid);
-                Poll::Ready(Some(Ok(RingBuf::new(self.pool.clone(), bid, off, n))))
+            time::sleep(Duration::from_millis(5)).await;
+            // Last one first: it is behind all others, which wait for data.
+            for (i, c) in clients.into_iter().enumerate().rev() {
+                for part in 0..20 {
+                    let (r, _) = c.write_all(vec![i as u8; 7 * part + 1]).await;
+                    r.unwrap();
+                }
+                drop(c);
+                let reader = readers.pop().unwrap();
+                let got = time::timeout(Duration::from_secs(2), reader).await;
+                let got = got.expect("idle connections hold all buffers").unwrap();
+                assert_eq!(got, vec![i as u8; 7 * 190 + 20]);
             }
-            Err(e) => Poll::Ready(Some(Err(e))),
-        }
+        });
+        assert_eq!(rt.stats().io_in_flight, 0);
     }
 }

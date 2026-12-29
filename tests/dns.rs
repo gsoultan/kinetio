@@ -265,3 +265,113 @@ fn cached_answers_skip_the_network() {
         assert_eq!(asked.load(Ordering::SeqCst), 6);
     });
 }
+
+/// Anyone who can send to the resolver's port can race the real answer.
+/// Datagrams that do not match the question are not the server's answer and
+/// must not end the wait for it.
+#[test]
+fn forged_answers_do_not_end_a_lookup() {
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = udp.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = udp.recv_from(&mut buf) {
+            let q = &buf[..n];
+            let good = reply(q, &records(q), false);
+            // Another ID, another question, a query instead of an answer,
+            // and noise, all before the real answer.
+            let mut id = good.clone();
+            id[0] ^= 0x55;
+            let mut question = good.clone();
+            question[13] ^= 0x01;
+            let mut query = good.clone();
+            query[2] &= 0x7f;
+            for bad in [
+                &id[..],
+                &question[..],
+                &query[..],
+                &[0u8; 40][..],
+                &[1, 2][..],
+            ] {
+                let _ = udp.send_to(bad, from);
+            }
+            let _ = udp.send_to(&good, from);
+        }
+    });
+    kinetio::block_on(async {
+        let r = Resolver::with_nameservers(vec![addr])
+            .attempts(1)
+            .timeout(Duration::from_secs(3));
+        let found = r.lookup_host("mail.test", 25).await.unwrap();
+        assert!(
+            found.contains(&"127.0.0.7:25".parse().unwrap()),
+            "{found:?}"
+        );
+    });
+}
+
+/// Guessing the ID takes many tries, so many wrong answers mean someone is
+/// trying. The resolver then asks over TCP, which cannot be raced that way.
+#[test]
+fn a_flood_of_forged_answers_makes_the_resolver_use_tcp() {
+    // A UDP port whose TCP twin is free too: another process may hold it.
+    let (udp, addr, tcp) = (0..100)
+        .find_map(|_| {
+            let udp = UdpSocket::bind("127.0.0.1:0").ok()?;
+            let addr = udp.local_addr().ok()?;
+            let tcp = TcpListener::bind(addr).ok()?;
+            Some((udp, addr, tcp))
+        })
+        .expect("no port free for both UDP and TCP");
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = udp.recv_from(&mut buf) {
+            let q = &buf[..n];
+            // Forged: another address, and never the right ID.
+            let mut forged = reply(q, &[(1, vec![6, 6, 6, 6])], false);
+            for guess in 1..=255u8 {
+                forged[1] = q[1] ^ guess;
+                let _ = udp.send_to(&forged, from);
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        for mut s in tcp.incoming().flatten() {
+            let mut len = [0u8; 2];
+            if s.read_exact(&mut len).is_err() {
+                continue;
+            }
+            let mut q = vec![0u8; u16::from_be_bytes(len) as usize];
+            if s.read_exact(&mut q).is_err() {
+                continue;
+            }
+            let r = reply(&q, &records(&q), false);
+            let _ = s.write_all(&(r.len() as u16).to_be_bytes());
+            let _ = s.write_all(&r);
+        }
+    });
+    kinetio::block_on(async {
+        let r = Resolver::with_nameservers(vec![addr])
+            .attempts(1)
+            .timeout(Duration::from_secs(3));
+        let start = std::time::Instant::now();
+        let found = r.lookup_host("mail.test", 25).await.unwrap();
+        assert!(
+            found.contains(&"127.0.0.7:25".parse().unwrap()),
+            "{found:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(2), "waited for UDP");
+    });
+}
+
+#[test]
+fn an_endless_timeout_is_allowed() {
+    kinetio::block_on(async {
+        let (addr, _) = counting_server();
+        let r = Resolver::with_nameservers(vec![addr])
+            .timeout(Duration::MAX)
+            .max_cache_ttl(Duration::MAX);
+        let found = r.lookup_host("mail.test", 25).await.unwrap();
+        assert!(!found.is_empty());
+    });
+}

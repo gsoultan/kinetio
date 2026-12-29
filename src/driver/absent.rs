@@ -29,6 +29,10 @@ pub(crate) mod ring {
             match *self {}
         }
 
+        pub(crate) fn pending(&self) -> u32 {
+            match *self {}
+        }
+
         pub(crate) fn submit(&mut self) -> io::Result<()> {
             match *self {}
         }
@@ -74,6 +78,10 @@ pub(crate) mod epoll {
 
     impl Epoll {
         pub(crate) fn should_poll(&mut self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn would_block(&mut self, _fd: i32, _write: bool) {
             match *self {}
         }
     }

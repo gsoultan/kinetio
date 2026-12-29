@@ -1,11 +1,14 @@
+mod common;
+
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use common::times;
 use kinetio::net::{TcpListener, TcpStream};
-use kinetio::time::{sleep, timeout};
+use kinetio::time::{sleep, sleep_until, timeout};
 use kinetio::{spawn, Builder, Runtime};
 
 #[test]
@@ -15,16 +18,17 @@ fn block_on_value() {
 
 #[test]
 fn spawn_and_join() {
+    const N: usize = times(1_000);
     let rt = Runtime::new().unwrap();
     let out = rt.block_on(async {
-        let hs: Vec<_> = (0..1000).map(|i| spawn(async move { i * 2 })).collect();
+        let hs: Vec<_> = (0..N).map(|i| spawn(async move { i * 2 })).collect();
         let mut sum = 0;
         for h in hs {
             sum += h.await.unwrap();
         }
         sum
     });
-    assert_eq!(out, (0..1000).map(|i| i * 2).sum::<i32>());
+    assert_eq!(out, N * (N - 1));
 }
 
 #[test]
@@ -122,10 +126,11 @@ fn many_timers_fire_in_order() {
     let order = Rc::new(std::cell::RefCell::new(Vec::new()));
     rt.block_on(async {
         let mut hs = Vec::new();
+        let start = Instant::now();
         for i in (0..20u64).rev() {
             let o = order.clone();
             hs.push(spawn(async move {
-                sleep(Duration::from_millis(i * 3)).await;
+                sleep_until(start + Duration::from_millis(i * 3)).await;
                 o.borrow_mut().push(i);
             }));
         }
@@ -194,17 +199,16 @@ fn spawn_blocking_runs_off_core() {
 fn spawn_blocking_does_not_stall_core() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
-        let ticks = Rc::new(Cell::new(0));
-        let t = ticks.clone();
-        let ticker = spawn(async move {
+        let (finished, is_finished) = std::sync::mpsc::channel();
+        spawn(async move {
             for _ in 0..10 {
-                sleep(Duration::from_millis(5)).await;
-                t.set(t.get() + 1);
+                sleep(Duration::from_millis(1)).await;
             }
+            finished.send(()).unwrap();
         });
-        kinetio::spawn_blocking(|| std::thread::sleep(Duration::from_millis(100))).await;
-        assert!(ticks.get() >= 8, "core stalled: {} ticks", ticks.get());
-        ticker.await.unwrap();
+        // Blocks its thread until the core has done all that.
+        let r = kinetio::spawn_blocking(move || is_finished.recv_timeout(Duration::from_secs(30)));
+        assert!(r.await.is_ok(), "the core waited for the closure");
     });
 }
 
@@ -231,7 +235,7 @@ fn tcp_echo() {
         });
         let client = TcpStream::connect(addr).await.unwrap();
         client.set_nodelay(true).unwrap();
-        for i in 0..100u32 {
+        for i in 0..times(100) {
             let msg = format!("hello {i}").into_bytes();
             let (r, msg) = client.write_all(msg).await;
             r.unwrap();
@@ -421,6 +425,7 @@ fn reuseport_is_unsupported_on_windows() {
 }
 
 #[cfg(unix)]
+#[cfg_attr(miri, ignore = "Miri has no SO_REUSEPORT")]
 #[test]
 fn reuseport_listeners_per_core() {
     let n = 2;
@@ -501,9 +506,10 @@ fn spin_setting_keeps_cross_core_wakeups_working() {
     // Values bounce between two cores through channels, with polling
     // before sleep off and with a long limit: every wake-up must arrive.
     use kinetio::sync::mpsc;
+    const LAST: usize = times(2_000);
     for spin in [Duration::ZERO, Duration::from_millis(1)] {
-        let (to_1, from_0) = mpsc::channel::<u32>(1);
-        let (to_0, from_1) = mpsc::channel::<u32>(1);
+        let (to_1, from_0) = mpsc::channel(1);
+        let (to_0, from_1) = mpsc::channel(1);
         let ends = [
             std::sync::Mutex::new(Some((to_1, from_1))),
             std::sync::Mutex::new(Some((to_0, from_0))),
@@ -520,11 +526,11 @@ fn spin_setting_keeps_cross_core_wakeups_working() {
                     }
                     while let Some(v) = rx.recv().await {
                         last = v;
-                        if v >= 2_000 {
+                        if v >= LAST {
                             break;
                         }
                         // Sleep now and then so the other core parks.
-                        if v % 100 == 0 {
+                        if v % (LAST / 20) == 0 {
                             kinetio::time::sleep(Duration::from_millis(1)).await;
                         }
                         if tx.send(v + 1).await.is_err() {
@@ -535,6 +541,52 @@ fn spin_setting_keeps_cross_core_wakeups_working() {
                 }
             })
             .unwrap();
-        assert!(out.iter().any(|&v| v >= 2_000), "spin {spin:?}: {out:?}");
+        assert!(out.iter().any(|&v| v >= LAST), "spin {spin:?}: {out:?}");
     }
+}
+
+/// A wake-up from another thread can come while the core starts to handle
+/// the one before. The future then sees what is new, or is polled again.
+#[test]
+fn a_wake_up_of_the_main_future_is_never_lost() {
+    use std::sync::atomic::AtomicU64;
+    const ROUNDS: u64 = times(200_000) as u64;
+    let (value, seen) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (send, wakers) = std::sync::mpsc::channel::<std::task::Waker>();
+    let other = std::thread::spawn({
+        let (value, seen) = (value.clone(), seen.clone());
+        move || {
+            let waker = wakers.recv().unwrap();
+            for round in 1..=ROUNDS {
+                value.store(2 * round - 1, Ordering::Relaxed);
+                waker.wake_by_ref();
+                value.store(2 * round, Ordering::Relaxed);
+                waker.wake_by_ref();
+                let start = Instant::now();
+                while seen.load(Ordering::Relaxed) != 2 * round {
+                    if start.elapsed() > Duration::from_secs(2) {
+                        // Let the core go on, so that the test can end.
+                        value.store(2 * ROUNDS, Ordering::Relaxed);
+                        waker.wake();
+                        return Err(round);
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+            Ok(())
+        }
+    });
+    let mut send = Some(send);
+    kinetio::block_on(std::future::poll_fn(|cx| {
+        if let Some(send) = send.take() {
+            send.send(cx.waker().clone()).unwrap();
+        }
+        let v = value.load(Ordering::Relaxed);
+        seen.store(v, Ordering::Relaxed);
+        match v {
+            v if v == 2 * ROUNDS => std::task::Poll::Ready(()),
+            _ => std::task::Poll::Pending,
+        }
+    }));
+    assert_eq!(other.join().unwrap(), Ok(()), "lost in that round");
 }

@@ -2,11 +2,13 @@
 //!
 //! Each core keeps a hierarchical timing wheel: 6 levels of 64 slots, with
 //! 1 ms slots at the bottom and each level 64 times coarser than the one
-//! below, which covers about 2 years. Arming, cancelling and firing a timer
-//! are O(1): entries live in a recycled slab and link into their slot's list
-//! through indices, and each level keeps a 64-bit mask of occupied slots so
-//! finding the next deadline is a few bit operations. A timer far in the
-//! future moves down a level each time its coarse slot comes up. Cancelled
+//! below, which covers about 2 years. A timer due later than that waits in
+//! the last slot and is put in place again when that slot comes up. Arming,
+//! cancelling and firing a timer are O(1): entries live in a recycled slab
+//! and link into their slot's list through indices, and each level keeps a
+//! 64-bit mask of occupied slots so finding the next deadline is a few bit
+//! operations. A timer far in the future moves down a level each time its
+//! coarse slot comes up. Cancelled
 //! timers (the usual fate of a `timeout`) are unlinked at once rather than
 //! left behind, so a busy server does not accumulate dead entries.
 //!
@@ -21,12 +23,15 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use crate::runtime::Home;
+
 const NONE: u32 = u32::MAX;
 const LEVELS: usize = 6;
 const SLOTS: usize = 64;
 const BITS: u32 = 6;
-/// Ticks the wheel can hold; later deadlines wait in the last slot.
-const MAX_TICKS: u64 = (1 << (BITS * LEVELS as u32)) - 1;
+/// How many ticks ahead the wheel can place a timer: up to the last slot of
+/// the top level that is not the current one.
+const MAX_AHEAD: u64 = (SLOTS as u64 - 1) << (BITS * (LEVELS as u32 - 1));
 
 enum EntryState {
     Free { next: u32 },
@@ -35,7 +40,6 @@ enum EntryState {
 }
 
 struct Entry {
-    gen: u32,
     state: EntryState,
     /// Tick (ms since the wheel's start) at which the timer fires.
     when: u64,
@@ -70,13 +74,17 @@ fn level_for(elapsed: u64, when: u64) -> usize {
 impl Timers {
     pub(crate) fn new(capacity: usize) -> Timers {
         let start = Instant::now();
+        // Only a head start: the list grows as needed, so a capacity there is
+        // no memory for is not an error.
+        let mut entries = Vec::new();
+        let _ = entries.try_reserve(capacity);
         Timers {
             last_now: start,
             start,
             elapsed: 0,
             heads: [NONE; LEVELS * SLOTS],
             occupied: [0; LEVELS],
-            entries: Vec::with_capacity(capacity),
+            entries,
             free: NONE,
             armed: 0,
         }
@@ -86,8 +94,8 @@ impl Timers {
     #[inline]
     fn tick_of(&self, deadline: Instant) -> u64 {
         let d = deadline.saturating_duration_since(self.start);
-        let ms = d.as_millis() as u64 + (d.subsec_nanos() % 1_000_000 != 0) as u64;
-        ms.min(MAX_TICKS)
+        let ms = u64::from(d.subsec_nanos().div_ceil(1_000_000));
+        d.as_secs().saturating_mul(1000).saturating_add(ms)
     }
 
     #[inline]
@@ -98,7 +106,9 @@ impl Timers {
     fn link(&mut self, idx: u32) {
         let when = self.entries[idx as usize].when;
         // Never behind the processed ticks: such a timer fires next time.
-        let when = when.max(self.elapsed + 1);
+        // One too far ahead goes as far as the wheel reaches; `fire` finds it
+        // there before its time and links it again.
+        let when = when.clamp(self.elapsed + 1, self.elapsed + MAX_AHEAD);
         let level = level_for(self.elapsed, when);
         let slot = ((when >> (level as u32 * BITS)) as usize) & (SLOTS - 1);
         let at = level * SLOTS + slot;
@@ -134,7 +144,7 @@ impl Timers {
         }
     }
 
-    fn register(&mut self, deadline: Instant, waker: &Waker) -> (u32, u32) {
+    fn register(&mut self, deadline: Instant, waker: &Waker) -> u32 {
         let when = self.tick_of(deadline);
         let state = EntryState::Armed {
             waker: Some(waker.clone()),
@@ -158,7 +168,6 @@ impl Timers {
         } else {
             self.free = NONE;
             self.entries.push(Entry {
-                gen: 0,
                 state,
                 when,
                 prev: NONE,
@@ -169,7 +178,7 @@ impl Timers {
         };
         self.link(idx);
         self.armed += 1;
-        (idx, self.entries[idx as usize].gen)
+        idx
     }
 
     /// Returns true if fired; otherwise refreshes the waker.
@@ -194,9 +203,7 @@ impl Timers {
             self.armed -= 1;
         }
         let free = self.free;
-        let e = &mut self.entries[idx as usize];
-        e.gen = e.gen.wrapping_add(1);
-        e.state = EntryState::Free { next: free };
+        self.entries[idx as usize].state = EntryState::Free { next: free };
         self.free = idx;
     }
 
@@ -242,10 +249,8 @@ impl Timers {
     /// Fire every timer due at `now`. Returns how many fired.
     pub(crate) fn fire(&mut self, now: Instant) -> usize {
         self.last_now = now;
-        let now_tick = now
-            .saturating_duration_since(self.start)
-            .as_millis()
-            .min(MAX_TICKS as u128) as u64;
+        let up = now.saturating_duration_since(self.start);
+        let now_tick = up.as_secs() * 1000 + u64::from(up.subsec_millis());
         let mut n = 0;
         while let Some((tick, at)) = self.next_expiration() {
             if tick > now_tick {
@@ -266,7 +271,7 @@ impl Timers {
                         self.armed -= 1;
                         n += 1;
                         if let Some(w) = w {
-                            w.wake();
+                            crate::task::wake(w);
                         }
                     }
                 } else {
@@ -280,10 +285,17 @@ impl Timers {
     }
 }
 
-/// Wait until `duration` has elapsed.
+/// `now + duration`, or 30 years from now where that is past what the clock
+/// can express: `Duration::MAX` is a common way to say "never".
+pub(crate) fn after(now: Instant, duration: Duration) -> Instant {
+    const FAR: Duration = Duration::from_secs(30 * 365 * 24 * 3600);
+    now.checked_add(duration).unwrap_or_else(|| now + FAR)
+}
+
+/// Wait until `duration` has elapsed. One too long for the clock to express,
+/// such as [`Duration::MAX`], waits for 30 years.
 pub fn sleep(duration: Duration) -> Sleep {
-    let now = Instant::now();
-    let mut s = sleep_until(now + duration);
+    let mut s = sleep_until(after(Instant::now(), duration));
     if duration.is_zero() {
         s.zero = true;
     }
@@ -294,7 +306,8 @@ pub fn sleep(duration: Duration) -> Sleep {
 pub fn sleep_until(deadline: Instant) -> Sleep {
     Sleep {
         deadline,
-        entry: None,
+        entry: NONE,
+        home: Home::NONE,
         zero: false,
         _not_send: PhantomData,
     }
@@ -305,7 +318,10 @@ pub fn sleep_until(deadline: Instant) -> Sleep {
 #[must_use = "futures do nothing unless polled"]
 pub struct Sleep {
     deadline: Instant,
-    entry: Option<(u32, u32)>,
+    /// Its timer, once armed, or `NONE`.
+    entry: u32,
+    /// The core that timer is on.
+    home: Home,
     /// A zero-length sleep: ready on first poll.
     zero: bool,
     _not_send: PhantomData<*const ()>,
@@ -330,13 +346,21 @@ impl Sleep {
         this.zero = false;
     }
 
+    /// Give the timer back to the core it is on, if that is still there.
     fn cancel(&mut self) {
-        if let Some((idx, gen)) = self.entry.take() {
-            crate::runtime::try_with_timers(|t| {
-                if t.entries.get(idx as usize).map(|e| e.gen) == Some(gen) {
-                    t.release(idx);
-                }
-            });
+        let idx = std::mem::replace(&mut self.entry, NONE);
+        if idx == NONE {
+            return;
+        }
+        let home = self.home;
+        let released = crate::runtime::with_timers(|here, t| {
+            if here == home {
+                t.release(idx);
+            }
+            here == home
+        });
+        if released != Some(true) {
+            crate::runtime::with_timers_at(home, |t| t.release(idx));
         }
     }
 }
@@ -344,53 +368,48 @@ impl Sleep {
 impl Future for Sleep {
     type Output = ();
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let this = self.get_mut();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = &mut *self;
         if this.zero {
             return Poll::Ready(());
         }
-        match this.entry {
-            None => {
-                let deadline = this.deadline;
-                // Compare against the time the core last read instead of
-                // reading the clock again: if the deadline passed after
-                // that, the timer simply fires at the next tick.
-                // Outside a runtime no timer can fire, so the sleep never
-                // ends there (it cannot be woken).
-                let entry = crate::runtime::try_with_timers(|t| {
-                    if deadline <= t.last_now {
-                        None
-                    } else {
-                        Some(t.register(deadline, cx.waker()))
-                    }
-                });
-                match entry {
-                    Some(None) => Poll::Ready(()),
-                    Some(Some(e)) => {
-                        this.entry = Some(e);
-                        Poll::Pending
-                    }
-                    None => Poll::Pending,
-                }
-            }
-            Some((idx, _)) => {
-                let fired = crate::runtime::try_with_timers(|t| {
-                    let fired = t.poll_entry(idx, cx.waker());
-                    if fired {
-                        t.release(idx);
-                    }
-                    fired
-                })
-                .unwrap_or(false);
+        // Outside a runtime no timer can fire, so the sleep never ends there
+        // (it cannot be woken).
+        let fired = crate::runtime::with_timers(|here, t| {
+            if this.entry != NONE && this.home == here {
+                let fired = t.poll_entry(this.entry, cx.waker());
                 if fired {
-                    this.entry = None;
-                    // Make a second poll return Ready immediately.
-                    this.zero = true;
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
+                    t.release(this.entry);
+                    this.entry = NONE;
                 }
+                return Some(fired);
             }
+            if this.entry != NONE {
+                return None;
+            }
+            // Compare against the time the core last read instead of reading
+            // the clock again: if the deadline passed after that, the timer
+            // simply fires at the next tick.
+            let passed = this.deadline <= t.last_now;
+            if !passed {
+                this.entry = t.register(this.deadline, cx.waker());
+                this.home = here;
+            }
+            Some(passed)
+        });
+        match fired {
+            Some(Some(true)) => {
+                // Make a second poll return Ready immediately.
+                this.zero = true;
+                Poll::Ready(())
+            }
+            Some(None) => {
+                // Armed on another runtime of this thread, which cannot run
+                // now: this one takes over.
+                this.cancel();
+                self.poll(cx)
+            }
+            _ => Poll::Pending,
         }
     }
 }
@@ -419,7 +438,8 @@ impl From<Elapsed> for std::io::Error {
     }
 }
 
-/// Run `future`, giving up after `duration`.
+/// Run `future`, giving up after `duration`. One too long for the clock to
+/// express, such as [`Duration::MAX`], is as good as none.
 pub fn timeout<F: Future>(duration: Duration, future: F) -> Timeout<F> {
     Timeout {
         future,
@@ -461,12 +481,17 @@ impl<F: Future> Future for Timeout<F> {
     }
 }
 
-/// Create an [`Interval`] that ticks first at now + `period`, then every `period`.
+/// Create an [`Interval`] that ticks first at now + `period`, then every
+/// `period`. A period of zero counts as a millisecond, the shortest time a
+/// timer can wait.
 pub fn interval(period: Duration) -> Interval {
-    assert!(period > Duration::ZERO, "interval period must be non-zero");
-    let start = Instant::now();
+    let period = if period.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        period
+    };
     Interval {
-        next: start + period,
+        next: after(Instant::now(), period),
         period,
         sleep: None,
     }
@@ -490,14 +515,24 @@ impl Interval {
         }
         let s = self.sleep.get_or_insert_with(|| sleep_until(at));
         s.await;
-        let now = Instant::now();
-        self.next = at + self.period;
-        if self.next <= now {
-            let behind = (now - self.next).as_nanos() / self.period.as_nanos() + 1;
-            self.next += self.period * behind as u32;
-        }
+        self.next = next_tick(at, self.period, Instant::now());
         at
     }
+}
+
+/// The first tick after `now` of an interval that ticked at `at`.
+fn next_tick(at: Instant, period: Duration, now: Instant) -> Instant {
+    let next = after(at, period);
+    if next > now {
+        return next;
+    }
+    // At least one tick was missed: skip to the one after `now`, a whole
+    // number of periods after `at`.
+    let period = period.as_nanos().max(1);
+    let late = now.saturating_duration_since(at).as_nanos();
+    let ahead = late / period * period + period;
+    let secs = u64::try_from(ahead / 1_000_000_000).unwrap_or(u64::MAX);
+    after(at, Duration::new(secs, (ahead % 1_000_000_000) as u32))
 }
 
 #[cfg(test)]
@@ -518,6 +553,7 @@ mod tests {
 
     /// Every timer fires at the first step at or after its deadline, never
     /// before, across all levels and with uneven jumps in time.
+    #[cfg_attr(miri, ignore = "slow, and nothing in it is unsafe")]
     #[test]
     fn wheel_fires_exactly_when_due() {
         let waker = Waker::noop();
@@ -530,14 +566,14 @@ mod tests {
             let span = 1u64 << (rng(&mut seed) % 38);
             let ns = rng(&mut seed) % span + 1 + (i % 3) * 1000;
             let deadline = start + Duration::from_nanos(ns * 1000);
-            let (idx, gen) = t.register(deadline, waker);
-            timers.push((idx, gen, deadline, false));
+            let idx = t.register(deadline, waker);
+            timers.push((idx, deadline, false));
         }
         // Cancel a fifth of them.
         for (k, tm) in timers.iter_mut().enumerate() {
             if k % 5 == 0 {
                 t.release(tm.0);
-                tm.3 = true;
+                tm.2 = true;
             }
         }
         let mut now = start;
@@ -546,7 +582,7 @@ mod tests {
             let step = rng(&mut seed) % (1 << (rng(&mut seed) % 30)) + 1;
             now += Duration::from_micros(step);
             t.fire(now);
-            for &(idx, _, deadline, cancelled) in &timers {
+            for &(idx, deadline, cancelled) in &timers {
                 if cancelled {
                     continue;
                 }
@@ -566,8 +602,8 @@ mod tests {
             // The wheel must never ask to sleep past a pending timer.
             let earliest = timers
                 .iter()
-                .filter(|tm| !tm.3 && !fired(&t, tm.0))
-                .map(|tm| t.tick_of(tm.2))
+                .filter(|tm| !tm.2 && !fired(&t, tm.0))
+                .map(|tm| t.tick_of(tm.1))
                 .min();
             if let Some(earliest) = earliest {
                 let (next, _) = t.next_expiration().unwrap();
@@ -575,5 +611,91 @@ mod tests {
             }
         }
         assert!(t.is_empty());
+    }
+
+    const YEAR: Duration = Duration::from_secs(365 * 24 * 3600);
+
+    /// Go from deadline to deadline as an idle core does, until nothing is
+    /// armed or `end`. Returns the time reached and how often the core woke.
+    fn sleep_through(t: &mut Timers, mut now: Instant, end: Instant) -> (Instant, u32) {
+        let mut wakeups = 0;
+        while let Some(next) = t.next_deadline() {
+            if next > end {
+                break;
+            }
+            now = now.max(next);
+            t.fire(now);
+            wakeups += 1;
+            assert!(wakeups < 1000, "the core wakes over and over");
+        }
+        (now, wakeups)
+    }
+
+    /// The wheel spans about two years. That must not be the longest a core
+    /// can run.
+    #[test]
+    fn timers_work_on_a_core_that_has_run_for_years() {
+        let waker = Waker::noop();
+        for years in [1, 2, 3, 10, 40] {
+            let mut t = Timers::new(0);
+            let now = t.start + YEAR * years;
+            t.fire(now);
+            let soon = t.register(now + Duration::from_millis(5), waker);
+            let later = t.register(now + Duration::from_secs(5), waker);
+            assert_eq!(t.fire(now + Duration::from_millis(4)), 0, "{years} years");
+            assert_eq!(t.fire(now + Duration::from_millis(5)), 1, "{years} years");
+            assert!(fired(&t, soon) && !fired(&t, later));
+            let (end, _) = sleep_through(&mut t, now, now + YEAR);
+            assert!(fired(&t, later), "{years} years");
+            assert_eq!(end - now, Duration::from_secs(5), "{years} years");
+        }
+    }
+
+    /// Nor the longest a timer can wait: it must not fire early, and the
+    /// core must not keep waking up to look at it.
+    #[test]
+    fn a_timer_can_be_years_away() {
+        let waker = Waker::noop();
+        for years in [1, 3, 30, 400] {
+            let mut t = Timers::new(0);
+            let start = t.start;
+            let deadline = start + YEAR * years + Duration::from_micros(300);
+            let far = t.register(deadline, waker);
+            let (end, wakeups) = sleep_through(&mut t, start, start + YEAR * (years + 1));
+            assert!(fired(&t, far), "{years} years");
+            assert!(end >= deadline, "fired {:?} early", deadline - end);
+            assert!(end - deadline < Duration::from_millis(1));
+            assert!(
+                wakeups < 20 + 2 * years,
+                "{wakeups} wake-ups in {years} years"
+            );
+        }
+    }
+
+    /// However far behind an interval falls, its next tick is in the future.
+    #[test]
+    fn a_late_interval_catches_up_in_one_step() {
+        crate::block_on(async {
+            let now = Instant::now();
+            for (period, late) in [
+                (Duration::from_nanos(1), Duration::from_secs(10)),
+                (Duration::from_micros(7), Duration::from_secs(3600)),
+                (Duration::from_secs(1), Duration::from_millis(2500)),
+                (YEAR, Duration::from_millis(1)),
+            ] {
+                let Some(at) = now.checked_sub(late) else {
+                    continue; // the machine started less than `late` ago
+                };
+                let mut i = Interval {
+                    next: at,
+                    period,
+                    sleep: None,
+                };
+                assert_eq!(i.tick().await, at);
+                assert!(i.next > now, "{period:?} period, {late:?} late");
+                // Still a whole number of periods after the first.
+                assert_eq!((i.next - at).as_nanos() % period.as_nanos(), 0);
+            }
+        });
     }
 }
