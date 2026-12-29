@@ -238,6 +238,8 @@ through the ring too, so a file can be replaced safely (written aside,
 flushed, renamed) without blocking the core or allocating, and `fs::read_dir`
 lists a directory of any size through one buffer. `TcpStream::send_file`
 sends part of a file without copying it through the process (`sendfile`).
+`fs::Watcher` waits for files and directories to change (inotify, on Linux),
+so a program that follows a file sleeps until there is something to read.
 
 Phase 3 adds the ecosystem: hyper and axum run on kinetio through
 `io::PollStream` (features `hyper` and `tokio-io`), `#[kinetio::main]` and
