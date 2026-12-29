@@ -16,7 +16,7 @@ export MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-permissive-provenance ${MIRIFL
 
 groups=(
   "--lib"
-  "--test coordination"
+  "--test coordination --test task_refs"
   "--test runtime --test sync"
   "--test no_panic --test stress --test balanced"
 )

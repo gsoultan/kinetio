@@ -123,7 +123,6 @@ pub(crate) struct Core {
     /// Scheduler passes, to look at the injector now and then while busy.
     ticks: Cell<u32>,
     fixed: Option<Rc<FixedPool>>,
-    shutting_down: Cell<bool>,
     /// The `block_on` future was woken from this thread.
     main_woken: Cell<bool>,
     /// Tasks that became this core's, and those of them freed on this
@@ -398,25 +397,15 @@ pub(crate) fn at_home(home: Home) -> bool {
     current_core_ref().is_some_and(|core| core.home == home)
 }
 
-/// Put a notified task on its owner's run queue. Takes the queue reference
-/// the caller already added.
-#[inline]
-pub(crate) unsafe fn schedule(h: TaskRef) {
-    // SAFETY: the caller upholds this function's safety contract.
-    unsafe {
-        let owner = (*h).owner.load(Relaxed) as *const Shared;
-        let c = current();
-        if !c.is_null() && (*c).shared_ptr == owner && !(*c).shutting_down.get() {
-            (*c).queue.push(h);
-            return;
-        }
-        send(owner, h);
-    }
+/// The current core, if `shared` belongs to it.
+#[inline(always)]
+pub(crate) fn current_with(shared: *const Shared) -> Option<&'static Core> {
+    current_core_ref().filter(|core| ptr::eq(core.shared_ptr, shared))
 }
 
-/// Queue a task on the core `owner`, which is another thread's or shutting
-/// down, and wake it if it sleeps. Takes the task's queue reference.
-unsafe fn send(owner: *const Shared, h: TaskRef) {
+/// Queue a task on the core `owner`, which is not the current one, and wake
+/// it if it sleeps. Takes the reference of the entry.
+pub(crate) unsafe fn send(owner: *const Shared, h: TaskRef) {
     // SAFETY: the caller upholds this function's safety contract. `owner` is alive when `push`
     // is called, as the task points to it or the caller has it, and also whenever `push` calls
     // back. Not afterwards: the core may have run the task and ended.
@@ -437,11 +426,10 @@ unsafe fn send(owner: *const Shared, h: TaskRef) {
 /// which is null for a task that no core ever took.
 #[inline]
 pub(crate) unsafe fn task_freed(owner: *const Shared) {
-    let c = current();
     // SAFETY: the caller upholds this function's safety contract.
     unsafe {
-        if !c.is_null() && (*c).shared_ptr == owner {
-            (*c).freed.set((*c).freed.get() + 1);
+        if let Some(core) = current_with(owner) {
+            core.freed.set(core.freed.get() + 1);
         } else if !owner.is_null() {
             // `AcqRel`: whoever frees `owner` must come after all others.
             let before = (*owner).remote_freed.fetch_add(1, AcqRel);
@@ -504,7 +492,6 @@ impl Core {
             injector,
             ticks: Cell::new(0),
             fixed,
-            shutting_down: Cell::new(false),
             main_woken: Cell::new(false),
             spawned: Cell::new(0),
             freed: Cell::new(0),
@@ -530,7 +517,7 @@ impl Core {
         F::Output: 'static,
     {
         self.spawned.set(self.spawned.get() + 1);
-        let (h, join) = task::new_task(future, self.shared_ptr, true);
+        let (h, join) = task::new_task(future, self.shared_ptr);
         // SAFETY: `h` was just created and is on no list or queue yet; we are on its owner
         // thread.
         unsafe {
@@ -549,14 +536,14 @@ impl Core {
             match self.queue.pop() {
                 // SAFETY: `h` came off this core's own run queue, carrying the queue's
                 // reference, and we are on its owner thread with the core installed.
-                Some(h) => unsafe { task::run(h, |h| self.bind(h)) },
+                Some(h) => unsafe { task::run(h) },
                 None => break,
             }
             ran += 1;
         }
         self.tasks_run.set(self.tasks_run.get().wrapping_add(ran));
-        // SAFETY: only the owning core drains its remote queue, and we are that core.
-        unsafe { self.shared.remote.drain_into(&self.queue) };
+        // SAFETY: tasks in this core's remote queue are its own, or have no owner yet.
+        self.shared.remote.drain(|h| unsafe { self.receive(h) });
         let ticks = self.ticks.get().wrapping_add(1);
         self.ticks.set(ticks);
         // A task used up its turn, so this pass took long: look at everything
@@ -596,23 +583,43 @@ impl Core {
         let mut h = self.injector.pop_batch(share);
         while !h.is_null() {
             // SAFETY: `h` is a task chain `pop_batch` handed to us alone; each task is
-            // unstarted and owned by nobody until `bind`.
+            // unstarted and has no owner yet.
             unsafe {
-                let next = *(*h).queue_next.get();
-                self.queue.push(h);
+                let next = (*h).queue_next.get();
+                self.receive(h);
                 h = next;
             }
         }
     }
 
-    /// Become the owner of a task from another core that has not started
-    /// yet. Until then it points to no core.
-    unsafe fn bind(&self, h: TaskRef) {
+    /// Put a task on the run queue. Takes the reference of the entry.
+    ///
+    /// # Safety
+    /// This must be the task's own core, and the task not in the queue yet.
+    #[inline(always)]
+    pub(crate) unsafe fn enqueue(&self, h: TaskRef) {
+        // SAFETY: the caller upholds this function's safety contract.
+        unsafe { self.queue.push(h) };
+    }
+
+    /// Take in a task that was queued for this core from elsewhere, or for
+    /// any core, with the reference of the entry.
+    ///
+    /// # Safety
+    /// This must be the current core, and the task its own or without an
+    /// owner.
+    unsafe fn receive(&self, h: TaskRef) {
         // SAFETY: the caller upholds this function's safety contract.
         unsafe {
-            (*h).owner.store(self.shared_ptr as *mut Shared, Relaxed);
-            self.spawned.set(self.spawned.get() + 1);
-            self.owned.push(h);
+            if (*h).owner.load(Relaxed).is_null() {
+                // It is new, and becomes ours.
+                (*h).owner.store(self.shared_ptr as *mut Shared, Relaxed);
+                self.spawned.set(self.spawned.get() + 1);
+                self.owned.push(h);
+            }
+            if task::arrived(h) {
+                self.queue.push(h);
+            }
         }
     }
 
@@ -622,7 +629,9 @@ impl Core {
         // SAFETY: the caller upholds this function's safety contract.
         unsafe {
             if !self.injector.push(h) {
-                self.queue.push(h);
+                // All cores are shutting down, this one too: it cancels the
+                // task.
+                self.receive(h);
                 return;
             }
             // A core that is awake looks at the injector before it sleeps.
@@ -869,17 +878,16 @@ impl Core {
 
     /// Cancel every task, then wait for the kernel to release all I/O.
     fn shutdown(&self) {
-        self.shutting_down.set(true);
-        // SAFETY: we are the owning core; after `close_into` no other thread can queue to us,
-        // so every task reference handled here and in `cancel_tasks` is ours.
-        unsafe {
-            // Nothing new can arrive from other threads after this.
-            self.shared.remote.close_into(&self.queue);
-            // The last core to stop takes every task nobody started.
-            let mut h = self.injector.leave();
-            while !h.is_null() {
-                let next = *(*h).queue_next.get();
-                self.queue.push(h);
+        // Nothing new can arrive from other threads after this.
+        // SAFETY: tasks in this core's remote queue are its own, or have no owner yet.
+        self.shared.remote.close(|h| unsafe { self.receive(h) });
+        // The last core to stop takes every task nobody started.
+        let mut h = self.injector.leave();
+        while !h.is_null() {
+            // SAFETY: as in `take_injected`.
+            unsafe {
+                let next = (*h).queue_next.get();
+                self.receive(h);
                 h = next;
             }
         }
@@ -902,15 +910,8 @@ impl Core {
     fn cancel_tasks(&self) {
         loop {
             while let Some(h) = self.queue.pop() {
-                // SAFETY: `h` came off this core's own queue with the queue's reference, and
-                // nobody else can reach the queues any more (see `shutdown`).
-                unsafe {
-                    if (*h).state.load(Acquire) & task::BOUND == 0 {
-                        self.bind(h);
-                        (*h).state.fetch_or(task::BOUND, Release);
-                    }
-                    task::ref_dec(h);
-                }
+                // SAFETY: `h` came off this core's own run queue, with the entry's reference.
+                unsafe { task::unqueue(h) };
             }
             match self.owned.pop() {
                 // SAFETY: `pop` unlinked the task, whose list reference is ours to use up.
@@ -1330,18 +1331,14 @@ impl Builder {
 /// to it, stop accepting more, and leave the shared queue as a stopped core
 /// would.
 fn abandon_core(shared: &Shared, injector: &Injector) {
-    let local = LocalQueue::new();
-    // SAFETY: the core never ran, so nobody else drains its remote queue; after `close_into`
-    // nothing new can be queued there. Every task taken here, and from the injector below, is
-    // unstarted and carries a queue reference, which `reject` consumes.
-    unsafe {
-        shared.remote.close_into(&local);
-        while let Some(h) = local.pop() {
-            task::reject(h);
-        }
-        let mut h = injector.leave();
-        while !h.is_null() {
-            let next = *(*h).queue_next.get();
+    // SAFETY: the core never ran, so every task in its remote queue is unstarted and has no
+    // owner, and comes with the reference of its entry.
+    shared.remote.close(|h| unsafe { task::reject(h) });
+    let mut h = injector.leave();
+    while !h.is_null() {
+        // SAFETY: as above, and `leave` handed the chain to us alone.
+        unsafe {
+            let next = (*h).queue_next.get();
             task::reject(h);
             h = next;
         }
@@ -1679,7 +1676,7 @@ where
     if Arc::ptr_eq(target, &core.shared) {
         return core.spawn(future);
     }
-    let (h, join) = task::new_task(future, ptr::null(), false);
+    let (h, join) = task::new_task(future, ptr::null());
     // SAFETY: `h` is a fresh task carrying a queue reference, and we are on a core of the
     // runtime, which keeps `target` alive.
     unsafe { send(Arc::as_ptr(target), h) };
@@ -1711,7 +1708,7 @@ where
     if core.siblings.len() == 1 {
         return core.spawn(future);
     }
-    let (h, join) = task::new_task(future, ptr::null(), false);
+    let (h, join) = task::new_task(future, ptr::null());
     // SAFETY: `h` is a fresh, unbound task carrying a queue reference; we are on a core of the
     // runtime that owns the injector.
     unsafe { core.inject(h) };
