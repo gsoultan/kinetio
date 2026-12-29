@@ -35,17 +35,34 @@ staying dependency-free, allocation-free on hot paths, and idle-quiet.
 One block per task: a header followed by the future, later replaced by its
 output. The block comes from a per-thread, size-class free list
 (64 B to 8 KiB, cache-line aligned), so spawning after warmup never calls the
-allocator. The header carries an atomic state word (flags + reference count),
-intrusive links for run queues and the core's task list, and the join waker.
+allocator. The header carries flags and a reference count, intrusive links for
+the queues and the core's task list, and the join waker. All that scheduling a
+task needs is on its first cache line.
 
-* Local spawns start with 3 references (task list, run queue, `JoinHandle`) in
-  one store; completion drops two references in one atomic step.
+* A task's core spawns, wakes, polls and joins it without a single atomic
+  read-modify-write, which would cost more than all the rest. For that, the
+  flags and the reference count come in two halves: a plain one for the thread
+  of the task's core, and an atomic one for all other threads. A waker may be
+  made on one side and dropped on the other, so only the sum of the two counts
+  says how many references there are.
+* The sum matters when the task finishes, because before that the core's task
+  list has a reference. The core then adds up both halves. If nobody but a
+  `JoinHandle` on the same thread is left, no other thread can ever reach the
+  task again, and freeing it takes no atomics either. That conclusion is safe
+  although other threads change their half meanwhile: a waker can only be made
+  from another one that still exists, so if the core missed that a waker was
+  made, it also counts one more that it thinks still exists. If somebody else
+  is left, the core moves its half into the atomic one, and whoever drops the
+  last reference frees the task.
+* A task woken on its own core and from elsewhere at once is in both run
+  queues. So it has a link for each. It is polled once or twice, both of which
+  are fine.
 * `JoinHandle` is `!Send`. For local tasks the join waker is used without
   atomics, so awaiting a local task does no atomic waker exchange.
-* A wake-up always ends in a write to the task's state, also when the task is
-  queued already. If it only read the flag, the CPU could do that before the
-  waker's earlier writes reach other CPUs. The core could then poll without
-  seeing them, and nobody would wake the task again.
+* A wake-up from another thread always ends in a write to the atomic half, also
+  when the task is queued already. If it only read the flag, the CPU could do
+  that before the waker's earlier writes reach other CPUs. The core could then
+  poll without seeing them, and nobody would wake the task again.
 * Tasks point at their core by raw pointer. Instead of a refcount per task,
   each core counts the tasks it took and those it saw freed. If any outlive
   the runtime (a waker kept on another thread, for example), the count of the
@@ -377,6 +394,9 @@ frees the block. Starting a pool thread still allocates.
   never fire early; and a panic on one core. Every future counts its
   drops, so a leak or a double drop fails the test, and a watchdog turns a
   hang into a failure. `STRESS_ROUNDS=N` runs longer.
+* `tests/task_refs.rs` makes, uses and drops handles and wakers everywhere they
+  can be: on the task's core, on other threads, outside the runtime, inside
+  another one, and after the runtime has ended.
 * CI runs the tests on x86_64 and aarch64, on both drivers, and runs them
   again under AddressSanitizer and ThreadSanitizer (nightly).
 * Bugs these found and fixed: an mpsc channel of capacity 1 could lose
