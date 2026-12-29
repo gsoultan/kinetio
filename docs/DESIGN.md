@@ -178,6 +178,11 @@ it if it is ready. So a poll reports how things are, as io_uring's does, and
 no caller has to tell the driver what it did with the fd. `PollStream` does
 tell it about an `EAGAIN`, which saves asking.
 
+A core registers an fd once and remembers that, and the system gives the
+number of a closed one to the next. So there is a count for every number of
+how often it was closed or handed out by kinetio, on any core. An entry with
+another count is not used.
+
 The wakeup eventfd sits in the epoll set level-triggered, and parking is a
 single `epoll_pwait2` (falling back to `epoll_pwait`) with the next timer
 deadline. A busy core checks for readiness every 16 ticks. The backend
@@ -506,9 +511,6 @@ would report it. Out-of-memory aborts as everywhere in Rust.
 * Registered buffers (`FixedBuf`), multishot accept and receive, and
   zero-copy send are io_uring features; elsewhere they fall back to the
   plain operations with the same results.
-* On the epoll backend each fd's registration is cached per core. An fd
-  taken out with `into_raw_fd` and closed elsewhere can leave a stale entry
-  if its number is reused on that core.
 * A task blocked in synchronous code, or in a loop that awaits nothing but
   operations that never wait (`fs::metadata`, core-local `sync` types, timers
   already due), still stalls its core; use `spawn_blocking`, or `yield_now`
