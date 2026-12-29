@@ -452,30 +452,34 @@ pub fn kevent_wait(
 // CPUs and CPU time
 // ---------------------------------------------------------------------------
 
-/// macOS has no way to pin a thread to a CPU (its affinity API is only a
+/// macOS has no way to tie a thread to CPUs (its affinity API is only a
 /// hint, and Apple silicon ignores it), so cores run where the scheduler
 /// puts them.
 #[cfg(target_os = "macos")]
-pub fn pin_to_cpu(_cpu: usize) -> io::Result<()> {
+pub fn run_on(_cpus: &[usize]) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-/// Pin the calling thread to one CPU, with `cpuset_setaffinity`.
+/// Let the calling thread, and the threads it starts from now on, run on
+/// these CPUs only, with `cpuset_setaffinity`.
 #[cfg(target_os = "freebsd")]
-pub fn pin_to_cpu(cpu: usize) -> io::Result<()> {
+pub fn run_on(cpus: &[usize]) -> io::Result<()> {
     const CPU_LEVEL_WHICH: c_int = 3;
     const CPU_WHICH_TID: c_int = 1;
     // `cpuset_t` is 1024 bits since FreeBSD 14 and 256 bits before; the
     // kernel wants at least its own size, and at most its maximum, so try
     // the larger first.
     let mut mask = [0u64; 16];
-    let Some(word) = mask.get_mut(cpu / 64) else {
-        return Err(io::ErrorKind::InvalidInput.into());
-    };
-    *word |= 1 << (cpu % 64);
+    for &cpu in cpus {
+        let Some(word) = mask.get_mut(cpu / 64) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        *word |= 1 << (cpu % 64);
+    }
+    let most = cpus.iter().copied().max().unwrap_or(0);
     let mut last = io::Error::from(io::ErrorKind::Unsupported);
     for bytes in [128usize, 32] {
-        if cpu >= bytes * 8 {
+        if most >= bytes * 8 {
             continue;
         }
         // SAFETY: `mask` is a live buffer of at least `bytes` bytes; id -1 means the calling

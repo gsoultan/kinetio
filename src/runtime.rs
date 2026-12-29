@@ -925,6 +925,10 @@ impl Builder {
     }
 
     /// Pin each worker of [`Builder::run`] to its own CPU. On by default.
+    ///
+    /// On Linux and FreeBSD a thread may only run where the one that starts
+    /// it may, so a thread a worker starts itself shares that worker's CPU.
+    /// The threads of [`spawn_blocking`](crate::spawn_blocking) don't.
     pub fn pin_cores(mut self, pin: bool) -> Self {
         self.pin = pin;
         self
@@ -1010,6 +1014,9 @@ impl Builder {
         let siblings: Arc<[Arc<Shared>]> = Arc::from(shareds);
         let injector = Arc::new(Injector::new(n));
         let cpus = self.cpus.clone().unwrap_or_else(sys::allowed_cpus);
+        if self.pin {
+            crate::blocking::stay_unpinned();
+        }
         let f = &f;
         let finish = Arc::new(Finish {
             left: AtomicUsize::new(n),

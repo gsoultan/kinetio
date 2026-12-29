@@ -415,13 +415,16 @@ pub fn close_notifier(notifier: i32) {
     close(notifier);
 }
 
-/// Pin the calling thread to one CPU.
-pub fn pin_to_cpu(cpu: usize) -> io::Result<()> {
+/// Let the calling thread, and the threads it starts from now on, run on
+/// these CPUs only.
+pub fn run_on(cpus: &[usize]) -> io::Result<()> {
     let mut mask = [0u64; 16]; // up to 1024 CPUs
-    if cpu >= mask.len() * 64 {
-        return Err(io::Error::from_raw_os_error(EINVAL));
+    for &cpu in cpus {
+        let Some(word) = mask.get_mut(cpu / 64) else {
+            return Err(io::Error::from_raw_os_error(EINVAL));
+        };
+        *word |= 1 << (cpu % 64);
     }
-    mask[cpu / 64] |= 1 << (cpu % 64);
     // SAFETY: `mask` is a live local array and its exact size in bytes is passed with it.
     unsafe {
         syscall(
