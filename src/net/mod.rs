@@ -65,7 +65,17 @@ macro_rules! raw_socket_impls {
             impl IntoRawFd for $t {
                 fn into_raw_fd(mut self) -> RawFd {
                     let $k = &mut self;
-                    $take
+                    let fd = $take;
+                    crate::driver::forget_fd(fd);
+                    fd
+                }
+            }
+            /// The socket leaves this core, and may be given to another one.
+            /// It stays in whatever blocking mode kinetio had it in.
+            impl From<$t> for $std {
+                fn from(s: $t) -> Self {
+                    // SAFETY: the fd is open, and nothing else owns it now.
+                    unsafe { <$std>::from_raw_fd(s.into_raw_fd()) }
                 }
             }
             impl FromRawFd for $t {

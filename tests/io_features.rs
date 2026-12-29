@@ -199,3 +199,73 @@ fn file_metadata() {
         assert_eq!(rt.stats().io_in_flight, 0);
     }
 }
+
+/// A stream that was in use on one core goes on on another, and comes back.
+/// Once it is closed elsewhere, the first core can use its number again.
+#[cfg(unix)]
+#[test]
+fn streams_move_between_cores() {
+    use kinetio::net::UnixStream;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    for (kind, _) in common::drivers() {
+        type Moved = std::os::unix::net::UnixStream;
+        let (there, from_here) = mpsc::channel::<Moved>();
+        let (back, from_there) = mpsc::channel::<Moved>();
+        let echo = async |s: &UnixStream, times: usize| {
+            for _ in 0..times {
+                // Waits for the peer, so the driver learns about the fd.
+                let (n, buf) = s.read(Vec::with_capacity(8)).await;
+                assert_eq!(n.unwrap(), 1);
+                s.write_all(buf).await.0.unwrap();
+            }
+        };
+        let other = std::thread::spawn(move || {
+            let rt = Builder::new().driver(kind).build().unwrap();
+            rt.block_on(async move {
+                let s = UnixStream::from(from_here.recv().unwrap());
+                echo(&s, 3).await;
+                back.send(s.into()).unwrap();
+                // This one is closed here.
+                let s = UnixStream::from(from_here.recv().unwrap());
+                echo(&s, 1).await;
+            });
+        });
+        let rt = Builder::new().driver(kind).build().unwrap();
+        rt.block_on(async move {
+            let ping = async |c: &UnixStream, times: usize| {
+                for _ in 0..times {
+                    kinetio::time::sleep(Duration::from_millis(1)).await;
+                    c.write_all(b"x".to_vec()).await.0.unwrap();
+                    assert_eq!(c.read(Vec::with_capacity(8)).await.0.unwrap(), 1);
+                }
+            };
+            let (s, c) = UnixStream::pair().unwrap();
+            let here = spawn(async move {
+                echo(&s, 2).await;
+                s
+            });
+            ping(&c, 2).await;
+            there.send(here.await.unwrap().into()).unwrap();
+            ping(&c, 3).await;
+            let s = UnixStream::from(from_there.recv().unwrap());
+            let here = spawn(async move {
+                echo(&s, 1).await;
+                s
+            });
+            ping(&c, 1).await;
+            there.send(here.await.unwrap().into()).unwrap();
+            ping(&c, 1).await;
+            // Closed there.
+            assert_eq!(c.read(Vec::with_capacity(8)).await.0.unwrap(), 0);
+            for _ in 0..4 {
+                let (s, c) = UnixStream::pair().unwrap();
+                let here = spawn(async move { echo(&s, 2).await });
+                ping(&c, 2).await;
+                here.await.unwrap();
+            }
+        });
+        other.join().unwrap();
+    }
+}
