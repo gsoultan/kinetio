@@ -324,15 +324,46 @@ fn fixed_buffers_echo() {
     });
 }
 
+/// How many CPUs the calling thread may run on.
+#[cfg(target_os = "linux")]
+fn thread_cpus() -> usize {
+    std::thread::available_parallelism().unwrap().get()
+}
+
+/// How many CPUs the calling thread may run on. The standard library asks
+/// about the whole process here, which pinning a thread doesn't change.
+#[cfg(target_os = "freebsd")]
+fn thread_cpus() -> usize {
+    use std::ffi::c_int;
+    extern "C" {
+        fn cpuset_getaffinity(
+            level: c_int,
+            which: c_int,
+            id: i64,
+            size: usize,
+            mask: *mut u64,
+        ) -> c_int;
+    }
+    const CPU_LEVEL_WHICH: c_int = 3;
+    const CPU_WHICH_TID: c_int = 1;
+    let mut mask = [0u64; 16];
+    let size = std::mem::size_of_val(&mask);
+    // SAFETY: `mask` is a live local array of `size` bytes; id -1 is the
+    // calling thread.
+    let got =
+        unsafe { cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, size, mask.as_mut_ptr()) };
+    assert_eq!(got, 0, "{}", std::io::Error::last_os_error());
+    mask.iter().map(|w| w.count_ones() as usize).sum()
+}
+
 /// Blocking work must not share the CPU of the core it was handed over by.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[test]
 fn blocking_threads_are_not_pinned() {
-    let cpus = || std::thread::available_parallelism().unwrap().get();
-    let all = cpus();
+    let all = thread_cpus();
     let seen = Builder::new()
         .workers(1)
-        .run(|_| async move { (cpus(), kinetio::spawn_blocking(cpus).await) })
+        .run(|_| async move { (thread_cpus(), kinetio::spawn_blocking(thread_cpus).await) })
         .unwrap();
     assert_eq!(seen, [(1, all)]);
 }
