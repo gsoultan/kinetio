@@ -69,6 +69,7 @@ mod nr {
     pub const UNLINKAT: usize = 263;
     pub const RENAMEAT2: usize = 316;
     pub const FALLOCATE: usize = 285;
+    pub const SYNC_FILE_RANGE: usize = 277;
     pub const SENDFILE: usize = 40;
     pub const SOCKETPAIR: usize = 53;
     pub const SHUTDOWN: usize = 48;
@@ -126,6 +127,7 @@ mod nr {
     pub const UNLINKAT: usize = 35;
     pub const RENAMEAT2: usize = 276;
     pub const FALLOCATE: usize = 47;
+    pub const SYNC_FILE_RANGE: usize = 84;
     pub const SENDFILE: usize = 71;
     pub const SOCKETPAIR: usize = 199;
     pub const SHUTDOWN: usize = 210;
@@ -857,6 +859,8 @@ pub const O_CLOEXEC: u32 = 0o2000000;
 pub const AT_REMOVEDIR: u32 = 0x200;
 /// `fallocate` flag: leave the file's length as it is.
 pub const FALLOC_FL_KEEP_SIZE: u32 = 1;
+/// `sync_file_range` flag: start to write what is not being written yet.
+pub const SYNC_FILE_RANGE_WRITE: u32 = 2;
 
 pub fn socket(family: u16, ty: usize) -> io::Result<i32> {
     // SAFETY: no pointer arguments, so the kernel cannot touch our memory; a bad fd only yields
@@ -1335,6 +1339,22 @@ pub unsafe fn raw_fallocate(fd: i32, mode: u32, off: u64, len: u64) -> isize {
             mode as usize,
             off as usize,
             len as usize,
+            0,
+            0,
+        )
+    }
+}
+
+#[inline(always)]
+pub unsafe fn raw_sync_file_range(fd: i32, off: u64, len: u64, flags: u32) -> isize {
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::SYNC_FILE_RANGE,
+            fd as usize,
+            off as usize,
+            len as usize,
+            flags as usize,
             0,
             0,
         )
