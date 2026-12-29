@@ -38,6 +38,11 @@ pub use windows::*;
 
 pub mod uring;
 
+/// Pin the calling thread to one CPU.
+pub fn pin_to_cpu(cpu: usize) -> std::io::Result<()> {
+    run_on(&[cpu])
+}
+
 #[cfg(not(any(
     target_os = "linux",
     target_os = "macos",
