@@ -44,6 +44,10 @@ pub(super) async fn send_file(socket: &Fd, file: File, pos: u64, len: u64) -> Bu
             Err(e) => return (Err(e), file),
         };
         let (sent, back) = crate::spawn_blocking(move || {
+            // Take all of it along. A closure that only uses `own.0` gets no
+            // more than that number, and the descriptor stays with the
+            // future, which closes it when it is dropped.
+            let own = own;
             // Has no effect where sockets do not block.
             let sent = sys::set_send_timeout(own.0, PATIENCE).and_then(|()| {
                 let sent = sys::sendfile(own.0, file.as_raw_fd(), pos, len.min(1 << 30) as usize);
