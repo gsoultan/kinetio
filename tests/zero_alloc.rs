@@ -330,14 +330,14 @@ fn abandoned_reads_allocate_only_their_buffer() {
     assert_eq!(n, N, "abandoned reads allocated {n} times");
 }
 
-/// The pool starts a thread when a call finds none idle, even if one is just
-/// about to be, and starting a thread allocates. Warming up includes having
-/// enough threads, so start several first.
-#[test]
-fn spawn_blocking_does_not_allocate() {
+/// Have enough threads in the pool for all tests that use it. It belongs to
+/// the whole process, so a test's call can find every thread taken by the
+/// calls of another test. It then starts one, and that allocates.
+fn staff_the_pool() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
     const THREADS: usize = 16;
-    let rt = Runtime::new().unwrap();
-    rt.block_on(async {
+    // Whoever comes second waits until the first is done.
+    ONCE.call_once(|| {
         let all_running = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
         let calls: Vec<_> = (0..THREADS)
             .map(|_| {
@@ -345,10 +345,18 @@ fn spawn_blocking_does_not_allocate() {
                 kinetio::spawn_blocking(move || b.wait().is_leader())
             })
             .collect();
-        for c in calls {
-            c.await;
-        }
+        Runtime::new().unwrap().block_on(async {
+            for c in calls {
+                c.await;
+            }
+        });
     });
+}
+
+#[test]
+fn spawn_blocking_does_not_allocate() {
+    staff_the_pool();
+    let rt = Runtime::new().unwrap();
     let n = measure(&rt, || async {
         for i in 0..1000u64 {
             assert_eq!(kinetio::spawn_blocking(move || i + 1).await, i + 1);
@@ -433,11 +441,13 @@ fn a_join_set_does_not_allocate() {
     assert_eq!(n, 0, "join sets allocated {n} times");
 }
 
-/// Storing a file the safe way: a temporary file, flushed and renamed.
+/// Storing a file the safe way: a temporary file, flushed and renamed. Off
+/// Linux, and with epoll, the pool does it.
 #[cfg(unix)]
 #[test]
 fn replacing_a_file_does_not_allocate() {
     use kinetio::fs::{self, File};
+    staff_the_pool();
     let dir = std::env::temp_dir().join(format!("kinetio-alloc-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (temp, path) = (dir.join("temp"), dir.join("file"));
