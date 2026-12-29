@@ -816,14 +816,18 @@ pub fn base_socket(s: SOCKET) -> SOCKET {
 // CPUs and CPU time
 // ---------------------------------------------------------------------------
 
-/// Pin the calling thread to one CPU (of the first 64, in the thread's
-/// processor group).
-pub fn pin_to_cpu(cpu: usize) -> io::Result<()> {
-    if cpu >= usize::BITS as usize {
-        return Err(io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER));
+/// Let the calling thread run on these CPUs only (of the first 64, in the
+/// thread's processor group).
+pub fn run_on(cpus: &[usize]) -> io::Result<()> {
+    let mut mask = 0usize;
+    for &cpu in cpus {
+        if cpu >= usize::BITS as usize {
+            return Err(io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER));
+        }
+        mask |= 1 << cpu;
     }
     // SAFETY: no pointers; the pseudo-handle names the calling thread.
-    let old = unsafe { SetThreadAffinityMask(GetCurrentThread(), 1 << cpu) };
+    let old = unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) };
     if old == 0 {
         return Err(io::Error::last_os_error());
     }
