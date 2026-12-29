@@ -127,6 +127,38 @@ const UD_IGNORE: u64 = u64::MAX;
 /// The internal eventfd read used for cross-thread wakeups.
 const UD_EVENTFD: u64 = u64::MAX - 1;
 const NONE: u32 = u32::MAX;
+
+/// When a busy core asks for news. On io_uring that comes with handing over
+/// operations, so it happens in every pass. For the other drivers it is a
+/// call of its own: they ask more often while there is news.
+struct Looks {
+    /// Passes until the next one.
+    wait: u32,
+}
+
+impl Looks {
+    const OFTEN: u32 = 4;
+    const SELDOM: u32 = 16;
+
+    fn new() -> Looks {
+        Looks {
+            wait: Looks::SELDOM,
+        }
+    }
+
+    /// Called once in every pass: is it time?
+    #[inline]
+    fn due(&mut self) -> bool {
+        self.wait = self.wait.saturating_sub(1);
+        self.wait == 0
+    }
+
+    /// The core has just looked.
+    #[inline]
+    fn done(&mut self, news: bool) {
+        self.wait = if news { Looks::OFTEN } else { Looks::SELDOM };
+    }
+}
 /// An `Op` that was not started because no runtime runs on this thread.
 const NOT_STARTED: u32 = u32::MAX - 1;
 /// Times `flush_full` asks the kernel to take a full submission queue

@@ -19,7 +19,7 @@ staying dependency-free, allocation-free on hot paths, and idle-quiet.
 
 ```
             ┌───────────── core 0 (pinned thread) ─────────────┐
- spawn ───► │ local run queue (intrusive FIFO)                 │
+ spawn ───► │ local run queue, and one for what I/O just woke  │
             │ remote queue (lock-free MPSC) ◄──── other cores, │
             │                                     blocking pool│
             │ task list (intrusive, for shutdown)              │
@@ -87,6 +87,27 @@ to the local queue, then either flushes and reaps the ring without blocking
 other kinds of work (Dekker-style, SeqCst on both sides), and calls
 `io_uring_enter(GETEVENTS, min_complete=1, timeout=next timer)`.
 
+Tasks do not simply run in the order in which they were woken. A core keeps
+those that the driver woke when it last had news in a queue of their own, and
+runs them first. Whatever is left of them at the next news goes to the end of
+the other queue. There are two reasons:
+
+* With thousands of busy connections, going round all of them in turn is the
+  worst order for the CPU's cache: when a connection's turn comes, its socket,
+  its task and its buffer have just been pushed out by all the others.
+* A reader next to 20,000 tasks that compute and yield waited until all of
+  them had run, once for every message. With io_uring a listener did so for
+  every single connection, because each accept is a request of its own.
+
+The first 24 tasks of every pass are always those that wait longest, in their
+order. So where strict order would make a task wait for `n` others, it waits
+for at most `2.7n`, however much new I/O there is. In a test without a share,
+some of 5,000 connections were not answered for a whole second. The number is a
+compromise: with 16, those 5,000 connections get about 7 % more requests per
+second, but the 99th percentile on epoll is twice that of strict order instead
+of one and a half times. As long as no more than 64 tasks can run at a time,
+all of them run in every pass, and this changes nothing.
+
 "Asleep" is a value of the remote queue's head, which only an empty queue can
 have. So a thread that pushes a task learns in the same atomic step whether it
 must write the eventfd, and does not touch the core again otherwise. That
@@ -111,7 +132,7 @@ channels fed by another core, and everything on epoll and kqueue. With
 io_uring, a plain read always goes through the scheduler. Operations that have
 to wait do not count, so one task can wait for any number of things. After a
 pass in which a turn ran out, the core checks I/O and timers at once instead of
-after 16 passes. Tokio does the same, with the same number.
+after up to 16 passes. Tokio does the same, with the same number.
 
 Before it says that it is asleep, a core may poll for new work for up to
 `Builder::spin` (50 µs by default). Nobody has to write its eventfd then.
@@ -199,9 +220,11 @@ another count is not used.
 
 The wakeup eventfd sits in the epoll set level-triggered, and parking is a
 single `epoll_pwait2` (falling back to `epoll_pwait`) with the next timer
-deadline. A busy core checks for readiness every 16 ticks. The backend
-allocates nothing per operation: the waiter lists run through the existing
-slot slab, and the fd table grows only when a higher fd number appears.
+deadline. A busy core checks for readiness every 4 ticks while there is news,
+and every 16 otherwise, because here that is a system call of its own. The
+backend allocates nothing per operation: the waiter lists run through the
+existing slot slab, and the fd table grows only when a higher fd number
+appears.
 
 On macOS and FreeBSD the same backend runs on kqueue (`EV_CLEAR` read and
 write filters, registered once per fd), with an `EVFILT_USER` event on the
