@@ -146,3 +146,60 @@ fn a_stuck_receiver_can_be_given_up() {
         });
     }
 }
+
+/// A `send_file` that is given up before a thread of the pool gets to it
+/// leaves behind a socket like any other. The number of its own descriptor
+/// may stand for something else by then, and that must not get the data.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_call_given_up_does_no_harm() {
+    use kinetio::time::timeout;
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+
+    let source = Source::new("given-up");
+    for runtime in runtimes() {
+        runtime.block_on(async {
+            let (server, client) = pair().await;
+            let file = File::open(&source.0).await.unwrap();
+            // Keep all threads busy that the pool may have.
+            let (ends, busy): (Vec<_>, Vec<_>) = (0..512)
+                .map(|_| {
+                    let (end, ended) = mpsc::channel::<()>();
+                    let job = kinetio::spawn_blocking(move || ended.recv());
+                    (end, job)
+                })
+                .unzip();
+            let sending = server.send_file(file, 0, 10);
+            assert!(timeout(Duration::from_millis(20), sending).await.is_err());
+            let more = timeout(Duration::from_secs(9), server.write_all(b"more".to_vec()));
+            more.await.expect("waits for ever").0.unwrap();
+
+            let others: Vec<_> = (0..64).map(|_| UnixStream::pair().unwrap()).collect();
+            drop(ends);
+            for job in busy {
+                let _ = job.await;
+            }
+            // Now there are threads for it, and the data goes out late, as it
+            // may, to where it belongs.
+            let mut got = Vec::with_capacity(100);
+            while got.len() < 14 {
+                let (n, buf) = timeout(Duration::from_secs(9), client.read(got))
+                    .await
+                    .expect("the data went elsewhere");
+                assert!(n.unwrap() > 0);
+                got = buf;
+            }
+            assert_eq!(got[..4], *b"more");
+            assert_eq!(got[4..], bytes(0, 10));
+            for (a, b) in &others {
+                for mut s in [a, b] {
+                    s.set_nonblocking(true).unwrap();
+                    let got = s.read(&mut [0; 100]);
+                    assert_eq!(got.unwrap_err().kind(), ErrorKind::WouldBlock);
+                }
+            }
+        });
+    }
+}
