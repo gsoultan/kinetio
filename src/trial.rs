@@ -161,6 +161,7 @@ mod tests {
         polled as f64 / n as f64
     }
 
+    #[cfg_attr(miri, ignore = "slow, and nothing in it is unsafe")]
     #[test]
     fn polls_only_where_it_gets_more_done() {
         let (t, mut clock) = (Trial::default(), 0);
@@ -187,6 +188,7 @@ mod tests {
         assert!(t.wins.get());
     }
 
+    #[cfg_attr(miri, ignore = "slow, and nothing in it is unsafe")]
     #[test]
     fn noise_and_drift_are_not_a_gain() {
         let (t, mut clock) = (Trial::default(), 0);

@@ -35,27 +35,70 @@ staying dependency-free, allocation-free on hot paths, and idle-quiet.
 One block per task: a header followed by the future, later replaced by its
 output. The block comes from a per-thread, size-class free list
 (64 B to 8 KiB, cache-line aligned), so spawning after warmup never calls the
-allocator. The header carries an atomic state word (flags + reference count),
-intrusive links for run queues and the core's task list, and the join waker.
+allocator. The header carries flags and a reference count, intrusive links for
+the queues and the core's task list, and the join waker. All that scheduling a
+task needs is on its first cache line.
 
-* Local spawns start with 3 references (task list, run queue, `JoinHandle`) in
-  one store; completion drops two references in one atomic step.
-* `JoinHandle` is `!Send`. For local tasks the join waker lives in a plain
-  cell, so awaiting a local task does no atomic waker exchange.
+* A task's core spawns, wakes, polls and joins it without a single atomic
+  read-modify-write, which would cost more than all the rest. For that, the
+  flags and the reference count come in two halves: a plain one for the thread
+  of the task's core, and an atomic one for all other threads. A waker may be
+  made on one side and dropped on the other, so only the sum of the two counts
+  says how many references there are.
+* The sum matters when the task finishes, because before that the core's task
+  list has a reference. The core then adds up both halves. If nobody but a
+  `JoinHandle` on the same thread is left, no other thread can ever reach the
+  task again, and freeing it takes no atomics either. That conclusion is safe
+  although other threads change their half meanwhile: a waker can only be made
+  from another one that still exists, so if the core missed that a waker was
+  made, it also counts one more that it thinks still exists. If somebody else
+  is left, the core moves its half into the atomic one, and whoever drops the
+  last reference frees the task.
+* A task woken on its own core and from elsewhere at once is in both run
+  queues. So it has a link for each. It is polled once or twice, both of which
+  are fine.
+* `JoinHandle` is `!Send`. For local tasks the join waker is used without
+  atomics, so awaiting a local task does no atomic waker exchange.
+* A wake-up from another thread always ends in a write to the atomic half, also
+  when the task is queued already. If it only read the flag, the CPU could do
+  that before the waker's earlier writes reach other CPUs. The core could then
+  poll without seeing them, and nobody would wake the task again.
 * Tasks point at their core by raw pointer. Instead of a refcount per task,
-  each core counts tasks created and freed; if any outlive the runtime the
-  core's shared state is deliberately kept alive.
-* Panics are caught per task and surfaced as `JoinError::Panic`.
+  each core counts the tasks it took and those it saw freed. If any outlive
+  the runtime (a waker kept on another thread, for example), the count of the
+  missing ones moves into the core's shared state, and the last of them frees
+  it.
+* Panics are caught per task and surfaced as `JoinError::Panic`. That includes
+  the destructors of its future and output. A waker made by the application
+  may panic too: that ends where it was called, because the caller has others
+  to wake and may be in the middle of its bookkeeping. If a panic left the
+  completion loop half way, the ring would hand out the same completions again.
+* A `JoinSet` links its local tasks into one of two lists, running and
+  finished, through their headers. A task that finishes moves itself from one
+  to the other, so collecting costs the same however many tasks there are, and
+  allocates nothing. Tasks of other cores have a numbered place in the set and
+  report that number.
 
 ### Scheduling (`src/runtime.rs`)
 
 A tick runs up to 64 tasks, moves cross-thread wakeups from the remote queue
 to the local queue, then either flushes and reaps the ring without blocking
-(more work queued) or parks. Parking sets a `sleeping` flag, rechecks the
-remote queue (Dekker-style, SeqCst on both sides), and calls
-`io_uring_enter(GETEVENTS, min_complete=1, timeout=next timer)`. A wake from
-another thread pushes to the remote queue and writes the eventfd only if the
-core is asleep.
+(more work queued) or parks: it says that it is asleep, checks once more for
+other kinds of work (Dekker-style, SeqCst on both sides), and calls
+`io_uring_enter(GETEVENTS, min_complete=1, timeout=next timer)`.
+
+"Asleep" is a value of the remote queue's head, which only an empty queue can
+have. So a thread that pushes a task learns in the same atomic step whether it
+must write the eventfd, and does not touch the core again otherwise. That
+matters because the task it pushed may have been all that kept the core alive:
+the core may run it and end at once. When the eventfd must be written, the
+pushing thread holds a reference to the task until it is.
+
+The `block_on` future is woken through a flag of its own: a plain one from its
+own thread, an atomic one from others. The core takes the atomic one with a
+swap. A load followed by a store could wipe out a wake-up that came in between
+while the poll after it still missed what the wake-up was for, and the program
+would hang.
 
 A task has 128 operations per poll (its turn): reads, writes, accepts and
 channel messages that finish. After that they stay pending and wake the task,
@@ -70,16 +113,16 @@ to wait do not count, so one task can wait for any number of things. After a
 pass in which a turn ran out, the core checks I/O and timers at once instead of
 after 16 passes. Tokio does the same, with the same number.
 
-Before sleeping, a core may poll for new work for up to `Builder::spin`
-(50 µs by default). Waking a sleeping thread costs whoever wakes it several
-microseconds (an inter-processor interrupt, plus a VM exit on virtual
-machines), which under a steady stream of small requests is more than the
-request itself. The core keeps a running estimate of its idle gaps, each
-measured from running out of work to the next work (polling and sleeping
-together), and polls only while that estimate is under half the limit.
-Polling a gap costs its whole length in CPU and saves one sleep and wake-up,
-so it pays only for short gaps; an idle or lightly loaded core sleeps at
-once and burns no CPU.
+Before it says that it is asleep, a core may poll for new work for up to
+`Builder::spin` (50 µs by default). Nobody has to write its eventfd then.
+Waking a sleeping thread costs whoever wakes it several microseconds (an
+inter-processor interrupt, plus a VM exit on virtual machines), which under a
+steady stream of small requests is more than the request itself. The core
+keeps a running estimate of its idle gaps, each measured from running out of
+work to the next work (polling and sleeping together), and polls only while
+that estimate is under half the limit. Polling a gap costs its whole length
+in CPU and saves one sleep and wake-up, so it pays only for short gaps; an
+idle or lightly loaded core sleeps at once and burns no CPU.
 
 For gaps of half to one and a half times the limit the length alone does not
 tell. A client that waits for each reply sends its next request sooner if the
@@ -87,8 +130,9 @@ reply comes sooner, so polling gets more work done; requests that arrive at
 their own pace gain nothing. So the core tries it out (`src/trial.rs`): for
 64 ms it alternates 4 ms with and without polling, compares how many tasks it
 ran, and then polls only if polling clearly ran more. The next trial follows
-0.5 to 4 s later, the later the longer the answer has stayed the same. All cores take their slices from one clock, so that cores sharing
-clients or CPUs switch together.
+0.5 to 4 s later, the later the longer the answer has stayed the same. All
+cores take their slices from one clock, so that cores sharing clients or CPUs
+switch together.
 
 Polling is cheap with io_uring: it reads the ring's counters and its
 task-work flag, and enters the kernel only when there is something to
@@ -121,12 +165,24 @@ linked onto the fd's read or write waiter list. Each fd is added to the
 epoll set once, edge-triggered for both directions, so steady-state I/O
 makes no `epoll_ctl` calls. When epoll reports an fd ready, its waiters
 retry in order until one would block again. Cancellation unlinks the slot
-and completes it with `ECANCELED`. The wakeup eventfd sits in the epoll set
-level-triggered, and parking is a single `epoll_pwait2` (falling back to
-`epoll_pwait`) with the next timer deadline. A busy core checks for
-readiness every 16 ticks. The backend allocates nothing per operation: the
-waiter lists run through the existing slot slab, and the fd table grows
-only when a higher fd number appears.
+and completes it with `ECANCELED`.
+
+An edge comes only once, so what the driver believes about an fd has to be
+true. For each direction it is one of three things. *Blocked*: an attempt has
+just failed, and an edge will follow; operations wait for it without a system
+call. *News*: there was an edge; operations are tried, and a `POLL_ADD`
+completes at once. *Unknown*: anything else, such as after a `POLL_ADD`, since
+the driver does not see what its caller does next; operations are tried, and
+a `POLL_ADD` registers the fd again, which makes epoll look at it and report
+it if it is ready. So a poll reports how things are, as io_uring's does, and
+no caller has to tell the driver what it did with the fd. `PollStream` does
+tell it about an `EAGAIN`, which saves asking.
+
+The wakeup eventfd sits in the epoll set level-triggered, and parking is a
+single `epoll_pwait2` (falling back to `epoll_pwait`) with the next timer
+deadline. A busy core checks for readiness every 16 ticks. The backend
+allocates nothing per operation: the waiter lists run through the existing
+slot slab, and the fd table grows only when a higher fd number appears.
 
 On macOS and FreeBSD the same backend runs on kqueue (`EV_CLEAR` read and
 write filters, registered once per fd), with an `EVFILT_USER` event on the
@@ -351,6 +407,9 @@ frees the block. Starting a pool thread still allocates.
   never fire early; and a panic on one core. Every future counts its
   drops, so a leak or a double drop fails the test, and a watchdog turns a
   hang into a failure. `STRESS_ROUNDS=N` runs longer.
+* `tests/task_refs.rs` makes, uses and drops handles and wakers everywhere they
+  can be: on the task's core, on other threads, outside the runtime, inside
+  another one, and after the runtime has ended.
 * CI runs the tests on x86_64 and aarch64, on both drivers, and runs them
   again under AddressSanitizer and ThreadSanitizer (nightly).
 * Bugs these found and fixed: an mpsc channel of capacity 1 could lose
@@ -360,12 +419,16 @@ frees the block. Starting a pool thread still allocates.
   and in `Builder::run` a core whose own future had finished shut down and
   cancelled work other cores sent it (cores now stay up until every
   core's future is done).
-* Known and deliberate: a runtime dropped while one of its tasks is still
+* Nothing leaks. A runtime dropped while one of its tasks is still
   referenced (a `JoinHandle` or waker kept elsewhere) keeps its small
   shared state alive, because tasks point at it without a reference
-  count. `ci/lsan.supp` records this for the leak checker.
-* Miri cannot run kinetio's tests, since every one of them makes raw
-  syscalls through inline assembly.
+  count; the last of those tasks to go frees it.
+* `ci/miri.sh` runs the unit tests and the tests of tasks, join sets,
+  channels, timers, panics and TCP under Miri, which finds undefined
+  behaviour and data races, and lets loads return every old value that the
+  memory model allows. Miri cannot run inline assembly. So there the few
+  system calls that a core with the epoll driver needs go to the C library
+  functions that Miri knows. io_uring, files and UDP are not covered.
 
 ## Errors, not panics
 

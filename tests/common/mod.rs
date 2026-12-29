@@ -4,6 +4,15 @@
 
 use kinetio::DriverKind;
 
+/// How often to repeat something: `n` times, or a few times under Miri, which
+/// takes hundreds of times longer for everything.
+pub const fn times(n: usize) -> usize {
+    match cfg!(miri) {
+        true if n > 20 => 20 + n / 2_000,
+        _ => n,
+    }
+}
+
 /// Every I/O driver this platform has, with the name `Stats::driver`
 /// reports for it.
 pub fn drivers() -> Vec<(DriverKind, &'static str)> {

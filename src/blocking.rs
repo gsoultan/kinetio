@@ -22,7 +22,9 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 const MAX_THREADS: usize = 512;
-const KEEP_ALIVE: Duration = Duration::from_secs(10);
+/// Under Miri a thread leaves at once, because the program may not end before
+/// its threads there.
+const KEEP_ALIVE: Duration = Duration::from_secs(if cfg!(miri) { 0 } else { 10 });
 
 /// A waker is in the block, for the pool thread to take.
 const WAKER: u8 = 1;
@@ -117,7 +119,8 @@ where
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(result)));
     }
     if let Some(w) = waker {
-        w.wake();
+        // A waker that panics must not take the pool thread down.
+        crate::task::wake(w);
     }
 }
 

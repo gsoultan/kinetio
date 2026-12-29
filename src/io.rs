@@ -71,14 +71,19 @@ impl<S: AsRawSource> PollStream<S> {
     }
 
     /// Wait for readiness in `events`. Ready once the poll request
-    /// completed; the caller then retries its syscall.
+    /// completed; the caller then retries its syscall. `failed` says that
+    /// the last one would have blocked.
     fn poll_ready(
         fd: i32,
         slot: &mut Option<Op<()>>,
         events: u32,
+        failed: bool,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         let op = slot.get_or_insert_with(|| {
+            if failed {
+                crate::runtime::try_with_driver(|d| d.would_block(fd, events == POLLOUT));
+            }
             Op::submit((), |_, _| {
                 let mut sqe = io_uring_sqe::new(IORING_OP_POLL_ADD, fd);
                 sqe.op_flags = events;
@@ -140,8 +145,8 @@ impl<S: AsRawSource> PollStream<S> {
                     _ => {}
                 }
             }
-            ready!(Self::poll_ready(fd, &mut self.rpoll, POLLIN, cx))?;
-            self.drained = false;
+            let failed = !std::mem::take(&mut self.drained);
+            ready!(Self::poll_ready(fd, &mut self.rpoll, POLLIN, failed, cx))?;
         }
     }
 
@@ -172,7 +177,7 @@ impl<S: AsRawSource> PollStream<S> {
                     _ => {}
                 }
             }
-            ready!(Self::poll_ready(fd, &mut self.wpoll, POLLOUT, cx))?;
+            ready!(Self::poll_ready(fd, &mut self.wpoll, POLLOUT, true, cx))?;
         }
     }
 
@@ -207,7 +212,7 @@ impl<S: AsRawSource> PollStream<S> {
                     _ => {}
                 }
             }
-            ready!(Self::poll_ready(fd, &mut self.wpoll, POLLOUT, cx))?;
+            ready!(Self::poll_ready(fd, &mut self.wpoll, POLLOUT, true, cx))?;
         }
     }
 

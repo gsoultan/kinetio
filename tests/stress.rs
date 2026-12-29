@@ -4,13 +4,16 @@
 //!
 //! `STRESS_ROUNDS=N` makes the runs longer.
 
+mod common;
+
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use common::times;
 use kinetio::sync::{mpsc, oneshot};
 use kinetio::Builder;
 
@@ -18,7 +21,7 @@ fn rounds(default: usize) -> usize {
     std::env::var("STRESS_ROUNDS")
         .ok()
         .and_then(|r| r.parse().ok())
-        .unwrap_or(default)
+        .unwrap_or(if cfg!(miri) { 1 } else { default })
 }
 
 struct Rng(u64);
@@ -40,6 +43,7 @@ impl Rng {
 
 /// Fails the test (by aborting the process) if it runs longer than `secs`.
 fn watchdog(name: &'static str, secs: u64) -> Arc<AtomicBool> {
+    let secs = if cfg!(miri) { secs * 100 } else { secs };
     let done = Arc::new(AtomicBool::new(false));
     let d = done.clone();
     std::thread::spawn(move || {
@@ -148,7 +152,7 @@ fn wakes_aborts_and_joins_across_cores() {
                         // Spawn tasks on the other cores and join, abort or
                         // drop their handles from here.
                         let mut joined = 0usize;
-                        for _ in 0..2_000 {
+                        for _ in 0..times(2_000) {
                             let target = 1 + rng.below(3) as usize;
                             let flag = Arc::new(AtomicBool::new(false));
                             let (l, b, f) = (live.clone(), board.clone(), flag.clone());
@@ -234,7 +238,7 @@ fn balanced_spawns_with_aborts() {
                 async move {
                     let mut rng = Rng::new((round * 8 + core) as u64 + 7);
                     let mut sum = 0u64;
-                    for i in 0..1_000u64 {
+                    for i in 0..times(1_000) as u64 {
                         let live = live.clone();
                         let spins = rng.below(3);
                         let h = kinetio::spawn_balanced(move || async move {
@@ -274,7 +278,7 @@ fn timers_never_fire_early() {
             async move {
                 let mut rng = Rng::new(core as u64 + 99);
                 let mut hs = Vec::new();
-                for _ in 0..rounds(20) * 100 {
+                for _ in 0..rounds(20) * times(100) {
                     let ms = rng.below(30);
                     let cancel_after = rng.below(40);
                     let early = early.clone();
@@ -327,7 +331,7 @@ fn oneshot_races_across_cores() {
                         return;
                     }
                     let mut rng = Rng::new(round as u64 + 5);
-                    for _ in 0..2_000 {
+                    for _ in 0..times(2_000) {
                         let (tx, mut rx) = oneshot::channel::<Tracked>();
                         let v = Tracked::new(&live);
                         let send_how = rng.below(3);
@@ -367,12 +371,14 @@ fn oneshot_races_across_cores() {
 #[test]
 fn mpsc_values_are_never_lost_or_duplicated() {
     let dog = watchdog("mpsc_values_are_never_lost_or_duplicated", 180);
+    /// Values that each of the three senders sends.
+    const EACH: usize = times(3_000);
     let live = Arc::new(AtomicUsize::new(0));
     for round in 0..rounds(10) {
         let mut rng = Rng::new(round as u64 + 11);
         let cap = 1usize << rng.below(6);
         let stop_at = if rng.below(3) == 0 {
-            rng.below(5_000) as usize
+            rng.below(EACH as u64 * 2) as usize
         } else {
             usize::MAX
         };
@@ -397,7 +403,7 @@ fn mpsc_values_are_never_lost_or_duplicated() {
                 let live = l.clone();
                 async move {
                     if let Some(mut rx) = rx {
-                        let mut seen = vec![0u8; 3 * 3_000];
+                        let mut seen = vec![0u8; 3 * EACH];
                         let mut n = 0;
                         while n < stop_at {
                             match rx.recv().await {
@@ -413,9 +419,9 @@ fn mpsc_values_are_never_lost_or_duplicated() {
                         n
                     } else {
                         let tx = tx.unwrap();
-                        let base = (core as u64 - 1) * 3_000;
-                        for i in 0..3_000 {
-                            if tx.send((base + i, Tracked::new(&live))).await.is_err() {
+                        let base = (core - 1) * EACH;
+                        for i in base..base + EACH {
+                            if tx.send((i as u64, Tracked::new(&live))).await.is_err() {
                                 break;
                             }
                         }
@@ -425,9 +431,104 @@ fn mpsc_values_are_never_lost_or_duplicated() {
             })
             .unwrap();
         if stop_at == usize::MAX {
-            assert_eq!(out[0], 9_000, "round {round} (capacity {cap}): values lost");
+            assert_eq!(
+                out[0],
+                3 * EACH,
+                "round {round} (capacity {cap}): values lost"
+            );
         }
         assert_eq!(live.load(SeqCst), 0, "round {round}: values leaked");
+    }
+    dog.store(true, SeqCst);
+}
+
+/// Two threads wake the same task, each for something of its own. The second
+/// wake-up often finds that the first is still on its way, and leaves it at
+/// that. The task must see what both of them did all the same.
+#[test]
+fn two_wake_ups_at_once_are_not_one_too_few() {
+    const OVER: usize = usize::MAX;
+
+    #[derive(Default)]
+    struct Round {
+        /// Counts up from 1. The threads wait for it, and the task ends it.
+        current: OwnLine<AtomicUsize>,
+        /// The last round in which each thread was done.
+        done: [OwnLine<AtomicUsize>; 2],
+        /// Lines that everybody writes to. A CPU has to get them back from
+        /// another one first, and that keeps its next stores waiting too,
+        /// while its loads go ahead.
+        noise: [OwnLine<AtomicUsize>; 8],
+        waker: Mutex<Option<Waker>>,
+    }
+
+    impl Round {
+        fn write_noise(&self, value: usize) {
+            for line in &self.noise {
+                line.0.store(value, Relaxed);
+            }
+        }
+
+        /// Wait for `round` to start. Returns false if there is none.
+        fn wait(&self, round: usize) -> bool {
+            for spins in 1.. {
+                let current = self.current.0.load(Acquire);
+                if current >= round {
+                    return current != OVER;
+                }
+                match spins % 1_000 {
+                    0 => std::thread::yield_now(),
+                    _ => std::hint::spin_loop(),
+                }
+            }
+            false
+        }
+    }
+
+    let dog = watchdog("two_wake_ups_at_once_are_not_one_too_few", 60);
+    let shared: Arc<Round> = Arc::default();
+    let threads: Vec<_> = (0..2)
+        .map(|me| {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let mut rng = Rng::new(me as u64 + 1);
+                let mut waker = None;
+                for round in 1.. {
+                    if !shared.wait(round) {
+                        return;
+                    }
+                    let waker: &Waker =
+                        waker.get_or_insert_with(|| shared.waker.lock().unwrap().clone().unwrap());
+                    for _ in 0..rng.below(32) {
+                        std::hint::spin_loop();
+                    }
+                    shared.write_noise(round);
+                    shared.done[me].0.store(round, Release);
+                    waker.wake_by_ref();
+                }
+            })
+        })
+        .collect();
+    let rounds = rounds(20) * times(20_000);
+    let end = Instant::now() + Duration::from_secs(10);
+    let rt = Builder::new().build().unwrap();
+    let task = rt.spawn(std::future::poll_fn(move |cx| {
+        let round = shared.current.0.load(Relaxed);
+        if round == 0 {
+            *shared.waker.lock().unwrap() = Some(cx.waker().clone());
+        } else if shared.done.iter().any(|t| t.0.load(Acquire) < round) {
+            return Poll::Pending;
+        } else if round == rounds || Instant::now() > end {
+            shared.current.0.store(OVER, Release);
+            return Poll::Ready(());
+        }
+        shared.write_noise(0);
+        shared.current.0.store(round + 1, Release);
+        Poll::Pending
+    }));
+    rt.block_on(task).unwrap();
+    for thread in threads {
+        thread.join().unwrap();
     }
     dog.store(true, SeqCst);
 }
