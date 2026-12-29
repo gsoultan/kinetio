@@ -165,12 +165,24 @@ linked onto the fd's read or write waiter list. Each fd is added to the
 epoll set once, edge-triggered for both directions, so steady-state I/O
 makes no `epoll_ctl` calls. When epoll reports an fd ready, its waiters
 retry in order until one would block again. Cancellation unlinks the slot
-and completes it with `ECANCELED`. The wakeup eventfd sits in the epoll set
-level-triggered, and parking is a single `epoll_pwait2` (falling back to
-`epoll_pwait`) with the next timer deadline. A busy core checks for
-readiness every 16 ticks. The backend allocates nothing per operation: the
-waiter lists run through the existing slot slab, and the fd table grows
-only when a higher fd number appears.
+and completes it with `ECANCELED`.
+
+An edge comes only once, so what the driver believes about an fd has to be
+true. For each direction it is one of three things. *Blocked*: an attempt has
+just failed, and an edge will follow; operations wait for it without a system
+call. *News*: there was an edge; operations are tried, and a `POLL_ADD`
+completes at once. *Unknown*: anything else, such as after a `POLL_ADD`, since
+the driver does not see what its caller does next; operations are tried, and
+a `POLL_ADD` registers the fd again, which makes epoll look at it and report
+it if it is ready. So a poll reports how things are, as io_uring's does, and
+no caller has to tell the driver what it did with the fd. `PollStream` does
+tell it about an `EAGAIN`, which saves asking.
+
+The wakeup eventfd sits in the epoll set level-triggered, and parking is a
+single `epoll_pwait2` (falling back to `epoll_pwait`) with the next timer
+deadline. A busy core checks for readiness every 16 ticks. The backend
+allocates nothing per operation: the waiter lists run through the existing
+slot slab, and the fd table grows only when a higher fd number appears.
 
 On macOS and FreeBSD the same backend runs on kqueue (`EV_CLEAR` read and
 write filters, registered once per fd), with an `EVFILT_USER` event on the

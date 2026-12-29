@@ -61,13 +61,17 @@ mod os {
         sys::close(epfd);
     }
 
-    /// Watch `fd` in both directions, edge-triggered.
-    pub(super) fn register(epfd: i32, fd: i32) -> io::Result<()> {
+    /// Watch `fd` in both directions, edge-triggered. An event follows for
+    /// what is ready already, also when this is done again.
+    pub(super) fn register(epfd: i32, fd: i32, again: bool) -> io::Result<()> {
         let ev = sys::EPOLLIN | sys::EPOLLOUT | sys::EPOLLRDHUP | sys::EPOLLET;
-        match sys::epoll_ctl(epfd, sys::EPOLL_CTL_ADD, fd, ev) {
-            Err(err) if err.raw_os_error() == Some(sys::EEXIST) => {
-                sys::epoll_ctl(epfd, sys::EPOLL_CTL_MOD, fd, ev)
-            }
+        let (likely, other, mistaken) = if again {
+            (sys::EPOLL_CTL_MOD, sys::EPOLL_CTL_ADD, sys::ENOENT)
+        } else {
+            (sys::EPOLL_CTL_ADD, sys::EPOLL_CTL_MOD, sys::EEXIST)
+        };
+        match sys::epoll_ctl(epfd, likely, fd, ev) {
+            Err(e) if e.raw_os_error() == Some(mistaken) => sys::epoll_ctl(epfd, other, fd, ev),
             r => r,
         }
     }
@@ -119,12 +123,13 @@ mod os {
 
     pub(super) fn destroy(_kqueue: i32) {}
 
-    /// Watch `fd` in both directions, edge-triggered. A descriptor that
-    /// cannot be watched for writing but can be read without an offset (a
-    /// kqueue, as `kinetio::signal` uses) is watched for reading only.
+    /// Watch `fd` in both directions, edge-triggered. An event follows for
+    /// what is ready already, also when this is done again. A descriptor
+    /// that cannot be watched for writing but can be read without an offset
+    /// (a kqueue, as `kinetio::signal` uses) is watched for reading only.
     /// Fails for regular files: kqueue would call them readable whenever
     /// the offset is short of the end, so they are not watched at all.
-    pub(super) fn register(kq: i32, fd: i32) -> io::Result<()> {
+    pub(super) fn register(kq: i32, fd: i32, _again: bool) -> io::Result<()> {
         let flags = sys::EV_ADD | sys::EV_CLEAR;
         let read = kevent::new(fd as usize, sys::EVFILT_READ, flags, 0);
         let changes = [read, kevent::new(fd as usize, sys::EVFILT_WRITE, flags, 0)];
@@ -209,9 +214,25 @@ enum FdState {
     Unpollable,
 }
 
+/// What is known about one direction of a descriptor. The system tells of a
+/// change only once, so `Blocked` must never be a guess: whoever finds that
+/// waits for an event, and would wait for ever if none came.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    /// Operations would block, and an event follows when that changes.
+    Blocked,
+    /// There was an event, and nobody has acted on it yet.
+    News,
+    /// Anything is possible. Operations are tried, and to wait for readiness
+    /// is to ask the system how things are.
+    Unknown,
+}
+
 #[derive(Clone, Copy)]
 struct FdEntry {
     state: FdState,
+    read: Readiness,
+    write: Readiness,
     /// `times_closed` when `state` was set. If the count has moved on since,
     /// the number may belong to something else now.
     closed: u32,
@@ -219,22 +240,17 @@ struct FdEntry {
     read_tail: u32,
     write_head: u32,
     write_tail: u32,
-    /// Readiness as last known: set by epoll events, cleared by EAGAIN.
-    /// An operation on a direction known not to be ready waits for the
-    /// next event instead of making a syscall that would fail.
-    readable: bool,
-    writable: bool,
 }
 
 const EMPTY: FdEntry = FdEntry {
     state: FdState::Unknown,
+    read: Readiness::Unknown,
+    write: Readiness::Unknown,
     closed: 0,
     read_head: NONE,
     read_tail: NONE,
     write_head: NONE,
     write_tail: NONE,
-    readable: true,
-    writable: true,
 };
 
 pub(crate) struct Epoll {
@@ -309,9 +325,9 @@ impl Epoll {
                 if s == FdState::Unknown {
                     let _ = sys::set_nonblocking(fd);
                 }
-                let r = os::register(epfd, fd);
-                e.readable = true;
-                e.writable = true;
+                let r = os::register(epfd, fd, false);
+                e.read = Readiness::Unknown;
+                e.write = Readiness::Unknown;
                 e.state = if r.is_ok() {
                     FdState::Registered
                 } else {
@@ -325,27 +341,58 @@ impl Epoll {
 
 impl Epoll {
     #[inline]
-    fn is_ready(&self, fd: i32, write: bool) -> bool {
-        // Unknown fds count as ready: the operation is simply tried.
-        let Some(e) = self.get(fd) else {
-            return true;
-        };
-        if write {
-            e.writable
-        } else {
-            e.readable
+    fn readiness(&self, fd: i32, write: bool) -> Readiness {
+        match self.get(fd) {
+            Some(e) if write => e.write,
+            Some(e) => e.read,
+            None => Readiness::Unknown,
         }
     }
 
     #[inline]
-    fn set_ready(&mut self, fd: i32, write: bool, ready: bool) {
+    fn set_readiness(&mut self, fd: i32, write: bool, to: Readiness) {
         let Some(e) = usize::try_from(fd).ok().and_then(|i| self.fds.get_mut(i)) else {
             return;
         };
         if write {
-            e.writable = ready;
+            e.write = to;
         } else {
-            e.readable = ready;
+            e.read = to;
+        }
+    }
+
+    /// Whether an operation on `fd` that starts now has to wait for an event
+    /// first. The others are tried at once.
+    #[inline]
+    fn must_wait(&mut self, fd: i32, write: bool, opcode: u8) -> bool {
+        match (self.readiness(fd, write), opcode) {
+            // What was before a connection says nothing about that.
+            (_, IORING_OP_CONNECT) => false,
+            (Readiness::Blocked, _) => true,
+            (Readiness::Unknown, IORING_OP_POLL_ADD) => self.ask(fd, write),
+            _ => false,
+        }
+    }
+
+    /// Have the system tell how things are with `fd`: an event follows if it
+    /// is ready now or gets so later. False if the system refuses; whoever
+    /// wanted to wait then learns why from the next attempt.
+    fn ask(&mut self, fd: i32, write: bool) -> bool {
+        let asked = os::register(self.epfd, fd, true).is_ok();
+        if asked {
+            self.set_readiness(fd, write, Readiness::Blocked);
+        }
+        asked
+    }
+
+    /// Somebody has just tried an operation on `fd` without the driver, and
+    /// it would have blocked.
+    #[inline]
+    pub(crate) fn would_block(&mut self, fd: i32, write: bool) {
+        // If this is the first the system hears of `fd`, it tells what has
+        // changed since that attempt.
+        if self.ensure(fd) {
+            self.set_readiness(fd, write, Readiness::Blocked);
         }
     }
 }
@@ -386,9 +433,9 @@ impl Driver {
     }
 
     #[inline]
-    pub(super) fn ep_set_ready(&mut self, fd: i32, write: bool, ready: bool) {
+    fn ep_set(&mut self, fd: i32, write: bool, to: Readiness) {
         if let Some(ep) = self.ep() {
-            ep.set_ready(fd, write, ready);
+            ep.set_readiness(fd, write, to);
         }
     }
 
@@ -435,15 +482,16 @@ impl Driver {
                 let pollable = self.ep().is_some_and(|ep| ep.ensure(fd));
                 let write = wants_write(sqe);
                 if pollable
-                    && sqe.opcode != IORING_OP_CONNECT
-                    && !self.ep().map_or(true, |ep| ep.is_ready(fd, write))
+                    && self
+                        .ep()
+                        .is_some_and(|ep| ep.must_wait(fd, write, sqe.opcode))
                 {
                     self.epoll_enqueue(idx);
                     return;
                 }
                 let res = self.epoll_attempt(idx);
                 if res == -sys::EAGAIN && pollable {
-                    self.ep_set_ready(fd, write, false);
+                    self.ep_set(fd, write, Readiness::Blocked);
                     self.epoll_enqueue(idx);
                 } else {
                     self.epoll_complete(idx, res);
@@ -557,12 +605,11 @@ impl Driver {
                             },
                         }
                     }
-                    // Readiness: the fd is ready now. The caller does the
-                    // I/O itself, so its readiness is used up here; the next
-                    // epoll edge sets it again.
+                    // The fd is ready now. What the caller does about that,
+                    // the driver does not see.
                     IORING_OP_POLL_ADD => {
                         let write = s.op_flags & POLLOUT != 0;
-                        self.ep_set_ready(fd, write, false);
+                        self.ep_set(fd, write, Readiness::Unknown);
                         (if write { POLLOUT } else { POLLIN }) as isize
                     }
                     // Files are not pollable: these run right away.
@@ -779,7 +826,7 @@ impl Driver {
             }
             let res = self.epoll_attempt(head);
             if res == -sys::EAGAIN {
-                self.ep_set_ready(fd, write, false);
+                self.ep_set(fd, write, Readiness::Blocked);
                 return;
             }
             let next = self.slot(head).next_waiter;
@@ -827,11 +874,11 @@ impl Driver {
                     continue;
                 }
                 if read {
-                    self.ep_set_ready(fd, false, true);
+                    self.ep_set(fd, false, Readiness::News);
                     self.epoll_retry(fd, false);
                 }
                 if write {
-                    self.ep_set_ready(fd, true, true);
+                    self.ep_set(fd, true, Readiness::News);
                     self.epoll_retry(fd, true);
                 }
             }
@@ -841,5 +888,71 @@ impl Driver {
             }
             timeout = Some(Duration::ZERO);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::driver::Op;
+    use crate::net::{TcpListener, TcpStream};
+    use crate::sys::{self, uring::*};
+    use crate::time::timeout;
+    use crate::{Builder, DriverKind};
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    const HERE: DriverKind = DriverKind::Epoll;
+    #[cfg(not(target_os = "linux"))]
+    const HERE: DriverKind = DriverKind::Kqueue;
+
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap());
+        let (server, client) = crate::join!(listener.accept(), client);
+        (server.unwrap().0, client.unwrap())
+    }
+
+    /// Whether `s` gets ready for `events` soon.
+    async fn ready(s: &TcpStream, events: u32) -> bool {
+        let fd = s.as_raw_fd();
+        let op = Op::submit((), |_, _| {
+            let mut sqe = io_uring_sqe::new(IORING_OP_POLL_ADD, fd);
+            sqe.op_flags = events;
+            sqe
+        });
+        match timeout(Duration::from_millis(100), op).await {
+            Ok((c, ())) => {
+                c.result().unwrap();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Epoll and kqueue tell once that something has changed. To wait for
+    /// readiness still has to mean what it means on io_uring: no waiting for
+    /// what is there already, however often somebody asks and whatever was
+    /// done with the descriptor by others in between.
+    #[test]
+    fn a_descriptor_that_is_ready_stays_ready() {
+        let rt = Builder::new().driver(HERE).build().unwrap();
+        rt.block_on(async {
+            let (a, b) = pair().await;
+            assert!(!ready(&a, POLLIN).await);
+            b.write_all(b"hello".to_vec()).await.0.unwrap();
+            for _ in 0..3 {
+                assert!(ready(&a, POLLIN).await);
+                assert!(ready(&a, POLLOUT).await);
+            }
+            let mut buf = [0; 100];
+            // SAFETY: `buf` is live and has room for 100 bytes.
+            let n = unsafe { sys::raw_recv(a.as_raw_fd(), buf.as_mut_ptr(), 100, 0) };
+            assert_eq!(n, 5);
+            assert!(!ready(&a, POLLIN).await);
+            assert!(ready(&a, POLLOUT).await);
+            b.write_all(b"again".to_vec()).await.0.unwrap();
+            assert!(ready(&a, POLLIN).await);
+        });
     }
 }
