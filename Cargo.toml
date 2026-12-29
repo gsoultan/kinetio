@@ -62,6 +62,10 @@ name = "signal"
 harness = false
 
 [[test]]
+name = "no_threads"
+harness = false
+
+[[test]]
 name = "hyper"
 required-features = ["hyper", "tokio-io"]
 
