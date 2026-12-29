@@ -60,7 +60,9 @@ impl FromRawFd for UnixListener {
 
 impl IntoRawFd for UnixListener {
     fn into_raw_fd(mut self) -> RawFd {
-        std::mem::replace(&mut self.fd.0, -1)
+        let fd = std::mem::replace(&mut self.fd.0, -1);
+        crate::driver::forget_fd(fd);
+        fd
     }
 }
 
@@ -154,7 +156,18 @@ impl FromRawFd for UnixStream {
 
 impl IntoRawFd for UnixStream {
     fn into_raw_fd(mut self) -> RawFd {
-        std::mem::replace(&mut self.fd.0, -1)
+        let fd = std::mem::replace(&mut self.fd.0, -1);
+        crate::driver::forget_fd(fd);
+        fd
+    }
+}
+
+/// The socket leaves this core, and may be given to another one. It stays in
+/// whatever blocking mode kinetio had it in.
+impl From<UnixStream> for std::os::unix::net::UnixStream {
+    fn from(s: UnixStream) -> Self {
+        // SAFETY: the fd is open, and nothing else owns it now.
+        unsafe { Self::from_raw_fd(s.into_raw_fd()) }
     }
 }
 
@@ -392,7 +405,9 @@ impl FromRawFd for UnixDatagram {
 
 impl IntoRawFd for UnixDatagram {
     fn into_raw_fd(mut self) -> RawFd {
-        std::mem::replace(&mut self.fd.0, -1)
+        let fd = std::mem::replace(&mut self.fd.0, -1);
+        crate::driver::forget_fd(fd);
+        fd
     }
 }
 
