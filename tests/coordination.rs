@@ -147,18 +147,21 @@ fn join_and_select_macros() {
 #[test]
 fn join_set_collects_in_completion_order_and_aborts_on_drop() {
     kinetio::block_on(async {
+        // Each task finishes only when told to, so a core that stalls cannot
+        // make two of them ready at once.
+        let gates: Vec<_> = (0..3).map(|_| Rc::new(Notify::new())).collect();
         let mut set = JoinSet::new();
-        for ms in [30u64, 1, 10] {
+        for (i, gate) in gates.iter().cloned().enumerate() {
             set.spawn(async move {
-                sleep(Duration::from_millis(ms)).await;
-                ms
+                gate.notified().await;
+                i
             });
         }
-        let mut got = Vec::new();
-        while let Some(r) = set.join_next().await {
-            got.push(r.unwrap());
+        for i in [1, 2, 0] {
+            gates[i].notify_one();
+            assert_eq!(set.join_next().await.unwrap().unwrap(), i);
         }
-        assert_eq!(got, vec![1, 10, 30]);
+        assert!(set.join_next().await.is_none());
 
         let flag = Rc::new(Cell::new(false));
         let mut set = JoinSet::new();

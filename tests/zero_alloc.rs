@@ -386,3 +386,33 @@ fn waiting_on_local_sync_does_not_allocate() {
     });
     assert_eq!(n, 0, "waiting allocated {n} times");
 }
+
+/// Storing a file the safe way: a temporary file, flushed and renamed.
+#[cfg(unix)]
+#[test]
+fn replacing_a_file_does_not_allocate() {
+    use kinetio::fs::{self, File};
+    let dir = std::env::temp_dir().join(format!("kinetio-alloc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (temp, path) = (dir.join("temp"), dir.join("file"));
+    let rt = Runtime::new().unwrap();
+    let buf = Cell::new(vec![7u8; 4096]);
+    let n = measure(&rt, || async {
+        for _ in 0..20 {
+            let file = File::create(&temp).await.unwrap();
+            let (r, back) = file.write_all_at(buf.take(), 0).await;
+            r.unwrap();
+            buf.set(back);
+            file.sync_data().await.unwrap();
+            drop(file);
+            fs::rename(&temp, &path).await.unwrap();
+            fs::sync_dir(&dir).await.unwrap();
+            // Elsewhere this hands a copy of the path to the pool.
+            #[cfg(target_os = "linux")]
+            assert_eq!(fs::metadata(&path).await.unwrap().len(), 4096);
+            fs::remove_file(&path).await.unwrap();
+        }
+    });
+    assert_eq!(n, 0, "replacing a file allocated {n} times");
+    let _ = std::fs::remove_dir_all(dir);
+}
