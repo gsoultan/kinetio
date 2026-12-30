@@ -21,7 +21,14 @@ use crate::trial::Trial;
 
 /// Tasks run per scheduler tick before the core checks I/O, timers and
 /// cross-thread work again.
-const BUDGET: usize = 64;
+const BUDGET: u64 = 64;
+
+/// How many of these are the tasks that wait longest, if there are that
+/// many. The others are those that I/O woke just now (see [`Core::fresh`]).
+/// So where strict order would make a task wait for `n` others, it waits for
+/// at most `n * BUDGET / SHARE`. A smaller share gives more requests per
+/// second with thousands of connections, and a longer wait for the last ones.
+const SHARE: u64 = 24;
 
 /// Submission entries of a core, unless the program sets another number. Few
 /// under Miri, where setting up a thousand takes seconds.
@@ -113,7 +120,15 @@ pub(crate) struct Core {
     next: Cell<*const Core>,
     shared: Arc<Shared>,
     shared_ptr: *const Shared,
+    /// Tasks that can run, the longest waiting first.
     queue: LocalQueue,
+    /// Tasks that the driver woke when it last had news. Most tasks of a
+    /// pass are taken from here. When more connections are busy than fit in
+    /// the CPU's cache, going round all of them in turn means that each finds
+    /// nothing of its own there any more; the ones that are new find the
+    /// most. It also keeps answers fast next to many tasks that only compute.
+    /// What is still here at the next news goes to the end of `queue`.
+    fresh: LocalQueue,
     owned: OwnedList,
     driver: RefCell<Driver>,
     timers: RefCell<Timers>,
@@ -485,6 +500,7 @@ impl Core {
             shared,
             shared_ptr,
             queue: LocalQueue::new(),
+            fresh: LocalQueue::new(),
             owned: OwnedList::new(),
             driver: RefCell::new(driver),
             timers: RefCell::new(Timers::new(builder.timer_capacity)),
@@ -531,15 +547,21 @@ impl Core {
     /// checking I/O, or after sleeping when there was nothing to do.
     fn tick(&self) {
         let mut ran = 0;
-        for _ in 0..BUDGET {
-            self.turn.start();
-            match self.queue.pop() {
-                // SAFETY: `h` came off this core's own run queue, carrying the queue's
-                // reference, and we are on its owner thread with the core installed.
-                Some(h) => unsafe { task::run(h) },
-                None => break,
+        for (queue, until) in [
+            (&self.queue, SHARE),
+            (&self.fresh, BUDGET),
+            (&self.queue, BUDGET),
+        ] {
+            while ran < until {
+                self.turn.start();
+                match queue.pop() {
+                    // SAFETY: `h` came off one of this core's own queues, carrying the queue's
+                    // reference, and we are on its owner thread with the core installed.
+                    Some(h) => unsafe { task::run(h) },
+                    None => break,
+                }
+                ran += 1;
             }
-            ran += 1;
         }
         self.tasks_run.set(self.tasks_run.get().wrapping_add(ran));
         // SAFETY: tasks in this core's remote queue are its own, or have no owner yet.
@@ -549,11 +571,11 @@ impl Core {
         // A task used up its turn, so this pass took long: look at everything
         // now instead of after many more passes like it.
         let long = self.turn.cut.replace(false);
-        if self.queue.is_empty() || long || ticks % 32 == 0 {
+        if self.queues_empty() || long || ticks % 32 == 0 {
             self.take_injected();
         }
 
-        if self.queue.is_empty() && !self.main_is_woken() {
+        if self.queues_empty() && !self.main_is_woken() {
             self.park();
         } else {
             let r = if long {
@@ -569,6 +591,11 @@ impl Core {
                 self.fire_timers();
             }
         }
+    }
+
+    #[inline]
+    fn queues_empty(&self) -> bool {
+        self.queue.is_empty() && self.fresh.is_empty()
     }
 
     /// Take a fair share of the unstarted tasks in the runtime-wide queue
@@ -649,7 +676,11 @@ impl Core {
     #[inline]
     fn drive(&self, f: impl FnOnce(&mut Driver) -> io::Result<()>) -> io::Result<()> {
         let mut driver = self.driver.borrow_mut();
+        let end = self.queue.end();
         let r = f(&mut driver);
+        // SAFETY: the driver only wakes tasks. They are taken off the queue in `tick`,
+        // which nothing calls from in there.
+        unsafe { self.queue.move_new(end, &self.fresh) };
         let trash = !driver.trash.is_empty();
         let pool = driver.pool().filter(|pool| pool.owes_wakes()).cloned();
         drop(driver);
@@ -722,7 +753,7 @@ impl Core {
     /// Whether there is something to do besides I/O and timers.
     #[inline]
     fn has_work(&self) -> bool {
-        !self.queue.is_empty()
+        !self.queues_empty()
             || !self.shared.remote.is_empty()
             || self.main_is_woken()
             || self.injector.len() > 0
@@ -909,8 +940,8 @@ impl Core {
 
     fn cancel_tasks(&self) {
         loop {
-            while let Some(h) = self.queue.pop() {
-                // SAFETY: `h` came off this core's own run queue, with the entry's reference.
+            while let Some(h) = self.queue.pop().or_else(|| self.fresh.pop()) {
+                // SAFETY: `h` came off one of this core's own queues, with the entry's reference.
                 unsafe { task::unqueue(h) };
             }
             match self.owned.pop() {
@@ -1506,7 +1537,7 @@ impl Core {
         Stats {
             core: self.shared.index,
             tasks: self.owned.len(),
-            queued: self.queue.len(),
+            queued: self.queue.len() + self.fresh.len(),
             spawned: self.spawned.get(),
             timers: timers.len(),
             io_in_flight: d.in_flight(),
@@ -1826,6 +1857,57 @@ mod tests {
         if let Some(f) = BEFORE_WAKE.take() {
             f();
         }
+    }
+
+    /// What I/O wakes runs first, but however much that is, those that wait
+    /// longest get their share of every pass, and are taken in order.
+    #[test]
+    fn new_io_does_not_starve_the_queue() {
+        const WAITING: u64 = 5 * SHARE + 3;
+        const { assert!(SHARE > 0 && SHARE < BUDGET) };
+        let rt = Builder::new().build().unwrap();
+        let _guard = rt.enter().unwrap();
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let queue = |name: u64| {
+            let ran = ran.clone();
+            drop(rt.spawn(async move { ran.borrow_mut().push(name) }));
+        };
+        (0..WAITING).for_each(queue);
+        // As if the driver woke more tasks after each pass than fit in one.
+        for pass in 0..7 {
+            let new = 1000 * (pass + 1)..1000 * (pass + 1) + 2 * BUDGET;
+            let end = rt.core.queue.end();
+            new.clone().for_each(queue);
+            // SAFETY: no task has left the queue since `end`.
+            unsafe { rt.core.queue.move_new(end, &rt.core.fresh) };
+            assert_eq!(rt.core.fresh.len() as u64, 2 * BUDGET);
+
+            ran.borrow_mut().clear();
+            rt.core.tick();
+            let ran = ran.borrow();
+            assert_eq!(ran.len() as u64, BUDGET);
+            let (old, rest) = ran.split_at(SHARE as usize);
+            let first = pass * SHARE;
+            let old_ones = (first..WAITING).chain((WAITING.max(first) - WAITING..).map(|i| {
+                // What the first pass left over follows.
+                1000 + BUDGET - SHARE + i
+            }));
+            assert!(
+                old.iter().copied().eq(old_ones.take(SHARE as usize)),
+                "{old:?}"
+            );
+            assert!(rest.iter().copied().eq(new.take(rest.len())), "{rest:?}");
+        }
+        // Nothing got lost on the way.
+        let left = rt.core.stats().queued as u64;
+        assert_eq!(left, WAITING + 7 * 2 * BUDGET - 7 * BUDGET);
+        ran.borrow_mut().clear();
+        while !rt.core.queues_empty() {
+            // Or the last pass would go to sleep.
+            rt.core.main_woken.set(true);
+            rt.core.tick();
+        }
+        assert_eq!(ran.borrow().len() as u64, left);
     }
 
     /// Once a task is in the queue of another core, that core may run it,

@@ -1,5 +1,5 @@
 //! A task whose socket or channel always has more for it must not keep its
-//! core from everything else.
+//! core from everything else, and nor may a long queue of tasks.
 
 mod common;
 
@@ -201,4 +201,100 @@ fn one_task_waits_for_many_channels() {
         );
         assert!(r.await.is_ok(), "some channels were never looked at");
     });
+}
+
+/// Two ends of one connection.
+async fn pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let connect = TcpStream::connect(listener.local_addr().unwrap());
+    let connect = spawn(async move { connect.await.unwrap() });
+    let (accepted, _) = listener.accept().await.unwrap();
+    let connected = connect.await.unwrap();
+    accepted.set_nodelay(true).unwrap();
+    connected.set_nodelay(true).unwrap();
+    (accepted, connected)
+}
+
+/// Send one byte, or wait for one.
+async fn send(s: &TcpStream) {
+    s.write_all(vec![1u8]).await.0.unwrap();
+}
+async fn receive(s: &TcpStream) {
+    assert_eq!(s.read(Vec::with_capacity(1)).await.0.unwrap(), 1);
+}
+
+/// Start `n` tasks that never stop, and count how often they run.
+fn busy_tasks(n: usize) -> Rc<Cell<usize>> {
+    let runs = Rc::new(Cell::new(0));
+    for _ in 0..n {
+        let runs = runs.clone();
+        spawn(async move {
+            loop {
+                runs.set(runs.get() + 1);
+                kinetio::yield_now().await;
+            }
+        });
+    }
+    runs
+}
+
+/// Whoever waits for I/O goes on soon after it is there, however many tasks
+/// are in the queue already.
+#[test]
+fn an_answer_does_not_wait_for_a_long_queue() {
+    const QUEUE: usize = 20_000;
+    const ROUNDS: usize = 20;
+    for (kind, name) in common::drivers() {
+        let runs = runtime(kind).block_on(async {
+            let (here, there) = pair().await;
+            spawn(async move {
+                for _ in 0..ROUNDS {
+                    receive(&there).await;
+                    send(&there).await;
+                }
+            });
+            let runs = busy_tasks(QUEUE);
+            let asking = spawn(async move {
+                for _ in 0..ROUNDS {
+                    send(&here).await;
+                    receive(&here).await;
+                }
+            });
+            asking.await.unwrap();
+            runs.get()
+        });
+        // Once for the tasks that were in the queue before the first
+        // question, and not again for every answer.
+        let most = QUEUE + ROUNDS * QUEUE / 4;
+        assert!(runs < most, "{name}: {runs} tasks ran for {ROUNDS} answers");
+    }
+}
+
+/// The same for new connections: there may be many at once, and each is
+/// accepted by itself.
+#[test]
+fn new_connections_do_not_wait_for_a_long_queue() {
+    const QUEUE: usize = 20_000;
+    const CONNECTIONS: usize = 50;
+    for (kind, name) in common::drivers() {
+        let runs = runtime(kind).block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let connect = || std::net::TcpStream::connect(addr).unwrap();
+            let _connections: Vec<_> = (0..CONNECTIONS).map(|_| connect()).collect();
+            let runs = busy_tasks(QUEUE);
+            let accepting = spawn(async move {
+                for _ in 0..CONNECTIONS {
+                    listener.accept().await.unwrap();
+                }
+            });
+            accepting.await.unwrap();
+            runs.get()
+        });
+        let most = QUEUE + CONNECTIONS * QUEUE / 4;
+        assert!(
+            runs < most,
+            "{name}: {runs} tasks ran for {CONNECTIONS} connections"
+        );
+    }
 }
