@@ -148,6 +148,173 @@ fn unix_datagram_bound_and_pair() {
     }
 }
 
+/// Linux lets few datagrams wait for a receiver. A sender that is faster then
+/// has to wait as well. (Other systems refuse the datagram.)
+#[cfg(target_os = "linux")]
+mod unix_datagrams_that_wait {
+    use super::{common, runtimes, tmp};
+    use kinetio::{net::UnixDatagram, spawn, time};
+    use std::future::{poll_fn, Future};
+    use std::{io, path::Path, pin::pin, rc::Rc, time::Duration};
+
+    const SHORT: Duration = Duration::from_micros(200);
+
+    /// Something that a broken program would wait for for ever.
+    async fn soon<T>(what: &str, future: impl Future<Output = T>) -> T {
+        match time::timeout(Duration::from_secs(60), future).await {
+            Ok(done) => done,
+            Err(_) => panic!("waited for too long: {what}"),
+        }
+    }
+
+    async fn receive(rx: &UnixDatagram) -> Vec<u8> {
+        let (got, msg) = rx.recv_from(Vec::with_capacity(8)).await;
+        assert_eq!(got.unwrap().0, msg.len());
+        msg
+    }
+
+    #[test]
+    fn keep_their_data_and_their_order() {
+        let n = common::times(2000) as u32;
+        for (i, rt) in runtimes().into_iter().enumerate() {
+            rt.block_on(async {
+                let path = tmp(&format!("dg-wait-{i}"));
+                let rx = Rc::new(UnixDatagram::bind(&path).unwrap());
+                let receiver = spawn({
+                    let rx = rx.clone();
+                    async move {
+                        for i in 0..n {
+                            assert_eq!(receive(&rx).await, i.to_ne_bytes(), "{i}");
+                            if i % 100 == 0 {
+                                time::sleep(SHORT).await;
+                            }
+                        }
+                    }
+                });
+                let tx = UnixDatagram::unbound().unwrap();
+                for i in 0..n {
+                    let msg = i.to_ne_bytes().to_vec();
+                    if i == n / 2 {
+                        tx.connect(&path).unwrap();
+                    }
+                    let send = async {
+                        match i % 2 {
+                            0 if i > n / 2 => tx.send(msg).await,
+                            _ => tx.send_to(msg, &path).await,
+                        }
+                    };
+                    assert_eq!(soon("send", send).await.0.unwrap(), 4);
+                }
+                soon("the receiver", receiver).await.unwrap();
+                std::fs::remove_file(&path).unwrap();
+            });
+            assert_eq!(rt.stats().io_in_flight, 0);
+        }
+    }
+
+    #[test]
+    fn leave_nothing_behind_when_given_up() {
+        for (i, rt) in runtimes().into_iter().enumerate() {
+            rt.block_on(async {
+                let path = tmp(&format!("dg-drop-{i}"));
+                let rx = UnixDatagram::bind(&path).unwrap();
+                let tx = UnixDatagram::unbound().unwrap();
+                tx.connect(&path).unwrap();
+                for _ in 0..20 {
+                    let none = time::timeout(SHORT, rx.recv(Vec::with_capacity(4)));
+                    assert!(none.await.is_err());
+                }
+                let mut fit = 0;
+                while time::timeout(SHORT, tx.send(vec![1])).await.is_ok() {
+                    fit += 1;
+                    assert!(fit < 10_000, "there is always room");
+                }
+                for _ in 0..20 {
+                    let full = time::timeout(SHORT, tx.send(vec![2])).await;
+                    let full_too = time::timeout(SHORT, tx.send_to(vec![3], &path)).await;
+                    assert!(full.is_err() && full_too.is_err());
+                }
+                for _ in 0..fit {
+                    assert_eq!(soon("what was sent", receive(&rx)).await, [1]);
+                }
+                assert_eq!(soon("send", tx.send(vec![4])).await.0.unwrap(), 1);
+                assert_eq!(soon("the last one", receive(&rx)).await, [4]);
+                std::fs::remove_file(&path).unwrap();
+            });
+            assert_eq!(rt.stats().io_in_flight, 0);
+        }
+    }
+
+    /// The CPU time that this thread has used.
+    fn cpu() -> Duration {
+        let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+        let ns = stat.split(' ').next().and_then(|ns| ns.parse().ok());
+        Duration::from_nanos(ns.unwrap_or(0))
+    }
+
+    /// Datagrams of another process until no more fit. Returns how many.
+    fn fill(path: &Path) -> usize {
+        let other = std::os::unix::net::UnixDatagram::unbound().unwrap();
+        other.set_nonblocking(true).unwrap();
+        let full = |e: io::Error| assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        (0..10_000)
+            .find_map(|i| other.send_to(&[0], path).map_err(full).err().map(|()| i))
+            .expect("there is always room")
+    }
+
+    #[test]
+    fn learn_of_room_that_others_had_taken() {
+        for (i, rt) in runtimes().into_iter().enumerate() {
+            rt.block_on(async {
+                let path = tmp(&format!("dg-others-{i}"));
+                let rx = UnixDatagram::bind(&path).unwrap();
+                for connected in [false, true] {
+                    for _ in 0..3 {
+                        let filled = fill(&path);
+                        let tx = UnixDatagram::unbound().unwrap();
+                        let path = path.clone();
+                        let sender = spawn(async move {
+                            // Requests that are queued take the datagram along.
+                            let (a, b) = UnixDatagram::pair().unwrap();
+                            let mut queued = pin!(b.recv(Vec::with_capacity(1)));
+                            let mut send = pin!(async {
+                                if connected {
+                                    tx.connect(&path).unwrap();
+                                    return tx.send(vec![1]).await.0;
+                                }
+                                tx.send_to(vec![1], &path).await.0
+                            });
+                            let sent = poll_fn(|cx| {
+                                assert!(queued.as_mut().poll(cx).is_pending());
+                                send.as_mut().poll(cx)
+                            });
+                            let sent = sent.await;
+                            a.send(vec![2]).await.0.unwrap();
+                            assert_eq!(queued.await.1, [2]);
+                            sent
+                        });
+                        // It waits without trying again and again.
+                        let (used, parks) = (cpu(), kinetio::stats().parks);
+                        time::sleep(Duration::from_millis(50)).await;
+                        let (used, parks) = (cpu() - used, kinetio::stats().parks - parks);
+                        assert!(used < Duration::from_millis(25), "{used:?}");
+                        assert!(parks < 20, "{parks} times");
+                        assert!(!sender.is_finished());
+                        for _ in 0..filled {
+                            assert_eq!(soon("the others", receive(&rx)).await, [0]);
+                        }
+                        let what = format!("the sender, connected: {connected}");
+                        assert_eq!(soon(&what, sender).await.unwrap().unwrap(), 1);
+                        assert_eq!(soon("its message", receive(&rx)).await, [1]);
+                    }
+                }
+                std::fs::remove_file(&path).unwrap();
+            });
+            assert_eq!(rt.stats().io_in_flight, 0);
+        }
+    }
+}
+
 #[test]
 fn file_metadata() {
     for (i, rt) in runtimes().into_iter().enumerate() {

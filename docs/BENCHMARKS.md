@@ -336,6 +336,17 @@ Each round trip is four syscall-level operations through the kernel's UDP
 stack, which takes most of the time. kinetio on io_uring is 1.4x faster
 than Tokio and 1.1x faster than Monoio, and allocates nothing.
 
+After 0.3.6 a send does without the ring if it can (docs/DESIGN.md), and the
+epoll driver uses `sendto` and `recvfrom`. Medians of 9 runs in turn with the
+version before, on 2027-01-01 on a 4-vCPU x86-64 VM that was slower than the one
+above:
+
+| runtime | before | after |
+|---|---:|---:|
+| kinetio (io_uring) | 4.32 µs | **3.81 µs** |
+| kinetio (epoll) | 5.29 µs | 4.80 µs |
+| tokio (current_thread) | | 5.02 µs |
+| monoio (io_uring) | | 4.53 µs |
 
 ### Many UDP datagrams per call
 
@@ -413,15 +424,53 @@ here.
 | tokio multi_thread (one shared socket) | 190k / 243k | 258–331 µs | 466–558 µs | 8.11–10.33 µs |
 
 Without steering the runtimes are within the noise of each other, and the
-one shared socket is the slowest setup. kinetio's epoll driver is ahead of
-its io_uring driver for one-datagram-at-a-time UDP: each receive that finds
-the socket empty is parked in io_uring's poll machinery and completed
-through task work, which costs more than epoll's readiness wakeup followed
-by a direct `recvmsg`. A multishot receive into the buffer ring would
-remove that re-arm, as it does for TCP (`recv_stream`).
+one shared socket is the slowest setup.
 
 `TASKS=4` (four receive loops per socket) moves the steered rows to
 0.93–1.01M requests/s, within the noise of one loop.
+
+#### With system calls where nothing has to wait
+
+Measured again in many short runs in turn, Tokio was ahead in the split layout.
+Over half of the server's CPU time there goes into waking the client threads,
+with every runtime. Of the rest, kinetio's own code took up to three times as
+much as Tokio's. A third of that was for reading the clock, up to six times per
+request. io_uring came on top, with a request and a completion for each datagram
+where a system call would have done.
+
+After 0.3.6 a core that is not really idle does without the clock, and datagrams
+without the ring where nothing has to wait (docs/DESIGN.md). Medians in turn
+with the version before, on 2027-01-01 on a 4-vCPU x86-64 VM. Requests per
+second, and server CPU time per request:
+
+| server | split, before | split, after | shared, before | shared, after |
+|---|---:|---:|---:|---:|
+| kinetio io_uring (UdpGroup) | 269,028 (7.4 µs) | **416,108** (4.8 µs) | 671,756 (3.1 µs) | **777,425** (2.3 µs) |
+| kinetio epoll (UdpGroup) | 355,618 (5.6 µs) | 376,223 (5.3 µs) | 691,558 (2.7 µs) | 774,102 (2.4 µs) |
+| kinetio io_uring (SO_REUSEPORT per core) | 290,340 (6.9 µs) | 391,235 (5.0 µs) | 220,081 (9.1 µs) | 262,126 (7.2 µs) |
+| kinetio epoll (SO_REUSEPORT per core) | 350,932 (5.7 µs) | 382,000 (5.2 µs) | 256,388 (7.6 µs) | 255,284 (7.5 µs) |
+| tokio (SO_REUSEPORT per core) | 351,831 (5.6 µs) | 346,863 (5.7 µs) | 250,723 (7.5 µs) | 258,473 (7.3 µs) |
+| tokio (one shared socket) | 329,227 (5.9 µs) | 356,518 (5.5 µs) | 253,131 (8.1 µs) | 258,631 (7.8 µs) |
+| monoio (UdpGroup) | 267,809 (7.5 µs) | 266,813 (7.5 µs) | 626,715 (3.3 µs) | 610,358 (3.4 µs) |
+
+(7 rounds split, 5 shared. Tokio and Monoio are the same in both columns, so
+their two numbers show how far runs of one program differ.) The same program
+with `udpseg`, one datagram per call: 2618 → 2101 ns of CPU time to send one on
+io_uring, and 2369 → 1646 ns to receive one.
+
+Datagrams that come at their own pace, 16 bytes at random times to one core, and
+how busy it was:
+
+| datagrams/s | io_uring, before | io_uring, after | epoll, before | epoll, after |
+|---:|---:|---:|---:|---:|
+| 10,000 | 6% | 6% | 6% | 6% |
+| 40,000 | 14% | 14% | 59% | **15%** |
+| 100,000 | 25% | 25% | 96% | **26%** |
+| 200,000 | 45% | **37%** | 98% | **40%** |
+
+On epoll the core had polled for them in vain: each datagram counted as a wake-up
+and not as a message, and while a core polls, it finds fewer of them at a time
+([Less idle polling](#less-idle-polling)).
 
 ## HTTP with hyper
 
@@ -532,6 +581,11 @@ allocate.
 
 `UnixDatagram::recv_from` returns the sender as a `UnixAddr` stored inline,
 so it does not allocate either.
+
+After 0.3.6, with system calls where nothing has to wait (docs/DESIGN.md), a
+round trip takes 2025 ns on io_uring and 3056 ns on epoll. The version before
+took 2380 and 3246 ns in the same runs, and Tokio about 3600 ns (medians of 9 on
+2027-01-01, on a slower VM than the one above).
 
 ### Bulk TCP send, 8 GiB in 256 KiB writes, sender on 1 pinned core
 
@@ -974,11 +1028,29 @@ to be what limits the result (`WORKERS=1`, 7 rounds, 9 with 64 connections):
 | 1,000 | 335,357 (3.8 / 4.5 ms) | 299,671 (1.1 / 8.1 ms) | **344,532** (0.6 / 135 ms) | 323,448 (3.1 / 3.5 ms) |
 | 5,000 | 264,359 (23.7 / 29.8 ms) | 256,238 (1.3 / 53.9 ms) | **343,150** (0.6 / 812 ms) | 276,396 (9.4 / 11.6 ms) |
 
+The column "slowest tenth" of the load test, added after 0.3.6, tells how many
+requests the tenth of the connections with the fewest got answered, as a share of
+what an equal split would give them. One server core, medians of 7 rounds on a
+slower VM:
+
+| connections | | io_uring | epoll | tokio | monoio |
+|---:|---|---:|---:|---:|---:|
+| 1,000 | requests/s | 252,830 | 231,468 | 261,761 | 246,891 |
+| 1,000 | slowest tenth | **100%** | 95% | 69% | 94% |
+| 1,000 | p99 | 6.4 ms | 10.8 ms | 145 ms | 4.8 ms |
+| 5,000 | requests/s | 194,866 | 195,796 | **263,130** | 220,673 |
+| 5,000 | slowest tenth | **98%** | 61% | 29% | 0% |
+| 5,000 | p99 | 43 ms | 69 ms | 853 ms | 17.6 ms |
+
 * With one connection kinetio answers 2.8 times as many requests as Tokio,
   because its core is awake when the next one comes.
 * Overloaded, Tokio on one core answers the most requests because it keeps
   serving the same few connections: with 5,000 of them one reply in a hundred
-  takes more than 0.8 s. The same happens less with two cores.
+  takes more than 0.8 s, and the slowest tenth gets less than a third of its
+  share. That is faster, as few connections fit into the CPU's cache. kinetio
+  does not copy it. The same happens less with two cores.
+* Monoio's 0% are connections without a single reply. Most likely it had not
+  accepted them yet: it seems to take one each time it has been round all others.
 * On io_uring the order of tasks (next section) has a price that clients which
   sleep hide. Against a build with the old order, in turn with this one, it
   costs 7 to 10% of the requests with 1,000 connections on 2 cores (9 and 7

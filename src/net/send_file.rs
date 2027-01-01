@@ -14,8 +14,7 @@ pub(super) async fn send_file(socket: &Fd, file: File, pos: u64, len: u64) -> Bu
     use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
     use std::os::fd::AsRawFd;
 
-    use crate::driver::Op;
-    use crate::sys::{self, uring::*};
+    use crate::sys;
 
     /// How long a pool thread waits for a receiver to make room before it
     /// gives up its thread. The kernel rounds this up to a clock tick.
@@ -29,12 +28,7 @@ pub(super) async fn send_file(socket: &Fd, file: File, pos: u64, len: u64) -> Bu
     loop {
         // Wait for room here and not on a pool thread, of which slow
         // receivers could otherwise take up any number.
-        let room = Op::submit((), |_, _| {
-            let mut sqe = io_uring_sqe::new(IORING_OP_POLL_ADD, fd);
-            sqe.op_flags = POLLOUT;
-            sqe
-        });
-        if let Err(e) = room.await.0.result() {
+        if let Err(e) = super::writable(fd).await {
             return (Err(e), file);
         }
         // The pool thread gets its own descriptor: if this future is

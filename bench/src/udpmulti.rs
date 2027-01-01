@@ -21,7 +21,9 @@
 //!   each datagram on the CPU that received it.
 //!
 //! `cargo run --release -- udpmulti [--quick]`; `TASKS=n` sets the receive
-//! loops per socket (default 1), `CLIENTS=n` the client threads (default 64).
+//! loops per socket (default 1), `CLIENTS=n` the client threads (default 64),
+//! `LAYOUT=split` or `shared` picks one layout, and `ONLY=text` the servers
+//! with that in their name.
 
 use std::net::{SocketAddr, UdpSocket as StdUdp};
 use std::os::fd::{FromRawFd, IntoRawFd};
@@ -351,6 +353,7 @@ pub(crate) fn bench_udp_multi(quick: bool) {
         .and_then(|c| c.parse().ok())
         .unwrap_or(64);
     let only = std::env::var("LAYOUT").ok();
+    let wanted = std::env::var("ONLY").unwrap_or_default();
     let half = (cpus.len() / 2).max(1);
     let layouts: Vec<(&str, Vec<usize>, Vec<usize>)> = vec![
         ("split", cpus[..half].to_vec(), cpus[half..].to_vec()),
@@ -377,6 +380,9 @@ pub(crate) fn bench_udp_multi(quick: bool) {
         println!("| server | requests/s | p50 | p99 | server CPU/request | resent |");
         println!("|---|---:|---:|---:|---:|---:|");
         for rt in servers {
+            if !rt.name().contains(&wanted) {
+                continue;
+            }
             let r = run_one(rt, &server_cpus, &client_cpus, clients, dur);
             println!(
                 "| {} | {:.0} | {:.1} µs | {:.1} µs | {:.2} µs | {} |",

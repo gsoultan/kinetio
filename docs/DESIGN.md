@@ -128,11 +128,11 @@ Without this, a task whose socket or channel always has more for it never
 returns to the scheduler: a connection flooded while it was read 16 bytes at a
 time held up every timer and connection on its core for as long as the flood
 lasted. It matters where an operation can finish at once: `PollStream`,
-channels fed by another core, and everything on epoll and kqueue. With
-io_uring, a plain read always goes through the scheduler. Operations that have
-to wait do not count, so one task can wait for any number of things. After a
-pass in which a turn ran out, the core checks I/O and timers at once instead of
-after up to 16 passes. Tokio does the same, with the same number.
+channels fed by another core, datagrams, and everything on epoll and kqueue.
+With io_uring, a plain read always goes through the scheduler. Operations that
+have to wait do not count, so one task can wait for any number of things. After
+a pass in which a turn ran out, the core checks I/O and timers at once instead
+of after up to 16 passes. Tokio does the same, with the same number.
 
 Before it says that it is asleep, a core may poll for new work for up to 50 µs,
 and for up to 200 µs once that has proved to be worth it. Nobody has to write
@@ -161,11 +161,11 @@ them. But the number of wake-ups alone does not tell. A task that takes
 everything there is at once, such as one that reads many requests from one
 connection, is woken more often while the core polls, and finds less each time.
 That made polling look worthwhile, and 100,000 messages/s for one task kept a
-core fully busy that now is for about a quarter of the time. So a run in which
-a task takes messages from a channel, or reads or writes a stream, counts for
-how much it moved, in units of what such a run moves on average. At most 16 KiB
-count in one run, because a few large replies would otherwise hide how many
-small ones there were.
+core fully busy that now is for about a quarter of the time. So a run in which a
+task takes messages from a channel or a datagram socket, or reads or writes a
+stream, counts for how much it moved, in units of what such a run moves on
+average. At most 16 KiB count in one run, because a few large replies would
+otherwise hide how many small ones there were.
 
 What is not counted stands for one unit per wake-up. Two things can therefore
 mislead a core:
@@ -210,6 +210,13 @@ asking for the price.
 Timers do not wait for the polling: a core that polls until one is due fires it,
 and one that stops before sleeps only for the rest of the time.
 
+All of this needs the time, and to read the clock takes about as long as to run
+a small task. A core often runs out of work for no longer than it takes to ask
+the kernel, for instance because its only task has just queued a send. So a core
+that polled when it last had nothing to do asks the kernel first, and reads the
+clock only if there is nothing. In a trial it does not, because each turn has to
+know when it is over.
+
 Polling is cheap with io_uring: it reads the ring's counters and its
 task-work flag, and enters the kernel only when there is something to
 collect.
@@ -233,9 +240,33 @@ closed. Cancels are submitted immediately rather than batched: on Linux 6.x a
 cancel sharing a batch with a new accept on the same listener can leave the
 new accept stuck (`src/driver/ring.rs` has a regression test).
 
+Datagrams do not always go through the ring. A send on a UDP or Unix datagram
+socket hardly ever has to wait, and on a busy socket the next datagram is often
+there already. Then `sendto` and `recvfrom` take less time than a request and its
+completion, and the task goes on without a pass of the scheduler. So a send is
+tried with a system call first, unless requests are queued that take one anyway.
+A receive is tried if the last tries on that socket were worth it: after each in
+a row that found nothing, twice as many receives go straight to the ring, up to
+63. What has to wait then waits in the ring. Writes to TCP connections were no
+faster that way, and HTTP with 64 connections was slower. So they stay in the
+ring.
+
+A send on a Unix datagram socket must not wait in the ring. Linux lets about ten
+datagrams wait for a receiver (`net.unix.max_dgram_qlen`), and looks for room only
+after it has copied the data. An io_uring request that found none goes on from
+there when there is some, and sends an empty datagram (seen on Linux 6.18). So
+these requests carry `MSG_DONTWAIT`, which makes them fail instead, and kinetio
+waits with a `POLL_ADD` before it tries again. For a socket without a peer
+that is not enough, because it is writable whether the receiver of the next
+datagram has room or not. So kinetio connects another socket to the same address,
+and waits until that one is writable. The epoll driver had sent again and again
+there, as every attempt that fails gives an edge. UDP sends look for room before
+they copy anything, and can wait in the ring.
+
 `epoll.rs` is the fallback backend. Operations are still built as SQEs, so
 nothing above the driver changes. Each SQE runs immediately as a
-non-blocking syscall (`recv`/`send` with `MSG_DONTWAIT`, `accept4` with
+non-blocking syscall (`recv`/`send` with `MSG_DONTWAIT`, `recvfrom`/`sendto`
+for a message with one buffer and no control data, `accept4` with
 `SOCK_NONBLOCK`, non-blocking `connect`). If it would block, its slot is
 linked onto the fd's read or write waiter list. Each fd is added to the
 epoll set once, edge-triggered for both directions, so steady-state I/O
@@ -377,7 +408,7 @@ frees the block. Starting a pool thread still allocates.
    * Hierarchical timing wheel for very large timer counts. Done (see
      Timers above).
    * UDP, Unix sockets and files. Done: `net::UdpSocket` (`send_to` and
-     `recv_from` through `sendmsg`/`recvmsg`, plus connected `send` and
+     `recv_from` with a message header, plus connected `send` and
      `recv`), `net::UnixListener` and `net::UnixStream`, and `fs::File`
      with positioned `read_at`/`write_at`, `sync_all` and `sync_data`. The
      message header lives in the op slot's scratch memory, so it stays put
@@ -414,8 +445,8 @@ frees the block. Starting a pool thread still allocates.
      the kernel stops reading the buffer. The slot waits in a `ZcWait`
      state between the two, so the future, and the buffer it returns,
      resolve only after the notification; a dropped send stays an orphan
-     until then. `net::UnixDatagram` reuses the UDP message machinery and
-     returns the sender as an inline `UnixAddr`. `fs::metadata` calls
+     until then. `net::UnixDatagram` receives with the UDP message machinery
+     and returns the sender as an inline `UnixAddr`. `fs::metadata` calls
      `statx` inline (see Known limits for why).
    * Paths and directories. Done: `fs::rename`, `remove_file`,
      `remove_dir`, `create_dir`, `File::allocate` and `File::start_sync`

@@ -493,7 +493,7 @@ impl<T> Receiver<T> {
     pub fn try_recv(&mut self) -> Result<Option<T>, ()> {
         let taken = self.take();
         if let Ok(Some(_)) = taken {
-            crate::runtime::count_message();
+            crate::runtime::count_messages(1);
         }
         taken
     }

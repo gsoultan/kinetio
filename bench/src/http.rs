@@ -341,8 +341,8 @@ pub fn bench_http(quick: bool) {
     };
     for conns in conns_list {
         println!("\n## HTTP/1.1 keep-alive with hyper: {conns} connections, server process on {workers} core(s)\n");
-        println!("| server | requests/s | p50 | p99 | server CPU/request | in kernel | server RSS/connection | server peak RSS | clients busy | errors |");
-        println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        println!("| server | requests/s | p50 | p99 | server CPU/request | in kernel | server RSS/connection | server peak RSS | clients busy | slowest tenth | errors |");
+        println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
         for (rt, name) in [
             ("hyper-kinetio", "hyper on kinetio"),
             ("hyper-kinetio-ring", "hyper on kinetio (RingStream)"),
@@ -356,7 +356,7 @@ pub fn bench_http(quick: bool) {
             }
             let r = run_one(rt, workers, conns, dur, Proto::Http);
             println!(
-                "| {name} | {:.0} | {:.0} µs | {:.0} µs | {:.2} µs | {:.0}% | {:.1} KiB | {:.1} MiB | {:.0}% | {} |",
+                "| {name} | {:.0} | {:.0} µs | {:.0} µs | {:.2} µs | {:.0}% | {:.1} KiB | {:.1} MiB | {:.0}% | {:.0}% | {} |",
                 r.rps,
                 r.p50.as_secs_f64() * 1e6,
                 r.p99.as_secs_f64() * 1e6,
@@ -365,6 +365,7 @@ pub fn bench_http(quick: bool) {
                 r.rss_per_conn_kb,
                 r.peak_rss_mb,
                 r.clients_busy * 100.0,
+                r.slowest_tenth * 100.0,
                 r.errors,
             );
         }
