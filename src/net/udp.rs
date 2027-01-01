@@ -3,7 +3,8 @@ use std::net::{SocketAddr, ToSocketAddrs};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-use super::datagram::{self, Tries};
+use super::datagram;
+use super::tries::Tries;
 use crate::buf::{IoBuf, IoBufMut};
 use crate::driver::{close_fd, Op};
 use crate::runtime::count_messages;
@@ -258,7 +259,7 @@ impl UdpSocket {
         debug_assert!(at + len <= buf.bytes_init());
         let fd = self.fd;
         // A datagram can nearly always be sent at once.
-        let (op, _) = Op::submit_message(buf, true, |buf, slot| {
+        let (op, _) = Op::submit_tried(buf, true, |buf, slot| {
             let (addr, addr_len) = SockAddrBuf::from_std(target);
             let sc = slot.scratch();
             // SAFETY: the scratch cells belong to this op's slot, which nothing else uses until
@@ -357,7 +358,7 @@ impl UdpSocket {
     async fn recv_msg<B: IoBufMut>(&self, buf: B, merged: bool) -> BufResult<Segments, B> {
         let fd = self.fd;
         let op = self.tries.receive(|tried| {
-            Op::submit_message(buf, tried, |buf, slot| {
+            Op::submit_tried(buf, tried, |buf, slot| {
                 let init = buf.bytes_init();
                 let sc = slot.scratch();
                 // SAFETY: as in `send_part`; `init <= bytes_total`, so the iovec covers only the
@@ -429,7 +430,7 @@ impl UdpSocket {
     /// Send to the connected peer.
     pub async fn send<B: IoBuf>(&self, buf: B) -> BufResult<usize, B> {
         let fd = self.fd;
-        let (op, _) = Op::submit_message(buf, true, |buf, _| {
+        let (op, _) = Op::submit_tried(buf, true, |buf, _| {
             let mut sqe = io_uring_sqe::new(IORING_OP_SEND, fd);
             sqe.addr = buf.stable_ptr() as u64;
             sqe.len = buf.bytes_init().min(u32::MAX as usize) as u32;

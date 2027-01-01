@@ -169,6 +169,10 @@ const MAX_ENTRIES: u32 = 32768;
 /// A multishot result whose data offset the buffer pool works out itself.
 pub(crate) const NO_OFF: u32 = u32::MAX;
 
+/// In the flags of a [`Completion`], a bit that the kernel does not use: see
+/// [`Completion::at_once`].
+const AT_ONCE: u32 = 1 << 14;
+
 /// A value of any type, held only so that it is dropped later: what an
 /// abandoned operation lent to the kernel. Like `Box<dyn Any>`, but its
 /// memory comes from the task-memory recycler, so a read that times out
@@ -279,6 +283,8 @@ pub(crate) struct Slot {
     /// The op returns a new fd (accept). If it completes after its future
     /// was dropped, close that fd instead of leaking it.
     pub(crate) result_is_fd: bool,
+    /// The driver's `round` when the operation was queued.
+    round: u32,
     /// epoll backend: the operation to (re)attempt when the fd is ready.
     sqe: io_uring_sqe,
     /// epoll backend: a non-blocking connect is in progress.
@@ -357,6 +363,9 @@ pub(crate) struct Driver {
     pub(crate) trash: Vec<Keep>,
     /// Shut down while the kernel still held on to some operations.
     pub(crate) abandoned: bool,
+    /// Goes up each time completions are collected from the ring, and after
+    /// each wait for one. See [`Completion::at_once`].
+    round: u32,
     /// Total CQEs processed; used by tests and stats.
     pub(crate) completions: u64,
     /// Number of `io_uring_enter` calls that waited.
@@ -385,6 +394,7 @@ impl Driver {
             eventfd_armed: false,
             trash: Vec::new(),
             abandoned: false,
+            round: 0,
             completions: 0,
             parks: 0,
             errors: 0,
@@ -415,6 +425,7 @@ impl Driver {
                 scratch: None,
                 spare: VecDeque::new(),
                 result_is_fd: false,
+                round: 0,
                 sqe: io_uring_sqe::new(0, -1),
                 connecting: false,
                 due: false,
@@ -451,8 +462,10 @@ impl Driver {
                 self.grow();
             }
             let idx = self.free;
+            let round = self.round;
             let slot = self.slot(idx);
             if let SlotState::Free { next } = slot.state {
+                slot.round = round;
                 slot.state = SlotState::Pending { waker: None };
                 slot.result_is_fd = false;
                 slot.connecting = false;
@@ -497,9 +510,9 @@ impl Driver {
         }
     }
 
-    /// Like [`push`](Self::push), for a message on a datagram socket, but try it
-    /// with a system call first. If nothing has to wait, that takes less time than
-    /// the way through the ring. Returns whether the ring was not needed.
+    /// Like [`push`](Self::push), but try it with a system call first, if it is
+    /// one that sends or receives. If nothing has to wait, that takes less time
+    /// than the way through the ring. Returns whether the ring was not needed.
     ///
     /// A send with `MSG_DONTWAIT` never waits, but fails with `EAGAIN`.
     ///
@@ -608,6 +621,7 @@ impl Driver {
             self.pool.as_deref(),
             &mut self.trash,
             &cqe,
+            None,
         );
     }
 
@@ -690,6 +704,8 @@ impl Driver {
                     } else {
                         self.parks += 1;
                         r = ring.submit_and_wait(timeout);
+                        // What arrives now may have been waited for.
+                        self.round = self.round.wrapping_add(1);
                     }
                     refused = queued > 0 && ring.pending() == queued;
                 }
@@ -742,6 +758,8 @@ impl Driver {
         let in_flight = &mut self.in_flight;
         let pool = self.pool.as_deref();
         let trash = &mut self.trash;
+        let round = Some(self.round);
+        self.round = self.round.wrapping_add(1);
         let mut eventfd_fired = false;
         let mut total = 0;
         loop {
@@ -749,7 +767,7 @@ impl Driver {
                 if cqe.user_data == UD_EVENTFD {
                     eventfd_fired = true;
                 }
-                deliver(chunks, free, in_flight, pool, trash, cqe);
+                deliver(chunks, free, in_flight, pool, trash, cqe, round);
             });
             total += n;
             if n == 0 {
@@ -1147,8 +1165,8 @@ impl Drop for MultiOp {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Completion {
     pub(crate) res: i32,
-    #[allow(dead_code)]
-    pub(crate) flags: u32,
+    /// The kernel's, and `AT_ONCE`.
+    flags: u32,
 }
 
 impl Completion {
@@ -1163,6 +1181,14 @@ impl Completion {
         res: -sys::ECANCELED,
         flags: 0,
     };
+
+    /// io_uring: whether the operation completed in the call that submitted it,
+    /// and that call did not wait. Then what it needed was there already, or
+    /// came while the kernel worked through the other requests.
+    #[inline]
+    pub(crate) fn at_once(&self) -> bool {
+        self.flags & AT_ONCE != 0
+    }
 
     pub(crate) fn result(&self) -> io::Result<u32> {
         if self.res == i32::MIN {
@@ -1200,9 +1226,9 @@ impl<T: 'static> Op<T> {
         Self::start(data, build, Driver::push).0
     }
 
-    /// The same for a message on a datagram socket. If `tried`, a system call
-    /// tries it first (see [`Driver::push_tried`]). Returns whether that did it.
-    pub(crate) fn submit_message(
+    /// The same, but if `tried`, a system call tries it first (see
+    /// [`Driver::push_tried`]). Returns whether that did it.
+    pub(crate) fn submit_tried(
         data: T,
         tried: bool,
         build: impl FnOnce(&mut T, &mut Slot) -> io_uring_sqe,
@@ -1435,7 +1461,8 @@ impl<T: 'static> Drop for Op<T> {
 
 /// Hand one completion to the operation in its slot: wake the task that
 /// waits for it, queue it for a multishot request, or release an orphaned
-/// operation's resources.
+/// operation's resources. `round` is the driver's, if the completion comes
+/// from the ring.
 fn deliver(
     chunks: &mut [Box<[Slot]>],
     free: &mut u32,
@@ -1443,6 +1470,7 @@ fn deliver(
     pool: Option<&BufPool>,
     trash: &mut Vec<Keep>,
     cqe: &io_uring_cqe,
+    round: Option<u32>,
 ) {
     let ud = cqe.user_data;
     if ud >= UD_EVENTFD {
@@ -1511,11 +1539,15 @@ fn deliver(
         SlotState::Orphan { .. } if cqe.flags & IORING_CQE_F_MORE != 0 => return,
         _ => {}
     }
+    let at_once = match round == Some(slot.round) {
+        true => AT_ONCE,
+        false => 0,
+    };
     match std::mem::replace(
         &mut slot.state,
         SlotState::Done {
             res: cqe.res,
-            flags: cqe.flags,
+            flags: cqe.flags | at_once,
         },
     ) {
         SlotState::Pending { waker } => {

@@ -4,19 +4,37 @@ use std::cell::Cell;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::tries::Tries;
 use crate::buf::{IoBuf, IoBufMut};
 use crate::driver::Op;
+use crate::runtime;
 use crate::sys::{self, uring::*};
 use crate::BufResult;
 
+/// What a stream socket knows about its reads.
+#[derive(Debug, Default)]
+pub(super) struct Reads {
+    /// The last one left the socket empty, so the next one may have to wait.
+    drained: Cell<bool>,
+    /// Whether the next one is worth a try nevertheless.
+    tries: Tries,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many reads asked io_uring to wait for data before they try.
+    static WAITED_FIRST: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Read into the uninitialised tail of `buf` (for a `Vec`, from `len()` up
 /// to `capacity()`). Returns the bytes read; 0 means end of stream.
-pub(crate) async fn read<B: IoBufMut>(
-    fd: i32,
-    drained: &Cell<bool>,
-    buf: B,
-) -> BufResult<usize, B> {
-    let poll_first = if drained.get() {
+pub(crate) async fn read<B: IoBufMut>(fd: i32, reads: &Reads, buf: B) -> BufResult<usize, B> {
+    // If the socket was empty after the last read, have io_uring wait for data
+    // before it tries, unless the last reads found some again at once.
+    let tried = reads.drained.get() && reads.tries.wanted();
+    let poll_first = if reads.drained.get() && !tried {
+        #[cfg(test)]
+        WAITED_FIRST.with(|n| n.set(n.get() + 1));
         IORING_RECVSEND_POLL_FIRST
     } else {
         0
@@ -45,12 +63,20 @@ pub(crate) async fn read<B: IoBufMut>(
             }
         }
     });
+    if tried {
+        // In vain, unless it turns out otherwise. So a read that is given up
+        // counts as well.
+        reads.tries.note(false);
+    }
     let (c, mut buf) = op.await;
+    if tried && c.at_once() {
+        reads.tries.note(true);
+    }
     match c.result() {
         Ok(n) => {
-            crate::runtime::count_bytes(n as usize);
+            runtime::count_bytes(n as usize);
             // A short read means the socket is (very likely) empty now.
-            drained.set((n as usize) < want);
+            reads.drained.set((n as usize) < want);
             let init = buf.bytes_init();
             // SAFETY: the kernel wrote `n` bytes right after the initialised part, and `n` is
             // at most the room we offered.
@@ -91,7 +117,7 @@ pub(crate) async fn write_at<B: IoBuf>(fd: i32, buf: B, offset: usize) -> BufRes
 
 /// `n` bytes were sent.
 fn sent(n: u32) -> usize {
-    crate::runtime::count_bytes(n as usize);
+    runtime::count_bytes(n as usize);
     n as usize
 }
 
@@ -173,4 +199,85 @@ pub(crate) fn shutdown(fd: i32, how: std::net::Shutdown) -> io::Result<()> {
         std::net::Shutdown::Both => sys::SHUT_RDWR,
     };
     sys::shutdown(fd, how)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::net::UnixStream;
+    use crate::{spawn, Builder, DriverKind};
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    /// Read 1,000 messages, one by one, on a core that is never idle. Each is
+    /// there `before` the read starts, or comes while it waits. Returns how
+    /// many reads waited before they tried. `None` without io_uring.
+    fn waited_first(before: bool) -> Option<usize> {
+        let rt = Builder::new().driver(DriverKind::IoUring).build().ok()?;
+        rt.block_on(async {
+            let busy = spawn(async {
+                loop {
+                    crate::yield_now().await;
+                }
+            });
+            let (a, b) = UnixStream::pair().unwrap();
+            let a = Rc::new(a);
+            let mut buf = Vec::with_capacity(100);
+            let start = WAITED_FIRST.with(Cell::get);
+            for _ in 0..1000 {
+                buf.clear();
+                let other = a.clone();
+                let write = async move { other.write_all(b"hello".to_vec()).await.0.unwrap() };
+                if before {
+                    write.await;
+                } else {
+                    spawn(async {
+                        // A few passes of the scheduler, each of up to 64 turns.
+                        for _ in 0..200 {
+                            crate::yield_now().await;
+                        }
+                        write.await;
+                    });
+                }
+                let (n, filled) = b.read(buf).await;
+                assert_eq!(n.unwrap(), 5);
+                buf = filled;
+            }
+            busy.abort();
+            Some(WAITED_FIRST.with(Cell::get) - start)
+        })
+    }
+
+    /// Whoever finds data each time does without the detour. Whoever has to
+    /// wait each time does not try in vain.
+    #[test]
+    fn reads_go_by_what_earlier_ones_found() {
+        let Some(waited) = waited_first(true) else {
+            return;
+        };
+        assert!(waited < 10, "{waited} of 1000 with the data there");
+        let waited = waited_first(false).unwrap();
+        assert!(waited > 950, "{waited} of 1000 with the data to come");
+    }
+
+    /// A read that is given up has found nothing either.
+    #[test]
+    fn reads_that_are_given_up_count() {
+        let Ok(rt) = Builder::new().driver(DriverKind::IoUring).build() else {
+            return;
+        };
+        rt.block_on(async {
+            let (a, b) = UnixStream::pair().unwrap();
+            a.write_all(b"hello".to_vec()).await.0.unwrap();
+            let (n, _) = b.read(Vec::with_capacity(100)).await;
+            assert_eq!(n.unwrap(), 5);
+            let start = WAITED_FIRST.with(Cell::get);
+            for _ in 0..1000 {
+                let read = b.read(Vec::with_capacity(100));
+                assert!(crate::time::timeout(Duration::ZERO, read).await.is_err());
+            }
+            let waited = WAITED_FIRST.with(Cell::get) - start;
+            assert!(waited > 950, "{waited} of 1000");
+        });
+    }
 }

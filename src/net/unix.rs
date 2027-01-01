@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -10,7 +9,9 @@ use crate::runtime::count_messages;
 use crate::sys::{self, uring::*, SockAddrBuf};
 use crate::BufResult;
 
-use super::datagram::{self, Tries};
+use super::datagram;
+use super::stream::{self, Reads};
+use super::tries::Tries;
 use super::{writable, Fd};
 
 /// A Unix domain socket listener.
@@ -81,14 +82,14 @@ impl From<std::os::unix::net::UnixListener> for UnixListener {
 #[derive(Debug)]
 pub struct UnixStream {
     fd: Fd,
-    drained: Cell<bool>,
+    reads: Reads,
 }
 
 impl UnixStream {
     fn from_fd(fd: Fd) -> UnixStream {
         UnixStream {
             fd,
-            drained: Cell::new(false),
+            reads: Reads::default(),
         }
     }
 
@@ -120,17 +121,17 @@ impl UnixStream {
 
     /// Read into the uninitialised tail of `buf`. 0 means end of stream.
     pub async fn read<B: IoBufMut>(&self, buf: B) -> BufResult<usize, B> {
-        super::stream::read(self.fd.0, &self.drained, buf).await
+        stream::read(self.fd.0, &self.reads, buf).await
     }
 
     /// Write the initialised part of `buf` once.
     pub async fn write<B: IoBuf>(&self, buf: B) -> BufResult<usize, B> {
-        super::stream::write_at(self.fd.0, buf, 0).await
+        stream::write_at(self.fd.0, buf, 0).await
     }
 
     /// Write all of the initialised part of `buf`.
     pub async fn write_all<B: IoBuf>(&self, buf: B) -> BufResult<(), B> {
-        super::stream::write_all(self.fd.0, buf).await
+        stream::write_all(self.fd.0, buf).await
     }
 
     /// Shut down the read half, the write half, or both.
@@ -286,7 +287,7 @@ impl UnixDatagram {
     ) -> BufResult<usize, B> {
         let mut tries = 0;
         loop {
-            let (op, _) = Op::submit_message(buf, true, |buf, slot| {
+            let (op, _) = Op::submit_tried(buf, true, |buf, slot| {
                 send_request(self.fd.0, buf, slot, to.as_ref())
             });
             let c;
@@ -333,7 +334,7 @@ impl UnixDatagram {
     pub async fn recv_from<B: IoBufMut>(&self, buf: B) -> BufResult<(usize, UnixAddr), B> {
         let fd = self.fd.0;
         let op = self.tries.receive(|tried| {
-            Op::submit_message(buf, tried, |buf, slot| {
+            Op::submit_tried(buf, tried, |buf, slot| {
                 let init = buf.bytes_init();
                 let sc = slot.scratch();
                 // SAFETY: as in `send_to`; the iovec covers only the buffer's

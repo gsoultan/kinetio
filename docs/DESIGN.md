@@ -247,9 +247,18 @@ completion, and the task goes on without a pass of the scheduler. So a send is
 tried with a system call first, unless requests are queued that take one anyway.
 A receive is tried if the last tries on that socket were worth it: after each in
 a row that found nothing, twice as many receives go straight to the ring, up to
-63. What has to wait then waits in the ring. Writes to TCP connections were no
-faster that way, and HTTP with 64 connections was slower. So they stay in the
-ring.
+63. What has to wait then waits in the ring.
+
+Writes to TCP connections were no faster that way, and HTTP with 64 connections
+was slower. So they stay in the ring.
+
+A read from a stream that the last one has emptied can be told to wait for data
+before it tries (`IORING_RECVSEND_POLL_FIRST`), which saves an attempt in vain.
+But if there is data again by then, it costs the kernel a poll and a round
+through its task work for nothing. On a busy core there nearly always is. So
+each connection goes by what its last reads found, by the same rule as the
+receives above. Whether a read had to wait shows in when it finishes: one that
+found data does so in the call that submitted it.
 
 A send on a Unix datagram socket must not wait in the ring. Linux lets only some
 datagrams wait for a receiver (`net.unix.max_dgram_qlen`: 10, or 512 with

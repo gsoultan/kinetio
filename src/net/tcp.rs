@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 
@@ -16,6 +15,7 @@ use crate::sys::{self, uring::*, SockAddrBuf};
 use crate::wait_list::{Fate, Ticket};
 use crate::BufResult;
 
+use super::stream::{self, Reads};
 use super::Fd;
 
 /// The option that lets listeners share a port. FreeBSD spreads connections
@@ -272,17 +272,14 @@ impl TcpGroup {
 #[derive(Debug)]
 pub struct TcpStream {
     pub(super) fd: Fd,
-    /// The last read left the socket empty, so the next one will most
-    /// likely have to wait: ask io_uring to arm its poll first instead of
-    /// trying a receive that fails.
-    drained: Cell<bool>,
+    reads: Reads,
 }
 
 impl TcpStream {
     fn from_fd(fd: Fd) -> TcpStream {
         TcpStream {
             fd,
-            drained: Cell::new(false),
+            reads: Reads::default(),
         }
     }
 
@@ -361,18 +358,18 @@ impl TcpStream {
     /// Read into the uninitialised tail of `buf` (for a `Vec`, from `len()` up
     /// to `capacity()`). Returns the bytes read; 0 means end of stream.
     pub async fn read<B: IoBufMut>(&self, buf: B) -> BufResult<usize, B> {
-        super::stream::read(self.fd.0, &self.drained, buf).await
+        stream::read(self.fd.0, &self.reads, buf).await
     }
 
     /// Write the initialised part of `buf` once. Returns the bytes written,
     /// which may be fewer than offered.
     pub async fn write<B: IoBuf>(&self, buf: B) -> BufResult<usize, B> {
-        super::stream::write_at(self.fd.0, buf, 0).await
+        stream::write_at(self.fd.0, buf, 0).await
     }
 
     /// Write all of the initialised part of `buf`.
     pub async fn write_all<B: IoBuf>(&self, buf: B) -> BufResult<(), B> {
-        super::stream::write_all(self.fd.0, buf).await
+        stream::write_all(self.fd.0, buf).await
     }
 
     /// Write the initialised part of `buf` once without copying it into the
@@ -384,13 +381,13 @@ impl TcpStream {
     /// [`write`](Self::write). Falls back to a copying send on the epoll
     /// driver and on kernels without zero-copy support.
     pub async fn write_zc<B: IoBuf>(&self, buf: B) -> BufResult<usize, B> {
-        super::stream::write_zc_at(self.fd.0, buf, 0).await
+        stream::write_zc_at(self.fd.0, buf, 0).await
     }
 
     /// Write all of the initialised part of `buf` with zero-copy sends. See
     /// [`write_zc`](Self::write_zc).
     pub async fn write_all_zc<B: IoBuf>(&self, buf: B) -> BufResult<(), B> {
-        super::stream::write_all_zc(self.fd.0, buf).await
+        stream::write_all_zc(self.fd.0, buf).await
     }
 
     /// Send up to `len` bytes of `file` from offset `pos`, without copying
