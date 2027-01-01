@@ -7,8 +7,8 @@
 //! and the polling is wasted CPU. The length of the idle gaps does not tell
 //! the two apart, so the core tries it out: for a short window now and then it
 //! takes turns between not polling, polling for a short time and for a long
-//! one, compares how much it got done and how much CPU time it took each way,
-//! and then polls only for as long as got enough more done for that.
+//! one, compares how much came and how much CPU time it took each way, and then
+//! polls only for as long as brings enough more for that.
 //!
 //! Windows and the turns follow one process-wide clock, so that all cores
 //! switch together. Cores that share clients or CPUs would otherwise blur each
@@ -41,6 +41,16 @@ const SLICES: u64 = 24;
 const ROUNDS: u32 = (SLICES / 3) as u32;
 /// A trial that leaves a doubt goes on, up to this many rounds.
 const MAX_ROUNDS: u32 = 4 * ROUNDS;
+/// One that does not get enough rounds together pauses after this many windows
+/// (2 s), for as long as after a verdict.
+const MAX_WINDOWS: u32 = 20;
+/// A slice that the core left early, to sleep or for a long task, counts only
+/// if it had been at it for this long.
+const MIN_SLICE: u64 = SLICE / 4;
+/// How often to note where a core is in a slice, at most. That asks the kernel
+/// for the CPU time, which for a core that goes idle every 2 µs would otherwise
+/// take a tenth of a trial.
+const MARK_EVERY: u64 = 50_000;
 /// What a trial compares.
 const MATCHES: [(Polling, Polling); 3] = [(Long, Short), (Long, No), (Short, No)];
 /// After a verdict, how many windows to wait at most before the next trial:
@@ -58,46 +68,84 @@ const MAX_ASLEEP: u64 = 160;
 /// and up to 100% and nothing with requests that arrive at their own pace.
 const PRICE: f64 = 0.2;
 
-/// What a core got done so far. Polling can split the same work into more runs
-/// of a task, which then finds one message each time instead of several, so the
-/// runs alone do not tell.
+/// What came to a core from outside so far.
+///
+/// That is what polling can bring more of. All of it makes tasks run, but the
+/// runs alone do not tell: with polling a task may find one message each time,
+/// without it several at once. So a run in which a task moved something that is
+/// counted stands for that, and not for itself.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Work {
-    /// Tasks run.
+    /// How often I/O, a timer or another thread made a task run.
+    pub(crate) wakes: u64,
+    /// Messages that tasks took from other threads or sent to them, and bytes
+    /// that they read or wrote.
+    pub(crate) moved: [Moved; 2],
+}
+
+/// How much of a kind was moved, and in how many runs of a task.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Moved {
+    pub(crate) amount: u64,
     pub(crate) runs: u64,
-    /// Messages that they took from channels or sent to them.
-    pub(crate) messages: u64,
-    /// Bytes that they read or wrote.
-    pub(crate) bytes: u64,
 }
 
 impl Work {
-    /// Each of the three per nanosecond, since `before`.
-    fn rates(self, before: Work, time: u64) -> [f64; 3] {
-        let rate = |now: u64, then: u64| now.wrapping_sub(then) as f64 / time.max(1) as f64;
-        [
-            rate(self.runs, before.runs),
-            rate(self.messages, before.messages),
-            rate(self.bytes, before.bytes),
-        ]
+    pub(crate) fn since(self, before: Work) -> Work {
+        let mut done = self;
+        done.wakes = self.wakes.wrapping_sub(before.wakes);
+        for (now, then) in done.moved.iter_mut().zip(before.moved) {
+            now.amount = now.amount.wrapping_sub(then.amount);
+            now.runs = now.runs.wrapping_sub(then.runs);
+        }
+        done
+    }
+
+    /// The same in one number: as many as there were runs that moved nothing,
+    /// plus one for each time the amount that a run in `all` moved on average.
+    fn units(self, all: Work) -> f64 {
+        let moving: u64 = self.moved.iter().map(|m| m.runs).sum();
+        let mut units = self.wakes.saturating_sub(moving) as f64;
+        for (moved, all) in self.moved.iter().zip(all.moved) {
+            units += moved.amount as f64 * all.runs as f64 / all.amount.max(1) as f64;
+        }
+        units
+    }
+
+    fn add(&mut self, more: Work) {
+        self.wakes += more.wakes;
+        for (all, more) in self.moved.iter_mut().zip(more.moved) {
+            all.amount += more.amount;
+            all.runs += more.runs;
+        }
     }
 }
 
-/// By how much more one kind of work got done, for each of the `MATCHES`: the
-/// sum and the sum of squares of the relative gains in `rounds` rounds. Those
-/// in which there was no such work do not count.
+/// What was measured so far in a trial.
 #[derive(Clone, Copy, Default)]
-struct Gains {
-    sums: [(f64, f64); 3],
+struct Tally {
+    /// Windows that it took part in since the last pause.
+    windows: u32,
+    /// The current round: what came, and in which time, for each way to poll
+    /// that was measured.
+    round: [Option<(Work, u64)>; 3],
+    /// Complete rounds.
     rounds: u32,
+    /// By how much more came, for each of the `MATCHES`: the sum and the sum
+    /// of squares of the relative gains in all rounds.
+    gains: [(f64, f64); 3],
+    /// All that came.
+    all: Work,
+    /// CPU time and length of all slices, for each way to poll.
+    cpu: [(u64, u64); 3],
 }
 
-/// Whether polling is worth it.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Answer {
-    No,
-    Unsure,
-    Yes,
+/// Where a core was when it ran out of work.
+#[derive(Clone, Copy, Default)]
+struct Mark {
+    now: u64,
+    work: Work,
+    cpu: u64,
 }
 
 /// The state of one core's trials.
@@ -112,16 +160,12 @@ pub(crate) struct Trial {
     wait: Cell<u64>,
     /// The slice being measured, plus one; 0 when none is.
     slice: Cell<u64>,
-    /// When the slice was entered, and the work count and CPU time then.
-    since: Cell<(u64, Work, u64)>,
-    /// The work count when the core last ran out of work in that slice.
-    seen: Cell<Work>,
-    /// The current round: work per ns, for each way to poll that was measured.
-    round: Cell<[Option<[f64; 3]>; 3]>,
-    /// The gains in each kind of work, and the number of rounds.
-    gains: Cell<([Gains; 3], u32)>,
-    /// CPU time and length of all slices so far, for each way to poll.
-    cpu: Cell<[(u64, u64); 3]>,
+    /// When the slice was entered, and when the core last ran out of work in
+    /// it, but for the last `MARK_EVERY`.
+    since: Cell<Mark>,
+    seen: Cell<Mark>,
+    /// The trial so far.
+    tally: Cell<Tally>,
 }
 
 /// By how much `a` is more than `b`, as a share of their mean.
@@ -135,11 +179,14 @@ fn more(a: f64, b: f64) -> f64 {
 
 /// Whose turn slice number `slice` is, on every core. Every other round goes
 /// back in the order of the one before, which cancels a steady drift in load.
-/// The order changes from pair to pair, so that work that comes at regular
-/// intervals does not fall into the turns of the same way every time.
+/// The order changes from pair to pair as if by chance, so that work that comes
+/// at regular intervals does not fall into the turns of the same way every time.
 fn turn(slice: u64) -> Polling {
     let (pair, i) = (slice / 6, (slice % 6) as usize);
-    let order = (pair.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % 6;
+    let mut x = pair.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let order = (x >> 32) % 6;
     ORDERS[order as usize][if i < 3 { i } else { 5 - i }]
 }
 
@@ -151,8 +198,8 @@ impl Trial {
     }
 
     /// How long to poll now. `now` is the time on the process-wide clock,
-    /// `work` what this core has got done so far, and `cpu` tells how much CPU
-    /// time its thread has used. `untried` is the answer before the first
+    /// `work` what came to this core so far, and `cpu` tells how much CPU time
+    /// its thread has used. `untried` is the answer before the first
     /// trial.
     pub(crate) fn poll(
         &self,
@@ -172,20 +219,34 @@ impl Trial {
                 return self.verdict.get().unwrap_or(untried);
             }
             // A trial that is not complete goes on, unless that is long ago.
-            let new = self.cpu.get() == [(0, 0); 3];
-            if new || window > next + MAX_WAIT {
-                self.forget();
+            if window > next + MAX_WAIT {
+                self.tally.take();
             }
             self.next.set(window);
-        } else if current == slice + 1 {
-            self.seen.set(work);
+        }
+        if current == slice + 1 && now.saturating_sub(self.seen.get().now) < MARK_EVERY {
             return self.turn(slice);
-        } else if slice == current {
-            self.end_slice(now, work, cpu());
-        } else {
-            // The core slept or was busy through a whole slice. What it did
-            // after it last ran out of work need not belong to the one before.
-            self.end_slice(current * SLICE, self.seen.get(), cpu());
+        }
+        let mark = Mark {
+            now,
+            work,
+            cpu: cpu(),
+        };
+        match current {
+            0 => {}
+            _ if current == slice + 1 => {
+                self.seen.set(mark);
+                return self.turn(slice);
+            }
+            _ if current == slice => self.end_slice(mark),
+            _ => {
+                // The core slept or was busy through a whole slice. Neither
+                // that nor what it did after belongs to the one before.
+                let seen = self.seen.get();
+                if seen.now.saturating_sub(self.since.get().now) >= MIN_SLICE {
+                    self.end_slice(seen);
+                }
+            }
         }
         if current != 0 && window != (current - 1) / SLICES {
             self.slice.set(0);
@@ -193,8 +254,8 @@ impl Trial {
             return self.verdict.get().unwrap_or(untried);
         }
         self.slice.set(slice + 1);
-        self.seen.set(work);
-        self.since.set((now, work, cpu()));
+        self.since.set(mark);
+        self.seen.set(mark);
         self.turn(slice)
     }
 
@@ -208,66 +269,57 @@ impl Trial {
     }
 
     /// The slice being measured ended at `end`.
-    fn end_slice(&self, end: u64, work: Work, cpu: u64) {
-        let (t, w, c) = self.since.get();
-        let time = end.saturating_sub(t).max(1);
+    fn end_slice(&self, end: Mark) {
+        let since = self.since.get();
+        let time = end.now.saturating_sub(since.now).max(1);
+        let work = end.work.since(since.work);
         let way = turn(self.slice.get() - 1) as usize;
-        let mut all = self.cpu.get();
-        // A long task that began in the slice may have gone on for longer.
-        all[way].0 += cpu.saturating_sub(c).min(time);
-        all[way].1 += time;
-        self.cpu.set(all);
-        let mut round = self.round.get();
-        round[way] = Some(work.rates(w, time));
-        self.round.set(round);
+        let mut tally = self.tally.get();
+        tally.cpu[way].0 += end.cpu.saturating_sub(since.cpu);
+        tally.cpu[way].1 += time;
+        tally.all.add(work);
+        tally.round[way] = Some((work, time));
         // A core can miss a slice, so a round can need more than three.
-        let [Some(no), Some(short), Some(long)] = round else {
-            return;
-        };
-        self.round.take();
-        let (mut gains, rounds) = self.gains.get();
-        for (kind, gains) in gains.iter_mut().enumerate() {
-            let rates = [no[kind], short[kind], long[kind]];
-            if rates == [0.0; 3] {
-                continue;
+        if let [Some(no), Some(short), Some(long)] = tally.round {
+            tally.round = [None; 3];
+            let rates = [no, short, long].map(|(w, t)| w.units(tally.all) / t as f64);
+            if rates != [0.0; 3] {
+                for ((sum, squares), (a, b)) in tally.gains.iter_mut().zip(MATCHES) {
+                    let gain = more(rates[a as usize], rates[b as usize]);
+                    *sum += gain;
+                    *squares += gain * gain;
+                }
+                tally.rounds += 1;
             }
-            for ((sum, squares), (a, b)) in gains.sums.iter_mut().zip(MATCHES) {
-                let gain = more(rates[a as usize], rates[b as usize]);
-                *sum += gain;
-                *squares += gain * gain;
-            }
-            gains.rounds += 1;
         }
-        self.gains.set((gains, rounds + 1));
-    }
-
-    /// Drop what was measured so far.
-    fn forget(&self) {
-        self.round.take();
-        self.gains.take();
-        self.cpu.take();
+        self.tally.set(tally);
     }
 
     /// Judge the trial that ended just before `window`, or in it, if enough
     /// rounds are complete. Otherwise it goes on in the next window.
     fn decide(&self, window: u64, untried: Polling) {
-        let ([runs, moved @ ..], rounds) = self.gains.get();
-        if runs.rounds < ROUNDS {
-            if rounds >= ROUNDS && runs.rounds <= rounds / 2 {
-                // Too little to do to tell, or to matter.
-                self.forget();
+        let mut tally = self.tally.get();
+        tally.windows += 1;
+        let last = tally.windows >= MAX_WINDOWS;
+        if tally.rounds < ROUNDS {
+            if last {
+                // Too little to do to tell yet, or to matter much.
+                tally.windows = 0;
+                tally.round = [None; 3];
                 self.try_again(window);
             }
+            self.tally.set(tally);
             return;
         }
-        let cpu = self.cpu.get().map(|(c, t)| c as f64 / t.max(1) as f64);
+        let cpu = tally.cpu.map(|(c, t)| c as f64 / t.max(1) as f64);
         let won = self.wins();
         let before = self.verdict.get().unwrap_or(untried);
+        let mut unsure = false;
         // Whether the first of a match is worth it, compared with the second.
-        let judge = |gains: &Gains, i: usize| {
+        let mut wins = |i: usize| {
             let (a, b) = MATCHES[i];
-            let (sum, squares) = gains.sums[i];
-            let n = f64::from(gains.rounds);
+            let (sum, squares) = tally.gains[i];
+            let n = f64::from(tally.rounds);
             let mean = sum / n;
             let error = ((squares / n - mean * mean).max(0.0) / (n - 1.0)).sqrt();
             let cost = more(cpu[a as usize], cpu[b as usize]);
@@ -278,27 +330,13 @@ impl Trial {
             // that waits for its replies. A core can also take the time to poll
             // from the thread it waits for, and then it costs work, but no CPU
             // time.
-            let yes = if before > b {
-                worth > 0.0 || (cost < 0.1 && mean > -2.5 * error.max(0.01))
-            } else {
-                worth > 0.03 && mean.max(worth) >= 2.5 * error
-            };
-            match yes {
-                true => Answer::Yes,
-                // The gain may be chance.
-                false if before <= b && worth > 0.03 => Answer::Unsure,
-                false => Answer::No,
+            if before > b {
+                return worth > 0.0 || (cost < 0.1 && mean > -2.5 * error.max(0.01));
             }
-        };
-        let mut unsure = false;
-        let mut wins = |i: usize| {
-            // More runs count only if more was moved too, one way or the other,
-            // as far as the core moves anything that is counted.
-            let moved = moved.iter().filter(|g| g.rounds > runs.rounds / 2);
-            let moved = moved.map(|g| judge(g, i)).max();
-            let answer = judge(&runs, i).min(moved.unwrap_or(Answer::Yes));
-            unsure |= answer == Answer::Unsure;
-            answer == Answer::Yes
+            let clear = mean.max(worth) >= 2.5 * error;
+            // Otherwise it may be chance.
+            unsure |= worth > 0.03 && !clear;
+            worth > 0.03 && clear
         };
         let verdict = if won && wins(0) && wins(1) {
             Long
@@ -311,20 +349,21 @@ impl Trial {
         if verdict != before {
             self.wait.set(0);
         }
-        if unsure && rounds < MAX_ROUNDS {
+        if unsure && tally.rounds < MAX_ROUNDS && !last {
             // Then more rounds tell, except that those before polling first won
             // did not try it for long.
             if won != self.wins() {
-                self.forget();
+                tally = Tally::default();
             }
+            self.tally.set(tally);
             self.next.set(window + 1);
         } else {
-            self.forget();
+            self.tally.take();
             self.try_again(window);
         }
     }
 
-    /// Set the next trial, after one that ended just before `window`.
+    /// Set the next trial, or when to go on with one, after `window`.
     fn try_again(&self, window: u64) {
         // Each trial spends a third or two of a window in worse ways, so try
         // less often while the verdict stays the same.
@@ -355,15 +394,26 @@ mod tests {
     use super::*;
 
     const SPELL: u64 = 20_000;
+    const MS: u64 = 1_000_000;
 
-    /// Tasks run, and nothing that they received or sent.
+    /// Tasks run, and nothing counted that they received or sent.
     impl From<u64> for Work {
-        fn from(runs: u64) -> Work {
+        fn from(wakes: u64) -> Work {
             Work {
-                runs,
+                wakes,
                 ..Work::default()
             }
         }
+    }
+
+    /// Tasks run, and the messages and bytes that some of them moved, each in
+    /// so many runs.
+    fn moving(wakes: u64, messages: [u64; 2], bytes: [u64; 2]) -> Work {
+        let moved = [messages, bytes].map(|[amount, runs]| Moved {
+            amount,
+            runs: if amount > 0 { runs } else { 0 },
+        });
+        Work { wakes, moved }
     }
 
     /// A core that goes idle once in every 20 µs, for long gaps or short.
@@ -417,6 +467,30 @@ mod tests {
             taken
         }
 
+        /// Run until `until`, with work only during the first `on` of every
+        /// `period`, `phase` later. Returns how many of the spells were
+        /// polled.
+        fn bursts(
+            &mut self,
+            until: u64,
+            [on, period, phase]: [u64; 3],
+            work: impl Fn(bool) -> u64,
+            cpu: [f64; 2],
+        ) -> f64 {
+            let (mut polled, mut all) = (0.0, 0.0);
+            while self.clock < until {
+                if (self.clock + period - phase) % period < on {
+                    let polls = self.way() != No;
+                    polled += f64::from(u8::from(polls));
+                    all += 1.0;
+                    self.spend(work(polls), cpu[usize::from(!polls)]);
+                } else {
+                    self.clock += SPELL;
+                }
+            }
+            polled / all
+        }
+
         fn way(&self) -> Polling {
             let cpu = || self.cpu.get();
             self.trial.poll(self.clock, self.work, self.untried, cpu)
@@ -424,10 +498,7 @@ mod tests {
 
         /// One spell, with the core busy for a share of it.
         fn spend(&mut self, work: impl Into<Work>, busy: f64) {
-            let work = work.into();
-            self.work.runs += work.runs;
-            self.work.messages += work.messages;
-            self.work.bytes += work.bytes;
+            self.work.add(work.into());
             self.cpu.set(self.cpu.get() + (busy * SPELL as f64) as u64);
             self.clock += SPELL;
         }
@@ -671,10 +742,10 @@ mod tests {
     #[cfg_attr(miri, ignore = "slow, and nothing in it is unsafe")]
     #[test]
     fn the_same_work_in_smaller_pieces_is_not_a_gain() {
-        let pieces = |on, messages, bytes| Work {
-            runs: if on { 3 } else { 1 },
-            messages,
-            bytes,
+        let pieces = |on, messages, bytes| {
+            let runs = if on { 3 } else { 1 };
+            let tasks = u64::from(messages > 0) + u64::from(bytes > 0);
+            moving(runs * tasks, [messages, runs], [bytes, runs])
         };
         for (messages, bytes) in [(3, 0), (0, 300), (3, 300)] {
             for won in [false, true] {
@@ -707,26 +778,90 @@ mod tests {
     #[cfg_attr(miri, ignore = "slow, and nothing in it is unsafe")]
     #[test]
     fn a_rhythm_in_the_load_is_not_a_gain() {
-        for (period, on) in [(6, 2), (6, 3), (3, 1), (2, 1), (12, 4), (24, 6)] {
-            let mut shares = Vec::new();
-            for phase in 0..period {
+        for (on, period) in [
+            (8, 24),
+            (12, 24),
+            (4, 12),
+            (4, 8),
+            (16, 48),
+            (24, 96),
+            // These do not fill their last slice.
+            (5, 60),
+            (8, 60),
+            (10, 60),
+            (10, 100),
+        ] {
+            let phases = (0..period).step_by(4).map(|phase| {
                 let mut c = Core::new(true);
-                let mut polls = 0.0;
-                let mut of = 0.0;
-                while c.clock < 60_000_000_000 {
-                    if (c.clock / SLICE + phase) % period < on {
-                        of += 1.0;
-                        let polling = c.way() != No;
-                        polls += f64::from(u8::from(polling));
-                        c.spend(10, if polling { 0.9 } else { 0.3 });
-                    } else {
-                        c.clock += SPELL;
-                    }
-                }
-                shares.push(polls / of);
-            }
+                let times = [on, period, phase].map(|ms| ms * MS);
+                c.bursts(60_000 * MS, times, |_| 10, DEAR)
+            });
+            let shares: Vec<_> = phases.collect();
             let mean = shares.iter().sum::<f64>() / shares.len() as f64;
-            assert!(mean < 0.1, "{on} of {period} slices: polled {shares:.2?}");
+            assert!(mean < 0.1, "{on} of {period} ms: polled {shares:.2?}");
+        }
+    }
+
+    /// A burst ends in the middle of a slice. The time after it says nothing
+    /// about the way to poll that had its turn.
+    #[cfg_attr(miri, ignore = "slow, and nothing in it is unsafe")]
+    #[test]
+    fn a_gain_shows_in_bursts() {
+        for (on, period) in [(3, 13), (3, 20), (10, 20), (10, 40), (10, 60), (18, 36)] {
+            let phases = (0..period).step_by(2).map(|phase| {
+                let mut c = Core::new(true);
+                let times = [on, period, phase].map(|ms| ms * MS);
+                let work = |polls| if polls { 13 } else { 10 };
+                c.bursts(20_000 * MS, times, work, FAIR);
+                c.bursts(60_000 * MS, times, work, FAIR)
+            });
+            let shares: Vec<_> = phases.collect();
+            let least = shares.iter().copied().fold(1.0, f64::min);
+            assert!(least > 0.7, "{on} of {period} ms: polled {shares:.2?}");
+        }
+    }
+
+    /// A long task that begins after the work in a slice is over would hide
+    /// what polling costs.
+    #[cfg_attr(miri, ignore = "slow, and nothing in it is unsafe")]
+    #[test]
+    fn a_later_task_does_not_hide_the_cost() {
+        for phase in 0..16 {
+            let mut c = Core::new(true);
+            c.run(5_000, |on, _| if on { 13 } else { 10 }, FAIR);
+            assert!(c.trial.wins());
+            let mut polled = 0.0;
+            for i in 0..4_000 {
+                let start = (5_100 + 16 * i + phase) * MS;
+                c.clock = start;
+                let share = c.run(3, |_, _| 10, DEAR);
+                polled += if i < 2_000 { 0.0 } else { share / 2_000.0 };
+                // It starts later, and takes 5 ms.
+                c.clock = start + 13 * MS;
+                c.cpu.set(c.cpu.get() + 5 * MS);
+                c.work.wakes += 1;
+            }
+            assert!(polled < 0.1, "polled {polled} at {phase} ms");
+        }
+    }
+
+    /// Most of what a core does may be something that nobody counts.
+    #[cfg_attr(miri, ignore = "slow, and nothing in it is unsafe")]
+    #[test]
+    fn a_little_else_does_not_hide_a_gain() {
+        for other in [(1, 0), (0, 100), (1, 65_536)] {
+            for every in [5, 50, 250] {
+                let mut c = Core::new(false);
+                let work = |on, i| {
+                    let (messages, bytes) = if i % every == 0 { other } else { (0, 0) };
+                    let waits = if on { 13 } else { 10 };
+                    let others = u64::from(messages > 0) + u64::from(bytes > 0);
+                    moving(waits + others, [messages, 1], [bytes, 1])
+                };
+                c.run(20_000, work, FAIR);
+                let share = c.run(10_000, work, FAIR);
+                assert!(share > 0.9, "{other:?} every {every}: polled {share}");
+            }
         }
     }
 
@@ -799,6 +934,26 @@ mod tests {
         let load = |_, i: u64| 10 + i / 50_000 + if i % 7 == 0 { 5 } else { 0 };
         let share = c.run(20_000, load, DEAR);
         assert!(share < 0.03, "polled {share}");
+    }
+
+    /// The kernel has to be asked for the CPU time, and with little work in
+    /// between that would take a good part of a trial.
+    #[test]
+    fn a_busy_core_seldom_asks_for_the_cpu_time() {
+        let c = Core::new(false);
+        let asked = Cell::new(0);
+        let cpu = || {
+            asked.set(asked.get() + 1);
+            0
+        };
+        // A tenth of a window, idle for a moment every 2 µs.
+        let polls = SLICES * SLICE / 10 / 2_000;
+        for i in 0..polls {
+            c.trial.poll(i * 2_000, i.into(), No, cpu);
+            assert!(c.trial.running());
+        }
+        let asked = asked.get();
+        assert!(asked <= polls / 20, "{asked} times in {polls}");
     }
 
     #[test]

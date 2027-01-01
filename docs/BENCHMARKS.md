@@ -909,8 +909,9 @@ at 30,000, with 7.7 and 7.5 (medians of 6 runs of 10 s).
 
 ### Work that comes at its own pace, in other shapes
 
-After 0.3.6 a trial also counts messages and bytes, because more runs of a task
-need not be more work (docs/DESIGN.md), and it changes the order of its turns.
+After 0.3.6 a trial counts what comes from outside, messages and bytes included,
+because more runs of a task need not be more work (docs/DESIGN.md), and it
+changes the order of its turns.
 One core of each runtime receives messages that another thread sends at random
 times: through a channel to one task (`mpsc`), or 16 bytes at a time over one
 TCP connection. In the last three rows they come at 20,000/s in bursts. CPU use
@@ -930,6 +931,21 @@ over 10 s, on 2027-01-01 on a 4-vCPU x86-64 VM:
 
 The polling did take up each message sooner. A program that wants that, and has
 the CPU time to spare, asks for it with `Builder::spin`.
+
+The same with a task that takes all that is there before it waits again, and
+with one that watches a directory for changes (8 s each):
+
+| load | kinetio before | kinetio |
+|---|---:|---:|
+| mpsc, `recv` and then `try_recv`, 100,000/s | 94% | **16%** |
+| tcp, 1 byte each, 100,000/s | 95% | **26%** |
+| `fs::Watcher`, 100,000 changes/s | 97% | **20%** |
+
+Where an answer is waited for, polling has to go on, also if a little else comes
+at its own pace. One core asks another one for something and waits for it
+(`spawn_on`), while another thread sends the first core 500 messages/s for
+something else: 1.34 million round trips/s before and after (medians of 8 runs
+of 5 s in turn), with both cores busy.
 
 ## Clients that never sleep
 

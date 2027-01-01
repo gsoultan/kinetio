@@ -743,6 +743,7 @@ impl RecvCore {
                     let more = flags & IORING_CQE_F_BUF_MORE != 0;
                     let off = self.pool.consume(bid, res as u32, more, placed);
                     self.delivered += 1;
+                    crate::runtime::count_bytes(res as usize);
                     return Poll::Ready(Some(Ok(RingBuf::new(
                         self.pool.clone(),
                         bid,
@@ -834,6 +835,7 @@ impl RecvCore {
                     match c.result() {
                         Ok(0) => self.eof = true,
                         Ok(n) => {
+                            crate::runtime::count_bytes(n as usize);
                             let bid = std::mem::replace(&mut lent.bid, u16::MAX);
                             let off = self.pool.adopt(bid);
                             let buf = RingBuf::new(self.pool.clone(), bid, off, n);

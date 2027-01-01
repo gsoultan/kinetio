@@ -21,6 +21,7 @@
 //! cores were, and every error the clients saw (failed connects, resets, EOFs,
 //! corrupted echoes). Where the clients are close to 100% busy, they set the
 //! limit and not the server: such a row says how fast the load generator is.
+//! With `RATE` or `AWAKE` they never sleep, so there it says nothing.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
