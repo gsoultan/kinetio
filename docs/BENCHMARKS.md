@@ -1051,6 +1051,11 @@ slower VM:
   does not copy it. The same happens less with two cores.
 * Monoio's 0% are connections without a single reply. Most likely it had not
   accepted them yet: it seems to take one each time it has been round all others.
+* The epoll column is from before reads were left to their tasks
+  (docs/DESIGN.md). In turn with a build from before, that gains 7% with 100
+  connections (246,000 to 259,000 requests/s, 16 rounds; Tokio 267,000) and with
+  1,000 (225,000 to 241,000, 9 rounds; Tokio 254,000). With 5,000, and with two
+  server cores, no difference was left to measure.
 * On io_uring the order of tasks (next section) has a price that clients which
   sleep hide. Against a build with the old order, in turn with this one, it
   costs 7 to 10% of the requests with 1,000 connections on 2 cores (9 and 7

@@ -283,6 +283,9 @@ pub(crate) struct Slot {
     sqe: io_uring_sqe,
     /// epoll backend: a non-blocking connect is in progress.
     connecting: bool,
+    /// epoll backend: the fd has become readable, and the task has been woken
+    /// to try the read itself.
+    due: bool,
     /// epoll backend: next slot waiting on the same fd and direction.
     #[cfg_attr(windows, allow(dead_code))]
     next_waiter: u32,
@@ -414,6 +417,7 @@ impl Driver {
                 result_is_fd: false,
                 sqe: io_uring_sqe::new(0, -1),
                 connecting: false,
+                due: false,
                 next_waiter: NONE,
                 #[cfg(windows)]
                 win: iocp::WinSlot::new(base + i, port),
@@ -452,6 +456,7 @@ impl Driver {
                 slot.state = SlotState::Pending { waker: None };
                 slot.result_is_fd = false;
                 slot.connecting = false;
+                slot.due = false;
                 self.free = next;
                 self.in_flight += 1;
                 return idx;
@@ -604,6 +609,15 @@ impl Driver {
             &mut self.trash,
             &cqe,
         );
+    }
+
+    /// The task that waits for the operation in a slot is here. Do what the
+    /// driver has left to it, if anything.
+    #[inline]
+    fn take_up(&mut self, idx: u32) {
+        if matches!(self.backend, Backend::Epoll(_)) && self.slot(idx).due {
+            self.epoll_take_up(idx);
+        }
     }
 
     /// Remember that the kernel interface returned an error.
@@ -1015,27 +1029,30 @@ impl MultiOp {
         }
         let idx = self.idx;
         let mut turn_over = false;
-        let r = runtime::with_driver_at(self.home, |d| match &mut d.slot(idx).state {
-            SlotState::Multi { waker, queue, done } => {
-                if (*done || !queue.is_empty()) && !runtime::take_turn() {
-                    turn_over = true;
-                    Poll::Pending
-                } else if let Some(item) = queue.pop_front() {
-                    Poll::Ready(Some(item))
-                } else if *done {
-                    d.free_slot(idx);
-                    Poll::Ready(None)
-                } else {
-                    match waker {
-                        Some(w) if w.will_wake(cx.waker()) => {}
-                        _ => *waker = Some(cx.waker().clone()),
+        let r = runtime::with_driver_at(self.home, |d| {
+            d.take_up(idx);
+            match &mut d.slot(idx).state {
+                SlotState::Multi { waker, queue, done } => {
+                    if (*done || !queue.is_empty()) && !runtime::take_turn() {
+                        turn_over = true;
+                        Poll::Pending
+                    } else if let Some(item) = queue.pop_front() {
+                        Poll::Ready(Some(item))
+                    } else if *done {
+                        d.free_slot(idx);
+                        Poll::Ready(None)
+                    } else {
+                        match waker {
+                            Some(w) if w.will_wake(cx.waker()) => {}
+                            _ => *waker = Some(cx.waker().clone()),
+                        }
+                        Poll::Pending
                     }
-                    Poll::Pending
                 }
+                // Never happens: the slot stays `Multi` until we free it. End
+                // the stream rather than read a slot that is not ours.
+                _ => Poll::Ready(None),
             }
-            // Never happens: the slot stays `Multi` until we free it. End
-            // the stream rather than read a slot that is not ours.
-            _ => Poll::Ready(None),
         });
         let r = match r {
             Ok(r) => r,
@@ -1313,6 +1330,7 @@ impl<T: 'static> Future for Op<T> {
         }
         let mut turn_over = false;
         let done = runtime::with_driver_at(this.home, |d| {
+            d.take_up(idx);
             let slot = d.slot(idx);
             match &mut slot.state {
                 SlotState::Done { .. } if !runtime::take_turn() => {

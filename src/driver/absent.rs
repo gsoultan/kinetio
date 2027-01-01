@@ -97,6 +97,8 @@ pub(crate) mod epoll {
 
         pub(in crate::driver) fn epoll_cancel(&mut self, _idx: u32) {}
 
+        pub(in crate::driver) fn epoll_take_up(&mut self, _idx: u32) {}
+
         pub(in crate::driver) fn epoll_wait(
             &mut self,
             _timeout: Option<Duration>,

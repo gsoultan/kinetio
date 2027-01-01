@@ -274,6 +274,18 @@ makes no `epoll_ctl` calls. When epoll reports an fd ready, its waiters
 retry in order until one would block again. Cancellation unlinks the slot
 and completes it with `ECANCELED`.
 
+A read that waits alone on its fd is left to its task: the event only wakes the
+task, and the read is tried when that polls it. Before, the driver did the reads
+of all fds that were ready, and then the tasks ran and answered. With 100
+connections on a busy core the kernel then had so much memory to give back at
+once that it interrupted the cores it came from (`skb_attempt_defer_free`),
+which took 5% of the server's time. Besides, a read that is dropped before its
+task gets there has taken nothing, so a `timeout` or `select!` around it loses
+no data here. (An io_uring request may have finished by then.) The slot keeps
+its place in the list, so closing the fd or cancelling the read still finds it.
+Where several wait for data of one fd, the driver does the reads, because the
+next in line must not depend on when the task of the first one runs.
+
 An edge comes only once, so what the driver believes about an fd has to be
 true. For each direction it is one of three things. *Blocked*: an attempt has
 just failed, and an edge will follow; operations wait for it without a system
