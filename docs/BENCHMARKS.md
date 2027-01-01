@@ -1073,6 +1073,54 @@ With clients that sleep, the same test gives 105,000 to 112,000 requests/s with
 1,000 connections and `PollStream`, and 126,000 on Tokio. So that difference is
 in the cost of waking clients, not in the server.
 
+## Servers that get load in turn
+
+On a shared machine the speed changes by more than most changes to a runtime
+gain. So `turns` starts all servers at once, on the same cores, and gives them
+load in turn, for 50 to 300 ms each, 83 to 200 times. Only the ratios within a
+round count. Two processes of the same build differ by up to 2%. The clients
+never sleep, as above.
+
+    cd bench && CONNS=100 cargo run --release -- turns kinetio kinetio-epoll tokio
+
+64-byte echo on a 4-vCPU x86-64 VM on 2027-01-01, all cores that do not serve
+used by the clients. Requests per second, and for the others how many they
+answer compared with kinetio on io_uring (medians over all rounds):
+
+| server cores | connections | io_uring | epoll | tokio | monoio | compio | glommio | smol |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | **137,625** | 98% | 41% | 40% | | | |
+| 1 | 8 | **289,827** | 93% | 93% | 95% | | | |
+| 1 | 100 | **295,422** | 95% | 96% | 94% | 89% | 89% | 67% |
+| 1 | 1,000 | 242,254 | 96% | **104%** | 91% | 81% | 84% | 65% |
+| 1 | 4,500 | 178,369 | 107% | **131%** | | | | |
+| 2 | 100 | **488,334** | 95% | 85% | 93% | 89% | 66% | 67% |
+| 2 | 1,000 | 475,577 | 94% | 93% | **104%** (99 to 105) | 89% | 75% | 65% |
+
+With 200 connections that send a fixed number of requests per second all
+together, at random times, all answer all of them. Then the CPU time of the
+server per request is what differs:
+
+| requests/s | io_uring | epoll | tokio | monoio |
+|---:|---:|---:|---:|---:|
+| 5,000 | 15.30 µs | 14.66 µs | **14.00 µs** | 16.55 µs |
+| 20,000 | 8.51 µs | 8.18 µs | **7.93 µs** | 11.21 µs |
+| 100,000 | 5.36 µs | **5.11 µs** | **5.11 µs** | 8.29 µs |
+
+* Tokio is ahead where one core has more to do than it can: see the previous
+  section for what the other connections pay for that.
+* At low rates nearly every request finds the core asleep, and the kernel takes
+  85% of the time. An io_uring request then shares its system calls with no
+  other one, and the way through the ring costs 0.3 to 0.6 µs more than `recv`
+  and `send` with epoll. So `DriverKind::Epoll` is the better choice for a
+  program that is never busy.
+* Two changes came from this comparison (docs/DESIGN.md, "I/O driver"). A read
+  that is likely to find data no longer waits for it first. Against a build from
+  before, that gains 3% with 8 connections, 4% with 100, 2% with 1,000 (on one
+  core and on two) and 9% with 4,500. And a core with nothing else to do sends
+  its answer with a system call. In three series that saved 1 to 8% of the CPU
+  time at 5,000 requests per second, 2 to 7% at 20,000, and 1 to 3% at 100,000.
+
 ## The order of tasks
 
 After 0.3.5, tasks that I/O just woke run first, and 24 of the 64 places in
