@@ -45,6 +45,7 @@ mod nr {
     pub const SETSOCKOPT: usize = 54;
     pub const GETSOCKOPT: usize = 55;
     pub const GETRUSAGE: usize = 98;
+    pub const CLOCK_GETTIME: usize = 228;
     pub const SCHED_SETAFFINITY: usize = 203;
     pub const SCHED_GETAFFINITY: usize = 204;
     pub const GETCPU: usize = 309;
@@ -106,6 +107,7 @@ mod nr {
     pub const SETSOCKOPT: usize = 208;
     pub const GETSOCKOPT: usize = 209;
     pub const GETRUSAGE: usize = 165;
+    pub const CLOCK_GETTIME: usize = 113;
     pub const SCHED_SETAFFINITY: usize = 122;
     pub const SCHED_GETAFFINITY: usize = 123;
     pub const GETCPU: usize = 168;
@@ -600,6 +602,28 @@ pub fn cpu_time(who: i32) -> std::time::Duration {
     }
     let us = |t: timeval| t.tv_sec as u64 * 1_000_000 + t.tv_usec as u64;
     std::time::Duration::from_micros(us(ru.ru_utime) + us(ru.ru_stime))
+}
+
+/// CPU time that the calling thread has used so far, to compare with an
+/// earlier value; what it counts differs from system to system. Exact at
+/// any time, while [`cpu_time`] may lag behind by up to a timer tick.
+pub(crate) fn thread_cpu() -> u64 {
+    const CLOCK_THREAD_CPUTIME_ID: usize = 3;
+    // Seconds and nanoseconds.
+    let mut t = [0i64; 2];
+    // SAFETY: `t` is a live local with the layout of a 64-bit `struct timespec`.
+    unsafe {
+        let _ = syscall(
+            nr::CLOCK_GETTIME,
+            CLOCK_THREAD_CPUTIME_ID,
+            t.as_mut_ptr() as usize,
+            0,
+            0,
+            0,
+            0,
+        );
+    }
+    t[0] as u64 * 1_000_000_000 + t[1] as u64
 }
 
 // ---------------------------------------------------------------------------

@@ -15,8 +15,9 @@ dependencies, not even `libc` or `windows-sys`.
   I/O is retried with backoff and reported (`Stats::io_errors`,
   `Builder::on_io_error`), and misuse returns an error (see
   [Errors, not panics](docs/DESIGN.md#errors-not-panics)).
-* **Low CPU.** No busy polling: an idle core sleeps in the kernel until I/O, a
-  timer, or a cross-thread wake.
+* **Low CPU.** An idle core sleeps in the kernel until I/O, a timer, or a
+  cross-thread wake. Before that it polls for some microseconds, but only
+  where it finds out that this gets enough more done (`Builder::spin`).
 * **CPU-bound work handled.** `spawn_blocking` keeps heavy or blocking work
   off the cores.
 

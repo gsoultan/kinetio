@@ -617,8 +617,8 @@ which hides the cost.
 
 The fix: before sleeping, a core polls for work for up to 50 µs, but only
 while its recent idle gaps have been shorter than that
-(`Builder::spin`, see docs/DESIGN.md; the limit on the gaps has since been
-halved, see "Less idle polling" below). kinetio now reaches 0.94–0.97x of
+(`Builder::spin`, see docs/DESIGN.md; the rule for the gaps has changed since,
+see "Less idle polling" below). kinetio now reaches 0.94–0.97x of
 Tokio with 3 server cores, within noise, and it went from 0.50x to 0.94x at
 1000 connections. An idle core still sleeps at once: a 4-core runtime with
 nothing to do uses 0.1% of a core per worker with or without the change.
@@ -870,28 +870,61 @@ on how the card spreads its queues, and it can be zero or negative.
 
 Up to 0.3.1 a core polled while its idle gaps averaged under 50 µs, counting
 only the part of a gap it slept through, which kept lightly loaded cores
-polling. Now it counts the whole gap, always polls under 25 µs, and between 25
-and 75 µs polls only if short trials show that polling gets more work done
-(docs/DESIGN.md). One server core, 200 connections, 64-byte echo at a fixed
-rate, same VM; six runs of each version, each the median of 3:
+polling. 0.3.2 counted the whole gap, always polled under 25 µs, and between 25
+and 75 µs only if short trials showed that polling gets more work done. That
+took a core at 10,000 messages/s from about 50 to about 18 µs of CPU time per
+message.
 
-| messages/s | server CPU/message before | after |
-|---:|---:|---:|
-| 10,000 | 42 to 62 µs | **16 to 19 µs** |
-| 20,000 | 37 to 45 µs | **21 to 39 µs** |
+After 0.3.5 the trials also decide about gaps under 25 µs, and weigh the
+additional work against the additional CPU time (docs/DESIGN.md). Short gaps
+alone had been a poor reason to poll: with requests that arrive at their own
+pace, most of the CPU time went into it and nothing came back.
 
-At 40,000 and 100,000 messages/s nothing changes (24 µs and 10 µs).
+`RATE=n kinetio-bench load --quick` sends n requests per second in all, at
+random times, and counts the latency from the time each one was due. 200
+connections, 64-byte echo, 2 server cores and 2 for the load generator, on
+2027-01-01 on a 4-vCPU x86-64 VM. Medians of 7 rounds of 3 s, every runtime
+once per round in random order, 0 errors. Server CPU time per request:
 
-Where one side always waits for the other, polling does get more done, and the
-trials find that out, so throughput stays as it was:
+| requests/s | io_uring before | io_uring | epoll before | epoll | tokio | monoio |
+|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | 10.4 µs | 9.3 µs | 9.4 µs | 9.0 µs | 9.0 µs | 9.0 µs |
+| 30,000 | 18.5 µs | 7.6 µs | 7.8 µs | **7.1 µs** | 8.5 µs | 8.1 µs |
+| 60,000 | 18.5 µs | 6.3 µs | 10.7 µs | **5.9 µs** | 7.8 µs | 8.3 µs |
+| 120,000 | 12.2 µs | 5.2 µs | 10.6 µs | **5.0 µs** | 6.9 µs | 8.1 µs |
+| 250,000 | 7.8 µs | 4.4 µs | 7.7 µs | **4.2 µs** | 5.3 µs | 6.9 µs |
 
-| | before | after |
-|---|---:|---:|
-| hyper, 3 cores, 64 connections, mean of 50 runs taken in turn | 145,502 ± 1,406 requests/s | 147,207 ± 1,286 requests/s |
-| one connection, 128 KiB replies over `RingStream`, 3 runs | 1.83, 2.10, 2.18 GB/s | 1.95, 2.24, 2.29 GB/s |
+The price is that a core which sleeps has to be woken. Median and 99th
+percentile of the latency, in µs:
 
-(± is the standard error.) A limit on the gaps alone, without the trials, cost
-6% in the first row and up to 25% in the second.
+| requests/s | io_uring before | io_uring | epoll before | epoll | tokio | monoio |
+|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | 26 / 92 | 26 / 91 | 26 / 91 | 26 / 92 | **23 / 63** | 27 / 95 |
+| 30,000 | **17 / 50** | 18 / 51 | 18 / 53 | 18 / 51 | 19 / 52 | 20 / 58 |
+| 60,000 | **8 / 42** | 17 / 46 | 17 / 45 | 18 / 46 | 20 / 50 | 24 / 65 |
+| 120,000 | **7 / 40** | 17 / 52 | 8 / 43 | 18 / 56 | 22 / 56 | 33 / 110 |
+| 250,000 | **8 / 39** | 21 / 97 | 8 / 65 | 21 / 112 | 27 / 66 | 56 / 234 |
+
+A program that prefers the lower latency asks for it with `Builder::spin`. Gaps
+under half of its limit are then always polled, as before.
+
+Where the other side waits for each reply, polling does get more done, and the
+trials find that out. Requests per second on io_uring, with the old rule
+measured twice to show how far two runs of the same program differ:
+
+| | before | before, again | now | tokio |
+|---|---:|---:|---:|---:|
+| echo, 1 connection | 56,145 | 56,916 | 55,415 | 34,794 |
+| echo, 4 connections | 204,814 | 217,641 | 215,157 | 107,262 |
+| echo, 16 connections | 572,243 | 577,577 | 626,943 | 281,908 |
+| echo, 64 connections | 639,562 | 651,676 | 644,962 | 482,130 |
+| hyper, 3 cores, 64 connections | 313,460 | 313,688 | 304,224 | **378,124** |
+| hyper, 3 cores, 1,000 connections | 327,653 | 321,540 | 333,326 | **348,011** |
+
+(Medians of 9 rounds for echo, of 10 and 5 for hyper, whose runs ranged from
+275,000 to 325,000 with 64 connections.) gRPC on one core stays as fast for
+less CPU time: 6.8 → 4.7 µs per call with tachyon, 7.3 → 6.5 µs with hyper's
+HTTP/2 on io_uring.
 
 ## The order of tasks
 

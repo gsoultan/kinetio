@@ -7,10 +7,16 @@
 //! server's cores, each driving a share of the connections in a closed loop
 //! (send 64 bytes, wait for the echo, check it, repeat).
 //!
+//! With `RATE=<n>` the clients send `n` requests per second in all instead,
+//! at random times that do not depend on the replies, each on the connection
+//! that has been free the longest. Its latency then counts from the time the
+//! request was due, even if no connection was free then.
+//!
 //! Reported per runtime: requests/s, latency, server CPU per request,
 //! server memory (RSS) per connection and peak RSS, and every error the
 //! clients saw (failed connects, resets, EOFs, corrupted echoes).
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
@@ -134,7 +140,30 @@ struct Conn {
     dead: bool,
 }
 
-/// One load-generator thread: drives `conns` in a closed loop until `done`.
+/// When a client thread's next request is due: at random, `gap` apart on
+/// average.
+struct Schedule {
+    due: Instant,
+    gap: f64,
+    seed: u64,
+}
+
+impl Schedule {
+    fn next(&mut self) -> Instant {
+        let due = self.due;
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        // Between 0 (left out) and 1.
+        let x = ((self.seed >> 12) + 1) as f64 / (1u64 << 52) as f64;
+        self.due += Duration::from_secs_f64(-x.ln() * self.gap);
+        due
+    }
+}
+
+/// One load-generator thread: drives `conns` until `done`, in a closed loop
+/// or at `rate` requests per second.
+#[allow(clippy::too_many_arguments)]
 fn client(
     addr: SocketAddr,
     conns: usize,
@@ -143,6 +172,7 @@ fn client(
     measuring: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     proto: Proto,
+    rate: Option<f64>,
 ) -> ClientStats {
     if let Some(c) = cpu {
         let _ = sys::pin_to_cpu(c);
@@ -207,19 +237,35 @@ fn client(
             }
         }
     };
-    for c in cs.iter_mut() {
-        send(c, &mut st);
+    let mut free = VecDeque::new();
+    let mut schedule = rate.map(|r| Schedule {
+        due: Instant::now(),
+        gap: 1.0 / r,
+        seed: 0x9e37_79b9_7f4a_7c15 ^ (ep as u64) << 32 ^ conns as u64,
+    });
+    for (i, c) in cs.iter_mut().enumerate() {
+        match schedule {
+            Some(_) => free.push_back(i),
+            None => send(c, &mut st),
+        }
     }
     let mut events = vec![epoll_event::default(); 512];
     let mut pwait2 = true;
+    // At a fixed rate the thread never sleeps, to be on time.
+    let nap = Duration::from_millis(if rate.is_some() { 0 } else { 10 });
     while !done.load(Ordering::Relaxed) {
-        let n = sys::epoll_wait(
-            ep,
-            &mut events,
-            Some(Duration::from_millis(10)),
-            &mut pwait2,
-        )
-        .unwrap_or(0);
+        if let Some(schedule) = &mut schedule {
+            while schedule.due <= Instant::now() {
+                let Some(i) = free.pop_front() else {
+                    break;
+                };
+                if !cs[i].dead {
+                    send(&mut cs[i], &mut st);
+                    cs[i].sent_at = schedule.next();
+                }
+            }
+        }
+        let n = sys::epoll_wait(ep, &mut events, Some(nap), &mut pwait2).unwrap_or(0);
         for ev in &events[..n] {
             let fd = ev.data as usize;
             let c = &mut cs[by_fd[fd] as usize];
@@ -243,6 +289,10 @@ fn client(
                             if measuring.load(Ordering::Relaxed) {
                                 st.requests += 1;
                                 st.lat.push(c.sent_at.elapsed());
+                            }
+                            if rate.is_some() {
+                                free.push_back(by_fd[fd] as usize);
+                                break;
                             }
                             send(c, &mut st);
                             if c.dead {
@@ -294,7 +344,9 @@ pub(crate) fn run_one(
 
     let ncpu = sys::allowed_cpus();
     let client_cpus: Vec<usize> = ncpu.iter().copied().skip(workers).collect();
-    let threads = client_cpus.len().max(1);
+    let threads = client_cpus.len().clamp(1, conns.max(1));
+    let rate: Option<f64> = std::env::var("RATE").ok().map(|r| r.parse().unwrap());
+    let rate = rate.map(|r| r / threads as f64);
     let connected = Arc::new(std::sync::Barrier::new(threads + 1));
     let measuring = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
@@ -304,7 +356,7 @@ pub(crate) fn run_one(
             let cpu = client_cpus.get(t).copied();
             let (c, m, d) = (connected.clone(), measuring.clone(), done.clone());
             let addr = server.addr;
-            std::thread::spawn(move || client(addr, share, cpu, c, m, d, proto))
+            std::thread::spawn(move || client(addr, share, cpu, c, m, d, proto, rate))
         })
         .collect();
     connected.wait();

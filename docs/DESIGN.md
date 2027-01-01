@@ -11,7 +11,7 @@ staying dependency-free, allocation-free on hot paths, and idle-quiet.
 | Lowest latency | Thread-per-core, shared-nothing. A task never leaves its core, so the hot path takes no locks and touches only core-local cache lines. |
 | Native io_uring | Every socket operation is an SQE. A core flushes all pending SQEs in one `io_uring_enter` per scheduler tick. |
 | Zero allocation | Task memory, I/O op slots, timer entries and wakers are recycled after warmup. Verified by `tests/zero_alloc.rs`. |
-| Lowest CPU | No busy polling. An idle core sleeps inside a single `io_uring_enter` with the next timer deadline as its timeout. Rings use `SINGLE_ISSUER` + `DEFER_TASKRUN` so completion work runs on the owning core without inter-processor interrupts. The ring fd is registered so `io_uring_enter` skips the fd lookup. |
+| Lowest CPU | An idle core polls for some microseconds at most, and only where that gets enough more done. Then it sleeps inside a single `io_uring_enter` with the next timer deadline as its timeout. Rings use `SINGLE_ISSUER` + `DEFER_TASKRUN` so completion work runs on the owning core without inter-processor interrupts. The ring fd is registered so `io_uring_enter` skips the fd lookup. |
 | Handles CPU-bound work | `spawn_blocking` moves blocking or heavy work to a separate pool, which is the weak spot of pure thread-per-core runtimes. |
 | No dependencies | Syscalls are issued with inline assembly; io_uring structures are declared by hand. Only `std` is used. |
 
@@ -134,26 +134,40 @@ to wait do not count, so one task can wait for any number of things. After a
 pass in which a turn ran out, the core checks I/O and timers at once instead of
 after up to 16 passes. Tokio does the same, with the same number.
 
-Before it says that it is asleep, a core may poll for new work for up to
-`Builder::spin` (50 µs by default). Nobody has to write its eventfd then.
-Waking a sleeping thread costs whoever wakes it several microseconds (an
-inter-processor interrupt, plus a VM exit on virtual machines), which under a
-steady stream of small requests is more than the request itself. The core
-keeps a running estimate of its idle gaps, each measured from running out of
-work to the next work (polling and sleeping together), and polls only while
-that estimate is under half the limit. Polling a gap costs its whole length
-in CPU and saves one sleep and wake-up, so it pays only for short gaps; an
-idle or lightly loaded core sleeps at once and burns no CPU.
+Before it says that it is asleep, a core may poll for new work for up to 50 µs.
+Nobody has to write its eventfd then. Waking a sleeping thread costs whoever
+wakes it several microseconds (an inter-processor interrupt, plus a VM exit on
+virtual machines), which under a steady stream of small requests can be more
+than the request itself. And the next work is taken up sooner.
 
-For gaps of half to one and a half times the limit the length alone does not
-tell. A client that waits for each reply sends its next request sooner if the
-reply comes sooner, so polling gets more work done; requests that arrive at
-their own pace gain nothing. So the core tries it out (`src/trial.rs`): for
-64 ms it alternates 4 ms with and without polling, compares how many tasks it
-ran, and then polls only if polling clearly ran more. The next trial follows
-0.5 to 4 s later, the later the longer the answer has stayed the same. All
-cores take their slices from one clock, so that cores sharing clients or CPUs
-switch together.
+What that is worth depends on the other side. A client that waits for each
+reply sends its next request sooner if the reply comes sooner, so polling gets
+more work done. Requests that arrive at their own pace gain nothing, and the
+polling costs the whole length of every gap in CPU time: a core that is busy
+for a third of the time then looks fully busy. The length of the gaps does not
+tell the two apart. So the core tries it out (`src/trial.rs`): for 64 ms it
+alternates 4 ms with and without polling, and compares how many tasks it ran
+and how much CPU time its thread used. It then polls only if the gain in tasks
+is more than a fifth of the additional CPU time, each taken as a share of the
+mean of both ways: that is about 10% more tasks for half as much CPU time again,
+and about 25% more for three times as much. A long task can cut a trial short; what
+was measured until then counts in the next one. After an answer the core waits
+for at most 0.5 s before it tries again, and for twice as long each time the
+answer stays the same, up to 4 s. All cores take their slices and trials from
+one clock, so that cores sharing clients or CPUs switch together.
+
+The core keeps a running estimate of its idle gaps, each measured from running
+out of work to the next work (polling and sleeping together). Gaps that average
+more than 75 µs are not polled (150 µs once polling has proved itself, so that
+a long gap or two does not stop it). So an idle or lightly loaded core sleeps at
+once and burns no CPU. Until the first trial, only gaps under 25 µs are polled.
+A core that is busy anyway saves nothing if it stops. So unless it got clearly
+less done by polling it goes on, and polls at once when the load changes to one
+that waits for its replies.
+
+`Builder::spin` sets another limit than 50 µs, and says that the program wants
+the lower latency: gaps under half of the limit are then polled without asking
+for the price.
 
 Polling is cheap with io_uring: it reads the ring's counters and its
 task-work flag, and enters the kernel only when there is something to
