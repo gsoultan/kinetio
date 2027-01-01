@@ -17,8 +17,10 @@
 //! which the server's CPU does not pay either.
 //!
 //! Reported per runtime: requests/s, latency, server CPU per request,
-//! server memory (RSS) per connection and peak RSS, and every error the
-//! clients saw (failed connects, resets, EOFs, corrupted echoes).
+//! server memory (RSS) per connection and peak RSS, how busy the clients'
+//! cores were, and every error the clients saw (failed connects, resets, EOFs,
+//! corrupted echoes). Where the clients are close to 100% busy, they set the
+//! limit and not the server: such a row says how fast the load generator is.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -134,6 +136,8 @@ struct ClientStats {
     requests: u64,
     pub(crate) errors: u64,
     lat: Vec<Duration>,
+    /// CPU time used while measuring.
+    cpu: Duration,
 }
 
 struct Conn {
@@ -258,7 +262,15 @@ fn client(
     // At a fixed rate the thread never sleeps either, to be on time.
     let awake = rate.is_some() || std::env::var_os("AWAKE").is_some();
     let nap = Duration::from_millis(if awake { 0 } else { 10 });
+    let cpu_time = || sys::cpu_time(sys::RUSAGE_THREAD);
+    let mut measured_from = None;
     while !done.load(Ordering::Relaxed) {
+        if measuring.load(Ordering::Relaxed) != measured_from.is_some() {
+            match measured_from.take() {
+                Some(from) => st.cpu = cpu_time() - from,
+                None => measured_from = Some(cpu_time()),
+            }
+        }
         if let Some(schedule) = &mut schedule {
             while schedule.due <= Instant::now() {
                 let Some(i) = free.pop_front() else {
@@ -320,6 +332,9 @@ fn client(
             }
         }
     }
+    if let Some(from) = measured_from {
+        st.cpu = cpu_time() - from;
+    }
     sys::close(ep);
     st
 }
@@ -333,6 +348,8 @@ pub(crate) struct LoadResult {
     pub(crate) kernel_share: f64,
     pub(crate) rss_per_conn_kb: f64,
     pub(crate) peak_rss_mb: f64,
+    /// Share of their cores' time that the clients used, 0..1.
+    pub(crate) clients_busy: f64,
     pub(crate) errors: u64,
 }
 
@@ -380,10 +397,12 @@ pub(crate) fn run_one(
     let peak = server.status_kb("VmHWM:");
     done.store(true, Ordering::SeqCst);
     let (mut requests, mut errors, mut lat) = (0u64, 0u64, Vec::new());
+    let mut clients_cpu = Duration::ZERO;
     for h in handles {
         let st = h.join().unwrap();
         requests += st.requests;
         errors += st.errors;
+        clients_cpu += st.cpu;
         lat.extend(st.lat);
     }
     server.stop();
@@ -401,6 +420,7 @@ pub(crate) fn run_one(
         kernel_share: kern.as_secs_f64() / cpu.as_secs_f64().max(1e-9),
         rss_per_conn_kb: rss_loaded.saturating_sub(rss_idle) as f64 / conns as f64,
         peak_rss_mb: peak as f64 / 1024.0,
+        clients_busy: clients_cpu.as_secs_f64() / elapsed.as_secs_f64() / threads as f64,
         errors,
     }
 }
@@ -422,8 +442,8 @@ pub fn bench_load(quick: bool) {
             "\n## Load: {conns} connections, {MSG}-byte echo, server process on {workers} core(s), load generator on {}\n",
             ncpu.saturating_sub(workers).max(1)
         );
-        println!("| runtime | requests/s | p50 | p99 | server CPU/request | server RSS/connection | server peak RSS | errors |");
-        println!("|---|---:|---:|---:|---:|---:|---:|---:|");
+        println!("| runtime | requests/s | p50 | p99 | server CPU/request | server RSS/connection | server peak RSS | clients busy | errors |");
+        println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
         for rt in [
             "kinetio",
             "kinetio-ring",
@@ -437,7 +457,7 @@ pub fn bench_load(quick: bool) {
             }
             let r = run_one(rt, workers, conns, dur, Proto::Echo);
             println!(
-                "| {} | {:.0} | {:.0} µs | {:.0} µs | {:.2} µs | {:.1} KiB | {:.1} MiB | {} |",
+                "| {} | {:.0} | {:.0} µs | {:.0} µs | {:.2} µs | {:.1} KiB | {:.1} MiB | {:.0}% | {} |",
                 parse_rt(rt).name(),
                 r.rps,
                 r.p50.as_secs_f64() * 1e6,
@@ -445,6 +465,7 @@ pub fn bench_load(quick: bool) {
                 r.cpu_per_req.as_secs_f64() * 1e6,
                 r.rss_per_conn_kb,
                 r.peak_rss_mb,
+                r.clients_busy * 100.0,
                 r.errors,
             );
         }

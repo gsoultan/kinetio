@@ -148,20 +148,35 @@ polling costs the whole length of every gap in CPU time: a core that is busy
 for a third of the time then looks fully busy. The length of the gaps does not
 tell the two apart. So the core tries it out (`src/trial.rs`): for 96 ms it
 takes turns of 4 ms without polling, with up to 50 µs of it, and with up to
-200, and compares how many tasks it ran and how much CPU time its thread used.
-It polls for longer only if the gain in tasks is more than a fifth of the
+200, and compares how much it got done and how much CPU time its thread used.
+It polls for longer only if the gain in work is more than a fifth of the
 additional CPU time, each taken as a share of the mean of both ways: that is
-about 10% more tasks for half as much CPU time again, and about 25% more for
+about 10% more work for half as much CPU time again, and about 25% more for
 three times as much. This holds for 50 µs against none as well as for 200
 against 50. As 200 µs cost the most, a core does not poll in their turns until
-50 have proved to be worth it. Turns that a long task took up do not count. If
-too few are left, the trial goes on in the next 96 ms.
+50 have proved to be worth it.
+
+Work is counted in tasks run, in messages sent and received through channels,
+and in bytes read and written. More tasks count only if more messages or more
+bytes moved too, as far as the core moves any. A task that takes everything there
+is at once, such as one that reads many requests from one connection, runs more
+often while the core polls and finds less each time; its runs alone made polling
+look worthwhile, and 100,000 messages/s for one task kept a core fully busy that
+now is for about a quarter of the time. Channels of other crates are not
+counted, so a task that empties one of those can still be mistaken for more work.
+
+The order of the turns changes every 24 ms. With a fixed one, work that came
+every 24 ms fell into the turns of the same way each time, and that way won or
+lost for no reason. A core that has nothing to do at the start of the 96 ms
+joins later in them. If too few turns are left, or the gain may be chance, the
+trial goes on in later windows, up to four times as long.
 
 After an answer the core waits for at most 0.5 s before it tries again, and for
 twice as long each time the answer stays the same: up to 4 s while it polls, and
 up to 15 s while it does not, because with little to do a trial takes more CPU
-time than the work. All cores take their turns and trials
-from one clock. Cores that share clients lose little if one of them stops
+time than the work. The price is that a core which has slept for long can take
+that long to notice that it would now get more done by polling. All cores take
+their turns and trials from one clock. Cores that share clients lose little if one of them stops
 polling, and much if all do, so each has to see what all of them together get
 done in each way.
 
