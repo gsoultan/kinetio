@@ -571,130 +571,89 @@ integration to compare with.
 
 ## HTTP with hyper on several cores
 
-`WORKERS=n CONNS=64,1000 kinetio-bench http --quick`, on 2026-12-15, the
-same 4-vCPU VM. The server process gets `n` cores and the load generator
+`WORKERS=n CONNS=64,1000 kinetio-bench http --quick`, on 2027-01-01, a 4-vCPU
+x86-64 VM. The server process gets `n` cores and the load generator
 the other `4 − n`. kinetio runs one pinned core per worker
 (`Builder::run`) with a `SO_REUSEPORT` listener each. Tokio runs its
 multi-thread runtime with its workers pinned to the same `n` CPUs. Monoio
 runs one pinned runtime per core, serving hyper through its `poll-io`
-layer (`monoio-compat`). Medians of 5 runs of 3 s each; every run had 0
-errors. Runs on this VM vary by up to ±25%, so compare within a row group.
+layer (`monoio-compat`). Medians of 7 runs of 3 s each in random order; every
+run had 0 errors. Runs on this VM vary by up to ±25%, so compare within a row
+group.
 
-| server cores | connections | server | requests/s | p99 | CPU/request |
-|---:|---:|---|---:|---:|---:|
-| 1 | 64 | kinetio | **118,594** | 1.0 ms | **8.40 µs** |
-| 1 | 64 | monoio | 102,875 | 1.0 ms | 9.72 µs |
-| 1 | 64 | tokio | 97,172 | 0.9 ms | 10.29 µs |
-| 1 | 1000 | kinetio | 66,991 | 19.7 ms | 14.93 µs |
-| 1 | 1000 | monoio | 75,758 | 19.3 ms | 13.11 µs |
-| 1 | 1000 | tokio | 72,402 | 18.2 ms | 13.81 µs |
-| 2 | 64 | kinetio | **275,991** | 0.6 ms | **7.21 µs** |
-| 2 | 64 | monoio | 265,818 | 0.5 ms | 7.41 µs |
-| 2 | 64 | tokio | 188,502 | 0.7 ms | 10.19 µs |
-| 2 | 1000 | kinetio | **245,949** | **6.7 ms** | **8.05 µs** |
-| 2 | 1000 | monoio | 204,458 | 7.6 ms | 9.77 µs |
-| 2 | 1000 | tokio | 202,106 | 39.7 ms | 9.68 µs |
-| 3 | 64 | kinetio | 190,167 | 0.7 ms | 11.78 µs |
-| 3 | 64 | monoio | 129,289 | 1.0 ms | 9.05 µs |
-| 3 | 64 | tokio | 195,210 | 0.7 ms | 11.81 µs |
-| 3 | 1000 | kinetio | 164,877 | 9.0 ms | 13.50 µs |
-| 3 | 1000 | monoio | 69,689 | 17.1 ms | 12.67 µs |
-| 3 | 1000 | tokio | 175,811 | 7.6 ms | 11.98 µs |
+"Clients busy" is the share of their cores' time that the clients used. At
+100% they are the limit, and the row says how fast the load generator is, not
+the server.
+
+| server cores | connections | server | requests/s | p99 | CPU/request | clients busy |
+|---:|---:|---|---:|---:|---:|---:|
+| 1 | 64 | kinetio RingStream | 191,199 | 0.5 ms | 5.22 µs | 24% |
+| 1 | 64 | kinetio PollStream | **195,849** | 0.6 ms | **5.11 µs** | 24% |
+| 1 | 64 | tokio | 136,881 | 0.6 ms | 7.31 µs | 22% |
+| 1 | 64 | monoio | 134,465 | 0.6 ms | 7.44 µs | 22% |
+| 1 | 1000 | kinetio RingStream | **204,532** | 6.2 ms | **4.89 µs** | 25% |
+| 1 | 1000 | kinetio PollStream | 114,705 | 24.6 ms | 8.72 µs | 20% |
+| 1 | 1000 | tokio | 142,716 | 9.9 ms | 6.98 µs | 22% |
+| 1 | 1000 | monoio | 130,961 | 11.5 ms | 7.64 µs | 21% |
+| 2 | 64 | kinetio RingStream | **493,796** | 0.2 ms | **4.04 µs** | 82% |
+| 2 | 64 | kinetio PollStream | 402,779 | 0.3 ms | 4.96 µs | 69% |
+| 2 | 64 | tokio | 290,795 | 0.4 ms | 6.66 µs | 57% |
+| 2 | 64 | monoio | 377,069 | 0.3 ms | 5.29 µs | 71% |
+| 2 | 1000 | kinetio RingStream | **422,515** | 3.8 ms | **4.71 µs** | 77% |
+| 2 | 1000 | kinetio PollStream | 351,803 | 8.7 ms | 5.68 µs | 66% |
+| 2 | 1000 | tokio | 266,830 | 23.9 ms | 7.38 µs | 59% |
+| 2 | 1000 | monoio | 318,624 | 4.6 ms | 6.28 µs | 67% |
+| 3 | 64 | kinetio RingStream | 328,895 | 0.4 ms | 8.72 µs | 100% |
+| 3 | 64 | kinetio PollStream | 309,119 | 0.4 ms | 8.80 µs | 100% |
+| 3 | 64 | tokio | 331,852 | 0.4 ms | 6.86 µs | 100% |
+| 3 | 64 | monoio | 197,170 | 0.6 ms | 5.79 µs | 100% |
+| 3 | 1000 | kinetio RingStream | 272,314 | 5.2 ms | 6.75 µs | 100% |
+| 3 | 1000 | kinetio PollStream | 263,555 | 6.0 ms | 6.78 µs | 100% |
+| 3 | 1000 | tokio | 291,021 | 4.7 ms | 7.28 µs | 100% |
+| 3 | 1000 | monoio | 99,518 | 12.1 ms | 9.06 µs | 100% |
 
 With 2 server cores and 2 client cores, the most balanced split on this
-machine, kinetio serves 1.2–1.5x Tokio's requests with 17–29% less CPU per
-request, and has a sixth of Tokio's p99 at 1000 connections.
+machine, hyper on kinetio's `RingStream` serves 1.6–1.7x Tokio's requests with
+36–39% less CPU per request, and `PollStream` 1.3–1.4x.
 
-With 3 server cores the single client core is the bottleneck, and what
-matters is how much each request costs *the client*. That exposed the one
-scaling problem found: a thread-per-core server's cores were idle between
-requests and went to sleep, and every request then had to wake one. On a
-VM, waking a sleeping vCPU costs the waker several microseconds, so the
-client spent its one core on wake-ups. Before the fix kinetio reached only
-0.50–0.66x of Tokio here (Monoio, also thread-per-core, still does: 0.40–
-0.66x). Tokio's idle workers poll for work to steal before they sleep,
-which hides the cost.
+With 3 server cores the single client core is the bottleneck. What counts there
+is how much each request costs *the client*, and no server can show more than
+that core can take. The differences between kinetio and Tokio are then smaller
+than those between two runs of the same server. Profiles of the client's core
+show the same system calls, the same packets and the same size of batches with
+either. kinetio's CPU per request includes the polling of cores that have
+nothing else to do.
 
-The fix: before sleeping, a core polls for work for up to 50 µs, but only
-while its recent idle gaps have been shorter than that
-(`Builder::spin`, see docs/DESIGN.md; the rule for the gaps has changed since,
-see "Less idle polling" below). kinetio now reaches 0.94–0.97x of
-Tokio with 3 server cores, within noise, and it went from 0.50x to 0.94x at
-1000 connections. An idle core still sleeps at once: a 4-core runtime with
-nothing to do uses 0.1% of a core per worker with or without the change.
-The price is CPU spent polling when the cores are partly busy, as in Tokio:
-CPU per request at 3 cores is now level with Tokio's. `Builder::spin(Duration::ZERO)`
-turns it off when lowest CPU matters more than throughput.
+What a thread-per-core server must not do there is sleep between requests: each
+request then has to wake a core, and on a VM that costs the waker several
+microseconds. That is what Monoio's rows show. kinetio's cores poll for a short
+time before they sleep, where that gets more done (`Builder::spin`, see
+docs/DESIGN.md). An idle core still sleeps at once.
 
-On loopback about 80% of the server's CPU is the kernel's TCP stack, and a
-fifth of it is the server's `send` waking the client thread. A real
-deployment with remote clients pays neither, so these rows understate what
-the server can do per core.
+On loopback about 80% of the server's CPU is the kernel's TCP stack, and a good
+part of that is the server's `send` waking the client thread. This is also why
+`PollStream` is behind with 1 core and 1000 connections: half of its replies
+there wake a client thread that had just gone to sleep, with Tokio a quarter,
+and with `RingStream`, which hands the kernel many replies at once, an eighth.
+It depends on how the threads on this machine happen to take turns, and with
+clients that do not sleep (`AWAKE=1`) `PollStream` served 231k requests/s and
+Tokio 220k. Remote clients cost the server nothing of the kind.
 
 ## hyper through the io_uring queue (RingStream)
 
-`WORKERS=n CONNS=64,1000 kinetio-bench http --quick`, on 2026-12-15, the
-same 4-vCPU VM and setup as the section above. "kinetio RingStream" serves
-hyper through `io::RingStream` with `Builder::buffer_ring(1024, 4096)`;
-"kinetio PollStream" is the adapter measured above. "kinetio, no hyper" is
-kinetio's own API (`recv_stream` and `write_all`) answering with a fixed
-response, as a ceiling for what an adapter can reach. Medians of 5 runs of
-3 s each; every run had 0 errors.
+"kinetio RingStream" in the table above serves hyper through
+`io::RingStream` with `Builder::buffer_ring(1024, 4096)`, "kinetio PollStream"
+through `io::PollStream`. `ONLY=kinetio-raw` runs kinetio's own API
+(`recv_stream` and `write_all`) answering with a fixed response without hyper,
+as a ceiling for what an adapter can reach.
 
-| server cores | connections | server | requests/s | p99 | CPU/request |
-|---:|---:|---|---:|---:|---:|
-| 1 | 64 | kinetio RingStream | **162,687** | 0.8 ms | **6.11 µs** |
-| 1 | 64 | kinetio PollStream | 126,760 | 1.0 ms | 7.84 µs |
-| 1 | 64 | kinetio, no hyper | 147,584 | 1.0 ms | 6.64 µs |
-| 1 | 64 | tokio | 115,844 | 0.9 ms | 8.54 µs |
-| 1 | 64 | monoio | 108,848 | 0.8 ms | 9.12 µs |
-| 1 | 1000 | kinetio RingStream | 83,456 | 19.5 ms | 11.90 µs |
-| 1 | 1000 | kinetio PollStream | **95,351** | 15.1 ms | **10.42 µs** |
-| 1 | 1000 | kinetio, no hyper | 97,719 | 17.0 ms | 10.13 µs |
-| 1 | 1000 | tokio | 84,694 | 18.1 ms | 11.77 µs |
-| 1 | 1000 | monoio | 92,429 | 16.2 ms | 10.75 µs |
-| 2 | 64 | kinetio RingStream | **336,106** | 0.5 ms | **5.93 µs** |
-| 2 | 64 | kinetio PollStream | 287,559 | 0.6 ms | 6.89 µs |
-| 2 | 64 | kinetio, no hyper | 301,204 | 0.5 ms | 6.60 µs |
-| 2 | 64 | tokio | 160,350 | 0.7 ms | 11.99 µs |
-| 2 | 64 | monoio | 254,429 | 0.5 ms | 7.65 µs |
-| 2 | 1000 | kinetio RingStream | **309,381** | 6.4 ms | **6.40 µs** |
-| 2 | 1000 | kinetio PollStream | 257,187 | 6.3 ms | 7.72 µs |
-| 2 | 1000 | kinetio, no hyper | 365,159 | 5.8 ms | 5.36 µs |
-| 2 | 1000 | tokio | 204,668 | 33.4 ms | 9.53 µs |
-| 2 | 1000 | monoio | 222,221 | 7.6 ms | 8.92 µs |
-| 3 | 64 | kinetio RingStream | 224,687 | 0.6 ms | 11.30 µs |
-| 3 | 64 | kinetio PollStream | 179,731 | 0.6 ms | 12.56 µs |
-| 3 | 64 | kinetio, no hyper | 218,235 | 0.6 ms | 10.09 µs |
-| 3 | 64 | tokio | **228,111** | 0.6 ms | 10.82 µs |
-| 3 | 64 | monoio | 150,405 | 0.9 ms | **8.34 µs** |
-| 3 | 1000 | kinetio RingStream | **228,643** | 6.5 ms | **10.42 µs** |
-| 3 | 1000 | kinetio PollStream | 201,982 | 8.1 ms | 12.46 µs |
-| 3 | 1000 | kinetio, no hyper | 176,168 | 8.2 ms | 13.89 µs |
-| 3 | 1000 | tokio | 206,738 | 7.7 ms | 11.56 µs |
-| 3 | 1000 | monoio | 88,976 | 16.8 ms | 13.18 µs |
+`PollStream` calls `recv` and `send` for each request. `RingStream` receives
+through a multishot request and queues its replies on the ring, so one system
+call hands over the replies of all connections that were ready. That is worth
+most with many connections per core, and it takes more memory per connection.
 
-`RingStream` beats `PollStream` in five of the six rows, by 13–28%. With 2
-server cores it serves 2.1x Tokio's requests at 64 connections and 1.5x at
-1000, with half and two thirds of Tokio's CPU per request. It reaches what
-kinetio's own API does without hyper, so the adapter is no longer what
-limits these rows; the kernel's TCP stack is.
-
-Two rows are not wins, and both are within this VM's noise. With 1 core and
-1000 connections the table has `RingStream` 12% behind `PollStream`, but
-the table ran its servers one after the other, and throughput on this VM
-drifts by more than that between runs. Seven runs of just these two,
-alternating (`ONLY=kinetio-ring` and `ONLY=hyper-kinetio`), gave medians of
-89,550 for `RingStream` and 66,805 for `PollStream`, with single runs from
-54,000 to 109,000. A profile of either shows why the adapters cannot
-differ much here: over 80% of the server's time is the kernel's TCP stack,
-a third of all time in the wake-up of the client thread over loopback, and
-no kinetio function above 2.5%. With 3 server cores and 64 connections the
-one client core is the limit and every server but Monoio lands within noise
-of the others.
-
-Telling these apart needs a machine with more cores, a real network card
-and the load generator on a second machine.
+Telling the last few percent apart needs a machine with more cores, a real
+network card and the load generator on a second machine.
 
 ### On a 15-core machine
 
@@ -947,6 +906,30 @@ the same program. Nor does anything change with the echo test above, or with
 requests that arrive at their own pace: 10.2 µs per request at 10,000
 requests/s, with 9.9 and 10.1 for two sets of runs of the old program, and 7.3
 at 30,000, with 7.7 and 7.5 (medians of 6 runs of 10 s).
+
+### Work that comes at its own pace, in other shapes
+
+After 0.3.6 a trial also counts messages and bytes, because more runs of a task
+need not be more work (docs/DESIGN.md), and it changes the order of its turns.
+One core of each runtime receives messages that another thread sends at random
+times: through a channel to one task (`mpsc`), or 16 bytes at a time over one
+TCP connection. In the last three rows they come at 20,000/s in bursts. CPU use
+of the receiving core, and the mean time from sending a message to taking it,
+over 10 s, on 2027-01-01 on a 4-vCPU x86-64 VM:
+
+| load | kinetio before | kinetio | tokio |
+|---|---:|---:|---:|
+| mpsc, 40,000/s | 11% (10 µs) | 11% (10 µs) | 12% (11 µs) |
+| mpsc, 100,000/s | 99% (1 µs) | **18%** (8 µs) | 18% (9 µs) |
+| mpsc, 300,000/s | 99% (1 µs) | **24%** (6 µs) | 27% (7 µs) |
+| tcp, 40,000/s | 20% (12 µs) | **16%** (12 µs) | 16% (13 µs) |
+| tcp, 100,000/s | 98% (5 µs) | **28%** (11 µs) | 28% (11 µs) |
+| tcp, 8 ms of every 24 | 12% (13 µs) | **4%** (15 µs) | 3% (16 µs) |
+| tcp, 12 ms of every 24 | 13% (13 µs) | **5%** (16 µs) | 5% (16 µs) |
+| tcp, 10 ms of every 50 | 3% (16 µs) | 4% (16 µs) | 2% (16 µs) |
+
+The polling did take up each message sooner. A program that wants that, and has
+the CPU time to spare, asks for it with `Builder::spin`.
 
 ## Clients that never sleep
 
