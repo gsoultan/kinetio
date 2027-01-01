@@ -136,7 +136,7 @@ impl<S: AsRawSource> PollStream<S> {
                         self.drained = n < room
                             && crate::runtime::try_with_driver(|d| d.emptied(fd, n, room))
                                 .unwrap_or(false);
-                        turn.done();
+                        turn.moved(r as usize);
                         return Poll::Ready(Ok(r as usize));
                     }
                     r if r == -(sys::EINTR as isize) => continue,
@@ -168,7 +168,7 @@ impl<S: AsRawSource> PollStream<S> {
                 };
                 match r {
                     r if r >= 0 => {
-                        turn.done();
+                        turn.moved(r as usize);
                         return Poll::Ready(Ok(r as usize));
                     }
                     r if r == -(sys::EINTR as isize) => continue,
@@ -203,7 +203,7 @@ impl<S: AsRawSource> PollStream<S> {
                     unsafe { sys::raw_sendmsg(fd, &msg, sys::MSG_DONTWAIT | sys::MSG_NOSIGNAL) };
                 match r {
                     r if r >= 0 => {
-                        turn.done();
+                        turn.moved(r as usize);
                         return Poll::Ready(Ok(r as usize));
                     }
                     r if r == -(sys::EINTR as isize) => continue,

@@ -17,7 +17,7 @@ use crate::driver::{Driver, DriverKind};
 use crate::sys;
 use crate::task::{self, Injector, JoinHandle, LocalQueue, OwnedList, RemoteQueue, TaskRef};
 use crate::time::Timers;
-use crate::trial::{Polling, Trial};
+use crate::trial::{Polling, Trial, Work};
 
 /// Tasks run per scheduler tick before the core checks I/O, timers and
 /// cross-thread work again.
@@ -238,6 +238,10 @@ pub(crate) struct Turn {
     left: Cell<u32>,
     /// A task was stopped since the scheduler last looked.
     cut: Cell<bool>,
+    /// Messages sent and received through channels so far, by all tasks.
+    messages: Cell<u64>,
+    /// Bytes read and written so far without going through the driver.
+    bytes: Cell<u64>,
 }
 
 impl Turn {
@@ -268,20 +272,32 @@ impl Turn {
 /// driver. `None` outside a runtime, where nothing is counted.
 pub(crate) struct Spend(Option<&'static Turn>);
 
+/// An operation that has to wait must not count: a task that waits for
+/// hundreds of things at once would use up its turn on the first ones each
+/// time and never look at the rest.
 impl Spend {
-    /// The operation finished. One that has to wait must not count: a task
-    /// that waits for hundreds of things at once would use up its turn on
-    /// the first ones each time and never look at the rest.
+    /// The operation finished: a channel took a message, or gave one.
     #[inline(always)]
-    pub(crate) fn done(self) {
+    pub(crate) fn message(self) {
         if let Some(turn) = self.0 {
             turn.take();
+            turn.messages.set(turn.messages.get().wrapping_add(1));
+        }
+    }
+
+    /// The operation finished, and read or wrote `bytes`.
+    #[cfg_attr(windows, allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn moved(self, bytes: usize) {
+        if let Some(turn) = self.0 {
+            turn.take();
+            turn.bytes.set(turn.bytes.get().wrapping_add(bytes as u64));
         }
     }
 }
 
 /// Ready if the running task may finish one more operation, otherwise
-/// pending with the task woken. Call [`Spend::done`] if the operation did
+/// pending with the task woken. Tell the [`Spend`] if the operation did
 /// finish.
 #[inline]
 pub(crate) fn poll_turn(cx: &mut Context<'_>) -> Poll<Spend> {
@@ -539,6 +555,8 @@ impl Core {
             turn: Turn {
                 left: Cell::new(TURN),
                 cut: Cell::new(false),
+                messages: Cell::new(0),
+                bytes: Cell::new(0),
             },
             tasks_run: Cell::new(0),
             trial: Trial::default(),
@@ -839,7 +857,7 @@ impl Core {
         let short = self.spin_max / SPIN_GAP_SHARE;
         let long = short.saturating_mul(if self.trial.wins() { 6 } else { 3 });
         if self.trial.running() || (self.spin_untried..long).contains(&gap) {
-            let work = self.tasks_run.get();
+            let work = self.work();
             let untried = if gap < short {
                 Polling::Short
             } else {
@@ -850,6 +868,16 @@ impl Core {
             Polling::Short
         } else {
             Polling::No
+        }
+    }
+
+    /// What this core has got done so far.
+    fn work(&self) -> Work {
+        let bytes = self.driver.try_borrow().map_or(0, |d| d.bytes);
+        Work {
+            runs: self.tasks_run.get(),
+            messages: self.turn.messages.get(),
+            bytes: self.turn.bytes.get().wrapping_add(bytes),
         }
     }
 
@@ -2019,6 +2047,78 @@ mod tests {
         rt.core.idle_gap_ns.set(0);
         rt.block_on(crate::time::sleep(Duration::from_millis(3)));
         assert_eq!(parks.load(Relaxed), 0);
+    }
+
+    #[cfg_attr(miri, ignore = "needs sockets")]
+    #[test]
+    fn a_core_counts_what_it_moves() {
+        use crate::{io::PollStream, net, sync::mpsc};
+        const N: usize = 1000;
+        let kinds = [
+            DriverKind::Auto,
+            #[cfg(target_os = "linux")]
+            DriverKind::Epoll,
+        ];
+        for kind in kinds {
+            let Ok(rt) = Builder::new().driver(kind).buffer_ring(8, 4096).build() else {
+                continue;
+            };
+            let core: *const Core = &*rt.core;
+            let work = || {
+                // SAFETY: the runtime outlives `block_on`.
+                unsafe { &*core }.work()
+            };
+            rt.block_on(async {
+                let l = net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let a = net::TcpStream::connect(l.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (b, _) = l.accept().await.unwrap();
+                // Waiting for a socket to be ready may count a little.
+                let moved = |before: Work, bytes: usize, by: &str| {
+                    let now = (work().bytes - before.bytes) as usize;
+                    assert!(
+                        (bytes..bytes + 10).contains(&now),
+                        "{now} by {by}, {kind:?}"
+                    );
+                };
+
+                let before = work();
+                a.write_all(vec![1; N]).await.0.unwrap();
+                moved(before, N, "write_all");
+                let mut got = 0;
+                while got < N {
+                    got += b.read(Vec::with_capacity(N)).await.0.unwrap();
+                }
+                moved(before, 2 * N, "read");
+
+                let before = work();
+                a.write_all(vec![1; N]).await.0.unwrap();
+                let mut stream = b.recv_stream().unwrap();
+                let mut got = 0;
+                while got < N {
+                    got += stream.next().await.unwrap().unwrap().len();
+                }
+                drop(stream);
+                moved(before, 2 * N, "recv_stream");
+
+                let (mut a, mut b) = (PollStream::new(a), PollStream::new(b));
+                let before = work();
+                a.write_all(&[1; N]).await.unwrap();
+                moved(before, N, "PollStream::write_all");
+                let mut got = 0;
+                while got < N {
+                    got += b.read(&mut [0; N]).await.unwrap();
+                }
+                moved(before, 2 * N, "PollStream::read");
+
+                let (tx, mut rx) = mpsc::channel(8);
+                let before = work();
+                std::thread::spawn(move || (0..5).for_each(|i| tx.try_send(i).unwrap()));
+                while rx.recv().await.is_some() {}
+                assert_eq!(work().messages - before.messages, 5);
+            });
+        }
     }
 
     #[cfg_attr(miri, ignore = "its clock counts what it does, not the time")]

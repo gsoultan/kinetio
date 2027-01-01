@@ -438,7 +438,7 @@ impl<T> Future for Sending<'_, T> {
         };
         let value = match chan.push(value) {
             Ok(()) => {
-                turn.done();
+                turn.message();
                 return Poll::Ready(Ok(()));
             }
             Err(TrySendError::Closed(v)) => return Poll::Ready(Err(SendError(v))),
@@ -449,7 +449,7 @@ impl<T> Future for Sending<'_, T> {
         let ticket = chan.join_waiters(cx.waker(), again);
         let result = match chan.push(value) {
             Ok(()) => {
-                turn.done();
+                turn.message();
                 Ok(())
             }
             Err(TrySendError::Closed(v)) => Err(SendError(v)),
@@ -514,7 +514,7 @@ impl<T> Receiver<T> {
         for registered in [false, true] {
             match self.try_recv() {
                 Ok(Some(v)) => {
-                    turn.done();
+                    turn.message();
                     return Poll::Ready(Some(v));
                 }
                 Ok(None) => {}
