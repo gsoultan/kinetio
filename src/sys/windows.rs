@@ -252,6 +252,7 @@ extern "system" {
         kernel: *mut FILETIME,
         user: *mut FILETIME,
     ) -> BOOL;
+    fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> BOOL;
     fn GetProcessTimes(
         process: HANDLE,
         creation: *mut FILETIME,
@@ -879,6 +880,16 @@ pub fn cpu_time(who: i32) -> std::time::Duration {
     }
     let t = |f: FILETIME| ((f.hi as u64) << 32) | f.lo as u64;
     std::time::Duration::from_nanos((t(k) + t(u)) * 100)
+}
+
+/// CPU time that the calling thread has used so far, to compare with an
+/// earlier value; what it counts differs from system to system. Here these
+/// are clock cycles: [`cpu_time`] only moves in steps of 16 ms.
+pub(crate) fn thread_cpu() -> u64 {
+    let mut cycles = 0;
+    // SAFETY: `cycles` is a live local, and the pseudo-handle names the calling thread.
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+    cycles
 }
 
 // ---------------------------------------------------------------------------

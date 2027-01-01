@@ -538,6 +538,12 @@ pub fn cpu_time(who: i32) -> std::time::Duration {
     std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
+/// CPU time that the calling thread has used so far, to compare with an
+/// earlier value; what it counts differs from system to system.
+pub(crate) fn thread_cpu() -> u64 {
+    cpu_time(RUSAGE_THREAD).as_nanos() as u64
+}
+
 // ---------------------------------------------------------------------------
 // Sockets
 // ---------------------------------------------------------------------------
