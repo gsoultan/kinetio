@@ -327,9 +327,12 @@ fn a_flood_of_forged_answers_makes_the_resolver_use_tcp() {
         let mut buf = [0u8; 512];
         while let Ok((n, from)) = udp.recv_from(&mut buf) {
             let q = &buf[..n];
-            // Forged: another address, and never the right ID.
+            // Forged: another address, and never the right ID. Twice as many
+            // as the resolver puts up with, but no more: two questions come at
+            // once, and FreeBSD queues 256 packets for all of loopback, then
+            // drops what the tests next to this one wait for.
             let mut forged = reply(q, &[(1, vec![6, 6, 6, 6])], false);
-            for guess in 1..=255u8 {
+            for guess in 1..=32u8 {
                 forged[1] = q[1] ^ guess;
                 let _ = udp.send_to(&forged, from);
             }
