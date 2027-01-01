@@ -88,8 +88,16 @@ pub(crate) async fn read<B: IoBufMut>(fd: i32, reads: &Reads, buf: B) -> BufResu
 }
 
 /// Write the initialised part of `buf` from `offset` once.
+///
+/// On io_uring this goes through the ring, because a busy core has other
+/// requests that share the call into the kernel, and finds more of them when it
+/// comes back. A core with nothing else to do would make that call for this one,
+/// pick up the result, and make another one to wait. So it sends with a system
+/// call. What follows a write that found no room has to wait, and does so in the
+/// ring.
 pub(crate) async fn write_at<B: IoBuf>(fd: i32, buf: B, offset: usize) -> BufResult<usize, B> {
-    let op = Op::submit(buf, |buf, _| {
+    let now = offset == 0 && runtime::nothing_else();
+    let (op, _) = Op::submit_tried(buf, now, |buf, _| {
         // SAFETY: callers pass `offset <= bytes_init`, so the pointer stays within (or one
         // past) the buffer.
         let ptr = unsafe { buf.stable_ptr().add(offset) };

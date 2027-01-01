@@ -249,8 +249,16 @@ A receive is tried if the last tries on that socket were worth it: after each in
 a row that found nothing, twice as many receives go straight to the ring, up to
 63. What has to wait then waits in the ring.
 
-Writes to TCP connections were no faster that way, and HTTP with 64 connections
-was slower. So they stay in the ring.
+Writes to a stream are different. On a busy core they share the call into the
+kernel with other requests, and more requests have come in when it returns. Sent
+one by one they were no faster, and slower with 8 or 64 connections. But a core
+that has just one request to answer makes that call for the answer alone, runs
+the task, and makes another one to wait. So there the answer is sent with a
+system call, and one call into the ring is left. A core counts as such if no
+other task is ready and its idle gaps are longer than 1.5 µs on average, which
+is more than the first look into the ring takes. With 8 connections that all
+wait for their replies they are not, and at 100,000 requests per second they are
+8 µs and more.
 
 A read from a stream that the last one has emptied can be told to wait for data
 before it tries (`IORING_RECVSEND_POLL_FIRST`), which saves an attempt in vain.

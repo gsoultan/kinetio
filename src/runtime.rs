@@ -77,6 +77,10 @@ const TIMERS_EVERY: u32 = 16;
 /// kernel: about how long the call takes.
 const LOOK: Duration = Duration::from_micros(1);
 
+/// A core whose idle gaps are longer than this on average has time between one
+/// request and the next: it does not find the next one at the first look.
+const HAS_GAPS: u32 = 1_500;
+
 /// Nanoseconds from the first call in this process to `t`.
 fn clock(t: Instant) -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -489,6 +493,19 @@ pub(crate) fn with_driver_at<R>(home: Home, f: impl FnOnce(&mut Driver) -> R) ->
 #[inline]
 pub(crate) fn take_turn() -> bool {
     current_core_ref().map_or(true, |c| c.turn.take())
+}
+
+/// Whether the running task is all that its core has to do for now: no other
+/// one is ready, and hardly any will be before this one is done.
+#[inline]
+pub(crate) fn nothing_else() -> bool {
+    current_core_ref().is_some_and(|c| {
+        // Nobody measures the gaps if the core never polls. That is for programs
+        // that want to use little CPU time, and hardly for busy ones.
+        (c.idle_gap_ns.get() > HAS_GAPS || c.spin_max == 0)
+            && c.queues_empty()
+            && !c.main_is_woken()
+    })
 }
 
 /// Run `f` on the current core's timers. `None` outside a runtime.
@@ -2210,6 +2227,55 @@ mod tests {
                 timer.abort();
             });
         }
+    }
+
+    /// A core that has one request to answer, and then nothing to do, sends the
+    /// answer without the way through the ring. A busy one does not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_core_with_nothing_else_to_do_sends_at_once() {
+        use crate::net::UnixStream;
+        // Whether the write is done when it is first polled.
+        async fn at_once(a: &UnixStream, b: &UnixStream) -> bool {
+            let mut write = std::pin::pin!(a.write_all(vec![1; 8]));
+            let mut first = None;
+            let (r, _) = std::future::poll_fn(|cx| {
+                let p = write.as_mut().poll(cx);
+                first.get_or_insert(p.is_ready());
+                p
+            })
+            .await;
+            r.unwrap();
+            let (n, _) = b.read(Vec::with_capacity(100)).await;
+            assert_eq!(n.unwrap(), 8);
+            first.unwrap()
+        }
+        let builder = Builder::new().driver(DriverKind::IoUring);
+        let Ok(rt) = builder.build() else {
+            return;
+        };
+        let gap = &rt.core.idle_gap_ns;
+        rt.block_on(async {
+            let (a, b) = UnixStream::pair().unwrap();
+            for _ in 0..100 {
+                gap.set(30_000);
+                assert!(at_once(&a, &b).await, "nothing else to do");
+                // The first look into the ring finds something each time.
+                gap.set(LOOK.as_nanos() as u32);
+                assert!(!at_once(&a, &b).await, "never idle");
+                gap.set(30_000);
+                let other = spawn(async {});
+                assert!(!at_once(&a, &b).await, "another task is ready");
+                other.await.unwrap();
+            }
+        });
+        // One that never polls does not know its gaps. There it is for the least
+        // CPU time.
+        let rt = builder.spin(Duration::ZERO).build().unwrap();
+        rt.block_on(async {
+            let (a, b) = UnixStream::pair().unwrap();
+            assert!(at_once(&a, &b).await, "no polling");
+        });
     }
 
     /// Nor does a datagram that is already there have to wait for the next pass.
