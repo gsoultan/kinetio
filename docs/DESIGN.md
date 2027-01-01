@@ -134,27 +134,36 @@ to wait do not count, so one task can wait for any number of things. After a
 pass in which a turn ran out, the core checks I/O and timers at once instead of
 after up to 16 passes. Tokio does the same, with the same number.
 
-Before it says that it is asleep, a core may poll for new work for up to 50 µs.
-Nobody has to write its eventfd then. Waking a sleeping thread costs whoever
-wakes it several microseconds (an inter-processor interrupt, plus a VM exit on
-virtual machines), which under a steady stream of small requests can be more
-than the request itself. And the next work is taken up sooner.
+Before it says that it is asleep, a core may poll for new work for up to 50 µs,
+and for up to 200 µs once that has proved to be worth it. Nobody has to write
+its eventfd then. Waking a sleeping thread costs whoever wakes it several
+microseconds (an inter-processor interrupt, plus a VM exit on virtual
+machines), which under a steady stream of small requests can be more than the
+request itself. And the next work is taken up sooner.
 
 What that is worth depends on the other side. A client that waits for each
 reply sends its next request sooner if the reply comes sooner, so polling gets
 more work done. Requests that arrive at their own pace gain nothing, and the
 polling costs the whole length of every gap in CPU time: a core that is busy
 for a third of the time then looks fully busy. The length of the gaps does not
-tell the two apart. So the core tries it out (`src/trial.rs`): for 64 ms it
-alternates 4 ms with and without polling, and compares how many tasks it ran
-and how much CPU time its thread used. It then polls only if the gain in tasks
-is more than a fifth of the additional CPU time, each taken as a share of the
-mean of both ways: that is about 10% more tasks for half as much CPU time again,
-and about 25% more for three times as much. A long task can cut a trial short; what
-was measured until then counts in the next one. After an answer the core waits
-for at most 0.5 s before it tries again, and for twice as long each time the
-answer stays the same, up to 4 s. All cores take their slices and trials from
-one clock, so that cores sharing clients or CPUs switch together.
+tell the two apart. So the core tries it out (`src/trial.rs`): for 96 ms it
+takes turns of 4 ms without polling, with up to 50 µs of it, and with up to
+200, and compares how many tasks it ran and how much CPU time its thread used.
+It polls for longer only if the gain in tasks is more than a fifth of the
+additional CPU time, each taken as a share of the mean of both ways: that is
+about 10% more tasks for half as much CPU time again, and about 25% more for
+three times as much. This holds for 50 µs against none as well as for 200
+against 50. As 200 µs cost the most, a core does not poll in their turns until
+50 have proved to be worth it. Turns that a long task took up do not count. If
+too few are left, the trial goes on in the next 96 ms.
+
+After an answer the core waits for at most 0.5 s before it tries again, and for
+twice as long each time the answer stays the same: up to 4 s while it polls, and
+up to 15 s while it does not, because with little to do a trial takes more CPU
+time than the work. All cores take their turns and trials
+from one clock. Cores that share clients lose little if one of them stops
+polling, and much if all do, so each has to see what all of them together get
+done in each way.
 
 The core keeps a running estimate of its idle gaps, each measured from running
 out of work to the next work (polling and sleeping together). Gaps that average
@@ -165,9 +174,12 @@ A core that is busy anyway saves nothing if it stops. So unless it got clearly
 less done by polling it goes on, and polls at once when the load changes to one
 that waits for its replies.
 
-`Builder::spin` sets another limit than 50 µs, and says that the program wants
-the lower latency: gaps under half of the limit are then polled without asking
-for the price.
+`Builder::spin` sets one limit in place of these two, and says that the program
+wants the lower latency: gaps under half of the limit are then polled without
+asking for the price.
+
+Timers do not wait for the polling: a core that polls until one is due fires it,
+and one that stops before sleeps only for the rest of the time.
 
 Polling is cheap with io_uring: it reads the ring's counters and its
 task-work flag, and enters the kernel only when there is something to

@@ -926,6 +926,77 @@ measured twice to show how far two runs of the same program differ:
 less CPU time: 6.8 → 4.7 µs per call with tachyon, 7.3 → 6.5 µs with hyper's
 HTTP/2 on io_uring.
 
+Where that is worth it, a core now polls for up to 200 µs instead of 50. It
+helps where several cores wait for few clients: each one's gaps are sometimes
+longer than 50 µs, and then the client has to wake it. hyper on 3 server cores,
+with one core for the load generator, which is what limits all of these. Medians
+of 7 runs of 3 s in random order, 0 errors. Requests per second, and server CPU
+time per request:
+
+| connections | server | up to 50 µs | up to 200 µs |
+|---:|---|---:|---:|
+| 64 | kinetio PollStream | 296,085 (7.8 µs) | 334,139 (8.8 µs) |
+| 64 | kinetio RingStream | 301,784 (7.4 µs) | 335,377 (8.4 µs) |
+| 64 | tokio | | **352,767** (6.6 µs) |
+| 1,000 | kinetio PollStream | 283,703 (8.5 µs) | 283,829 (6.3 µs) |
+| 1,000 | kinetio RingStream | 288,197 (6.5 µs) | 275,613 (6.9 µs) |
+| 1,000 | tokio | | **315,513** (6.8 µs) |
+
+The differences with 1,000 connections are smaller than those between runs of
+the same program. Nor does anything change with the echo test above, or with
+requests that arrive at their own pace: 10.2 µs per request at 10,000
+requests/s, with 9.9 and 10.1 for two sets of runs of the old program, and 7.3
+at 30,000, with 7.7 and 7.5 (medians of 6 runs of 10 s).
+
+## Clients that never sleep
+
+On one machine, the server's `send` has to wake the client thread if that has
+nothing else to do, and the server's CPU pays for it: about half of its time in
+the test with hyper below. Clients on another machine cost it nothing of the
+kind. With `AWAKE=1` the load generator's threads never sleep, which is closer
+to that. 64-byte echo on a 4-vCPU x86-64 VM on 2027-01-01, 2 server cores and 2
+for the load generator, medians of 6 rounds in random order, 0 errors. Requests
+per second, and the median and 99th percentile of the latency:
+
+| connections | io_uring | epoll | tokio | monoio |
+|---:|---:|---:|---:|---:|
+| 1 | 167,504 (6 / 17 µs) | **175,640** (5 / 16 µs) | 59,538 (16 / 34 µs) | 58,580 (16 / 35 µs) |
+| 100 | **696,184** (142 / 202 µs) | 669,064 (149 / 210 µs) | 617,512 (156 / 260 µs) | 687,436 (140 / 257 µs) |
+| 1,000 | 655,614 (1.8 / 2.4 ms) | 609,702 (1.5 / 3.4 ms) | 590,128 (0.9 / 13.9 ms) | **704,586** (1.4 / 2.5 ms) |
+| 5,000 | **516,034** (11.8 / 14.6 ms) | 503,630 (1.4 / 29.9 ms) | 474,606 (9.9 / 41.3 ms) | 496,354 (9.9 / 12.0 ms) |
+
+With one server core and 3 for the load generator, so that the server is sure
+to be what limits the result (`WORKERS=1`, 7 rounds, 9 with 64 connections):
+
+| connections | io_uring | epoll | tokio | monoio |
+|---:|---:|---:|---:|---:|
+| 64 | 390,430 (160 / 203 µs) | 347,850 (180 / 232 µs) | 353,269 (179 / 227 µs) | **400,563** (156 / 202 µs) |
+| 300 | 345,288 (1.1 / 1.2 ms) | 302,745 (0.9 / 1.3 ms) | 339,709 (0.6 / 16.4 ms) | **349,185** (0.8 / 1.0 ms) |
+| 1,000 | 335,357 (3.8 / 4.5 ms) | 299,671 (1.1 / 8.1 ms) | **344,532** (0.6 / 135 ms) | 323,448 (3.1 / 3.5 ms) |
+| 5,000 | 264,359 (23.7 / 29.8 ms) | 256,238 (1.3 / 53.9 ms) | **343,150** (0.6 / 812 ms) | 276,396 (9.4 / 11.6 ms) |
+
+* With one connection kinetio answers 2.8 times as many requests as Tokio,
+  because its core is awake when the next one comes.
+* Overloaded, Tokio on one core answers the most requests because it keeps
+  serving the same few connections: with 5,000 of them one reply in a hundred
+  takes more than 0.8 s. The same happens less with two cores.
+* On io_uring the order of tasks (next section) has a price that clients which
+  sleep hide. Against a build with the old order, in turn with this one, it
+  costs 7 to 10% of the requests with 1,000 connections on 2 cores (9 and 7
+  rounds), and doubles the 99th percentile with 5,000 on one core. With hyper and
+  `PollStream`, whose reads happen in the task, it gains 12%.
+
+hyper on one server core, 3 for the load generator, medians of 7 runs:
+
+| connections | kinetio PollStream | kinetio RingStream | tokio |
+|---:|---:|---:|---:|
+| 64 | 295,808 (211 / 261 µs) | **315,865** (210 / 256 µs) | 287,790 (212 / 289 µs) |
+| 1,000 | **270,629** (0.3 / 9.7 ms) | 261,244 (3.8 / 4.2 ms) | 245,070 (4.1 / 4.4 ms) |
+
+With clients that sleep, the same test gives 105,000 to 112,000 requests/s with
+1,000 connections and `PollStream`, and 126,000 on Tokio. So that difference is
+in the cost of waking clients, not in the server.
+
 ## The order of tasks
 
 After 0.3.5, tasks that I/O just woke run first, and 24 of the 64 places in
@@ -971,8 +1042,7 @@ each round, in a new random order every time. Medians of all rounds (20 with
 * With 5,000 connections Tokio still answers the most requests here. Part of
   that comes from the load generator on the same machine: whenever a client
   thread has nothing left to do it falls asleep, and waking it costs the
-  server's `send` several microseconds. With clients that never sleep, and a
-  share of 16 instead of 24, io_uring answered 23% more requests than Tokio and
-  epoll 34% more (14 rounds).
-* With one connection kinetio is faster mainly because an idle core polls for
-  up to 50 µs before it sleeps, which also costs the additional CPU time.
+  server's `send` several microseconds. With clients that never sleep it is the
+  other way round on two server cores (see above).
+* With one connection kinetio is faster mainly because an idle core polled for
+  up to 50 µs before it slept, which also cost the additional CPU time.
