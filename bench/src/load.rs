@@ -12,6 +12,10 @@
 //! that has been free the longest. Its latency then counts from the time the
 //! request was due, even if no connection was free then.
 //!
+//! With `AWAKE=1` the client threads never sleep, so the server's `send` does
+//! not have to wake them. That is closer to clients on another machine, for
+//! which the server's CPU does not pay either.
+//!
 //! Reported per runtime: requests/s, latency, server CPU per request,
 //! server memory (RSS) per connection and peak RSS, and every error the
 //! clients saw (failed connects, resets, EOFs, corrupted echoes).
@@ -251,8 +255,9 @@ fn client(
     }
     let mut events = vec![epoll_event::default(); 512];
     let mut pwait2 = true;
-    // At a fixed rate the thread never sleeps, to be on time.
-    let nap = Duration::from_millis(if rate.is_some() { 0 } else { 10 });
+    // At a fixed rate the thread never sleeps either, to be on time.
+    let awake = rate.is_some() || std::env::var_os("AWAKE").is_some();
+    let nap = Duration::from_millis(if awake { 0 } else { 10 });
     while !done.load(Ordering::Relaxed) {
         if let Some(schedule) = &mut schedule {
             while schedule.due <= Instant::now() {

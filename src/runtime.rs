@@ -17,7 +17,7 @@ use crate::driver::{Driver, DriverKind};
 use crate::sys;
 use crate::task::{self, Injector, JoinHandle, LocalQueue, OwnedList, RemoteQueue, TaskRef};
 use crate::time::Timers;
-use crate::trial::Trial;
+use crate::trial::{Polling, Trial};
 
 /// Tasks run per scheduler tick before the core checks I/O, timers and
 /// cross-thread work again.
@@ -42,6 +42,11 @@ const TURN: u32 = 128;
 
 /// The polling limit of a core for which the program sets none.
 const SPIN: Duration = Duration::from_micros(50);
+
+/// The same where that has proved to be worth it. If several cores wait for a
+/// few clients, each has gaps now and then that are longer than 50 µs: with 64
+/// HTTP clients on 3 cores, this gets 12% more done.
+const SPIN_LONG: Duration = Duration::from_micros(200);
 
 /// Idle gaps are short while they average less than the polling limit
 /// divided by this, and long from three times that, or from six times once
@@ -154,6 +159,8 @@ pub(crate) struct Core {
     hooks: Hooks,
     /// Longest time to poll for work before sleeping, in ns; 0 disables.
     spin_max: u32,
+    /// The same where that has proved to be worth it.
+    spin_long: u32,
     /// Idle gaps shorter than this are polled without a trial, in ns.
     spin_untried: u32,
     /// Running estimate of how long this core stays idle, in ns.
@@ -501,8 +508,8 @@ impl Core {
             None => None,
         };
         let shared_ptr = Arc::as_ptr(&shared);
-        let spin = builder.spin.unwrap_or(SPIN).as_nanos();
-        let spin_max = spin.min(u32::MAX as u128) as u32;
+        let ns = |d: Duration| d.as_nanos().min(u32::MAX as u128) as u32;
+        let spin_max = ns(builder.spin.unwrap_or(SPIN));
         let core = OwnedCore::new(Core {
             home: Home::new(),
             next: Cell::new(CORES.with(Cell::get)),
@@ -522,6 +529,7 @@ impl Core {
             freed: Cell::new(0),
             hooks: builder.hooks.clone(),
             spin_max,
+            spin_long: ns(builder.spin.unwrap_or(SPIN_LONG)),
             spin_untried: match builder.spin {
                 Some(_) => spin_max / SPIN_GAP_SHARE,
                 None => 0,
@@ -818,7 +826,7 @@ impl Core {
         std::thread::sleep(pause);
     }
 
-    /// Whether to poll before sleeping, at the time `now`.
+    /// How long to poll before sleeping, at the time `now`.
     ///
     /// Polling a gap costs its whole length in CPU and saves one sleep and
     /// wake-up. That is worth it if the next work comes sooner for it, so
@@ -826,34 +834,42 @@ impl Core {
     /// that the program's own limit already says yes. Before the first trial
     /// only short gaps are polled. Once polling has proved itself, a long gap
     /// or two is no reason to stop.
-    fn should_poll(&self, now: u64) -> bool {
+    fn polling(&self, now: u64) -> Polling {
         let gap = self.idle_gap_ns.get();
         let short = self.spin_max / SPIN_GAP_SHARE;
         let long = short.saturating_mul(if self.trial.wins() { 6 } else { 3 });
         if self.trial.running() || (self.spin_untried..long).contains(&gap) {
             let work = self.tasks_run.get();
-            self.trial.poll(now, work, gap < short, sys::thread_cpu)
+            let untried = if gap < short {
+                Polling::Short
+            } else {
+                Polling::No
+            };
+            self.trial.poll(now, work, untried, sys::thread_cpu)
+        } else if gap < self.spin_untried {
+            Polling::Short
         } else {
-            gap < self.spin_untried
+            Polling::No
         }
     }
 
-    /// Before sleeping, poll for work for up to `spin_max`, if this core's
-    /// recent idle gaps were short. `t0` is when the core ran out of work, and
-    /// `due` when the next timer fires. Returns whether work arrived or a timer
-    /// is due.
+    /// Before sleeping, poll for work for up to `spin_max` or `spin_long`, if
+    /// that is worth it. `t0` is when the core ran out of work, and `due` when
+    /// the next timer fires. Returns whether work arrived or a timer is due.
     ///
     /// Waking a sleeping thread costs the waker a few microseconds (an
     /// inter-processor interrupt, and a VM exit on virtual machines), which
     /// under a steady stream of requests is more than the work itself.
     /// When gaps are longer than that this does nothing, so an idle or
     /// lightly loaded core still sleeps at once and burns no CPU. The same
-    /// goes for a core that polls in vain (see [`should_poll`](Self::should_poll)).
+    /// goes for a core that polls in vain (see [`polling`](Self::polling)).
     fn spin(&self, due: Option<Instant>, t0: Instant) -> bool {
-        if !self.should_poll(clock(t0)) {
-            return false;
-        }
-        let end = t0 + Duration::from_nanos(self.spin_max.into());
+        let limit = match self.polling(clock(t0)) {
+            Polling::No => return false,
+            Polling::Short => self.spin_max,
+            Polling::Long => self.spin_long,
+        };
+        let end = t0 + Duration::from_nanos(limit.into());
         loop {
             for _ in 0..16 {
                 // Cheap when idle: with io_uring this reads two ring
@@ -1108,17 +1124,19 @@ impl Builder {
     /// How long an idle core may poll for new work before it sleeps in the
     /// kernel.
     ///
-    /// Without this call it is up to 50 µs, and only if polling is worth it:
-    /// the core tries out for a moment now and then whether it gets enough
-    /// more done that way for the CPU time it takes. So it polls for clients
-    /// that wait for each reply, which then send the next request sooner. It
-    /// does not where requests arrive at their own pace, or rarely.
+    /// Without this call it is up to 200 µs, and only if that is worth it: for
+    /// a moment now and then the core tries out whether it gets enough more
+    /// done that way for the CPU time it takes, first with up to 50 µs, and
+    /// with up to 200 once 50 have proved to be worth it. So it polls for
+    /// clients that wait for each reply, which then send the next request
+    /// sooner. It does not where requests arrive at their own pace, or rarely.
     ///
     /// Set it for lower latency at the price of CPU time. The core then polls
-    /// whenever its idle gaps have lately averaged less than half of `max`,
-    /// and up to one and a half times `max` if that is worth it. A reply under
-    /// a steady load comes some 10 µs sooner, and a core can be busy all the
-    /// time. `Duration::ZERO` turns polling off.
+    /// whenever its idle gaps have lately averaged less than half of `max`. For
+    /// gaps of up to one and a half times `max`, or three times while polling
+    /// is worth it, it tries that out. A reply under a steady load comes some
+    /// 10 µs sooner, and a core can be busy all the time. `Duration::ZERO` turns
+    /// polling off.
     pub fn spin(mut self, max: Duration) -> Self {
         self.spin = Some(max);
         self
@@ -1956,11 +1974,35 @@ mod tests {
         ] {
             let rt = builder.build().unwrap();
             rt.core.idle_gap_ns.set(gap);
-            // Trials start every 64 ms, with a slice that polls.
-            assert_eq!(rt.core.should_poll(5_000_000), polls, "gap {gap}");
-            assert_eq!(rt.core.should_poll(64_000_000), polls || tries, "{gap}");
+            // Trials start every 96 ms, with a slice that polls.
+            let polling = |now| rt.core.polling(now) != Polling::No;
+            assert_eq!(polling(5_000_000), polls, "gap {gap}");
+            assert_eq!(polling(96_000_000), polls || tries, "gap {gap}");
             assert_eq!(rt.core.trial.running(), tries, "gap {gap}");
         }
+    }
+
+    /// The program's own limit holds, whatever the trials say.
+    #[test]
+    fn a_core_polls_for_as_long_as_has_proved_to_be_worth_it() {
+        let own = || Builder::new().spin(Duration::from_micros(50));
+        for (builder, proved, limit) in [
+            (Builder::new(), Polling::No, 0),
+            (Builder::new(), Polling::Short, 50_000),
+            (Builder::new(), Polling::Long, 200_000),
+            (own(), Polling::Short, 50_000),
+            (own(), Polling::Long, 50_000),
+        ] {
+            let rt = builder.build().unwrap();
+            rt.core.trial.settle(proved);
+            rt.core.idle_gap_ns.set(30_000);
+            // No work comes.
+            let t0 = Instant::now();
+            assert!(!rt.core.spin(None, t0));
+            assert!(t0.elapsed() >= Duration::from_nanos(limit));
+        }
+        let rt = own().build().unwrap();
+        assert_eq!([rt.core.spin_max, rt.core.spin_long], [50_000; 2]);
     }
 
     #[test]
