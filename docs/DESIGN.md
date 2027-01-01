@@ -251,9 +251,9 @@ a row that found nothing, twice as many receives go straight to the ring, up to
 faster that way, and HTTP with 64 connections was slower. So they stay in the
 ring.
 
-A send on a Unix datagram socket must not wait in the ring. Linux lets about ten
-datagrams wait for a receiver (`net.unix.max_dgram_qlen`), and looks for room only
-after it has copied the data. An io_uring request that found none goes on from
+A send on a Unix datagram socket must not wait in the ring. Linux lets only some
+datagrams wait for a receiver (`net.unix.max_dgram_qlen`: 10, or 512 with
+systemd), and looks for room only after it has copied the data. An io_uring request that found none goes on from
 there when there is some, and sends an empty datagram (seen on Linux 6.18). So
 these requests carry `MSG_DONTWAIT`, which makes them fail instead, and kinetio
 waits with a `POLL_ADD` before it tries again. For a socket without a peer

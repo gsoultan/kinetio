@@ -252,14 +252,18 @@ mod unix_datagrams_that_wait {
         Duration::from_nanos(ns.unwrap_or(0))
     }
 
-    /// Datagrams of another process until no more fit. Returns how many.
+    /// Datagrams of others until the receiver takes no more. Returns how many.
     fn fill(path: &Path) -> usize {
-        let other = std::os::unix::net::UnixDatagram::unbound().unwrap();
-        other.set_nonblocking(true).unwrap();
-        let full = |e: io::Error| assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
-        (0..10_000)
-            .find_map(|i| other.send_to(&[0], path).map_err(full).err().map(|()| i))
-            .expect("there is always room")
+        // Each from another socket, as one that sends a lot has no room itself
+        // before the receiver has none.
+        let full = |_: &usize| {
+            let other = std::os::unix::net::UnixDatagram::unbound().unwrap();
+            other.set_nonblocking(true).unwrap();
+            let sent = other.send_to(&[0], path).map_err(|e| e.kind());
+            assert!(matches!(sent, Ok(1) | Err(io::ErrorKind::WouldBlock)));
+            sent.is_err()
+        };
+        (0..100_000).find(full).expect("there is always room")
     }
 
     #[test]
