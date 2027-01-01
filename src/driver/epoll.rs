@@ -813,7 +813,6 @@ impl Driver {
     /// Record a result and wake (or release) whoever owns the slot.
     fn epoll_complete(&mut self, idx: u32, res: i32) {
         self.completions += 1;
-        self.bytes += self.slot(idx).moved(res);
         let pool = self.pool.clone();
         let slot = self.slot(idx);
         let flags = if slot.sqe.addr3 != 0 && slot.sqe.flags & IOSQE_BUFFER_SELECT != 0 {

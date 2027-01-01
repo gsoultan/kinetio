@@ -48,6 +48,7 @@ pub(crate) async fn read<B: IoBufMut>(
     let (c, mut buf) = op.await;
     match c.result() {
         Ok(n) => {
+            crate::runtime::count_bytes(n as usize);
             // A short read means the socket is (very likely) empty now.
             drained.set((n as usize) < want);
             let init = buf.bytes_init();
@@ -85,7 +86,13 @@ pub(crate) async fn write_at<B: IoBuf>(fd: i32, buf: B, offset: usize) -> BufRes
         }
     });
     let (c, buf) = op.await;
-    (c.result().map(|n| n as usize), buf)
+    (c.result().map(sent), buf)
+}
+
+/// `n` bytes were sent.
+fn sent(n: u32) -> usize {
+    crate::runtime::count_bytes(n as usize);
+    n as usize
 }
 
 /// Set once the kernel turns down zero-copy send (too old, or a socket type
@@ -121,7 +128,7 @@ pub(crate) async fn write_zc_at<B: IoBuf>(fd: i32, buf: B, offset: usize) -> Buf
             ZC_UNSUPPORTED.store(true, Ordering::Relaxed);
             write_at(fd, buf, offset).await
         }
-        r => (r.map(|n| n as usize), buf),
+        r => (r.map(sent), buf),
     }
 }
 

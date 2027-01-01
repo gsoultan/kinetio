@@ -1248,15 +1248,16 @@ impl LocalQueue {
     }
 
     /// If tasks were queued since `end`, move them to `fresh`, and those
-    /// that are still in there to the end of this queue.
+    /// that are still in there to the end of this queue. Returns how many
+    /// were queued.
     ///
     /// # Safety
     /// No task may have left this queue since `end`.
     #[inline]
-    pub(crate) unsafe fn move_new(&self, end: QueueEnd, fresh: &LocalQueue) {
+    pub(crate) unsafe fn move_new(&self, end: QueueEnd, fresh: &LocalQueue) -> usize {
         let new = self.len.get() - end.len;
         if new == 0 {
-            return;
+            return 0;
         }
         let first = if end.last.is_null() {
             self.head.replace(ptr::null())
@@ -1271,7 +1272,7 @@ impl LocalQueue {
         let left_last = fresh.tail.replace(last);
         let left_len = fresh.len.replace(new);
         if left.is_null() {
-            return;
+            return new;
         }
         if end.last.is_null() {
             self.head.set(left);
@@ -1281,6 +1282,7 @@ impl LocalQueue {
         }
         self.tail.set(left_last);
         self.len.set(end.len + left_len);
+        new
     }
 }
 

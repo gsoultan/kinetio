@@ -491,6 +491,14 @@ impl<T> Receiver<T> {
     /// [`close`](Self::close) was called.
     #[allow(clippy::result_unit_err)]
     pub fn try_recv(&mut self) -> Result<Option<T>, ()> {
+        let taken = self.take();
+        if let Ok(Some(_)) = taken {
+            crate::runtime::count_message();
+        }
+        taken
+    }
+
+    fn take(&mut self) -> Result<Option<T>, ()> {
         match self.chan.pop() {
             Some(v) => {
                 self.chan.notify_tx();
@@ -512,7 +520,7 @@ impl<T> Receiver<T> {
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
         let turn = ready!(crate::runtime::poll_turn(cx));
         for registered in [false, true] {
-            match self.try_recv() {
+            match self.take() {
                 Ok(Some(v)) => {
                     turn.message();
                     return Poll::Ready(Some(v));

@@ -17,7 +17,7 @@ use crate::driver::{Driver, DriverKind};
 use crate::sys;
 use crate::task::{self, Injector, JoinHandle, LocalQueue, OwnedList, RemoteQueue, TaskRef};
 use crate::time::Timers;
-use crate::trial::{Polling, Trial, Work};
+use crate::trial::{Moved, Polling, Trial, Work};
 
 /// Tasks run per scheduler tick before the core checks I/O, timers and
 /// cross-thread work again.
@@ -169,6 +169,8 @@ pub(crate) struct Core {
     turn: Turn,
     /// Tasks this core has run, for `trial`.
     tasks_run: Cell<u64>,
+    /// How often I/O, a timer or another thread made a task run.
+    wakes: Cell<u64>,
     /// Whether polling is worth it when the gaps alone do not tell.
     trial: Trial,
     /// Failed calls into the kernel's I/O interface in a row.
@@ -236,19 +238,57 @@ pub(crate) enum Away {
 /// the task continues after the others had their go, and nothing is lost.
 pub(crate) struct Turn {
     left: Cell<u32>,
+    /// 0 until the task moves something in this turn, then one more than the
+    /// bytes counted in it.
+    moved: Cell<u32>,
     /// A task was stopped since the scheduler last looked.
     cut: Cell<bool>,
-    /// Messages sent and received through channels so far, by all tasks.
-    messages: Cell<u64>,
-    /// Bytes read and written so far without going through the driver.
-    bytes: Cell<u64>,
+    /// Messages that all tasks took from channels and sent so far.
+    messages: Cell<Moved>,
+    /// Bytes that they read and wrote, as far as they count.
+    bytes: Cell<Moved>,
 }
+
+/// How many bytes count at most in one turn. One large transfer would hide how
+/// many small ones there were.
+const BYTES: u32 = 16 << 10;
 
 impl Turn {
     /// Before a task is polled.
     #[inline(always)]
     fn start(&self) {
         self.left.set(TURN);
+        self.moved.set(0);
+    }
+
+    /// The task took a message from a channel, or sent one.
+    #[inline(always)]
+    fn message(&self) {
+        let mut all = self.messages.get();
+        all.amount = all.amount.wrapping_add(1);
+        if self.moved.get() == 0 {
+            self.moved.set(1);
+            all.runs = all.runs.wrapping_add(1);
+        }
+        self.messages.set(all);
+    }
+
+    /// The task read or wrote `n` bytes.
+    #[inline]
+    fn bytes(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let mut all = self.bytes.get();
+        let before = self.moved.get();
+        if before == 0 {
+            all.runs = all.runs.wrapping_add(1);
+        }
+        let now = n.saturating_add(before.max(1) as usize);
+        let now = now.min(BYTES as usize + 1) as u32;
+        all.amount = all.amount.wrapping_add((now - before.max(1)).into());
+        self.moved.set(now);
+        self.bytes.set(all);
     }
 
     /// Whether the task may finish one more operation, which this counts.
@@ -281,18 +321,33 @@ impl Spend {
     pub(crate) fn message(self) {
         if let Some(turn) = self.0 {
             turn.take();
-            turn.messages.set(turn.messages.get().wrapping_add(1));
+            turn.message();
         }
     }
 
     /// The operation finished, and read or wrote `bytes`.
-    #[cfg_attr(windows, allow(dead_code))]
     #[inline(always)]
     pub(crate) fn moved(self, bytes: usize) {
         if let Some(turn) = self.0 {
             turn.take();
-            turn.bytes.set(turn.bytes.get().wrapping_add(bytes as u64));
+            turn.bytes(bytes);
         }
+    }
+}
+
+/// The running task took a message without a [`Spend`].
+#[inline]
+pub(crate) fn count_message() {
+    if let Some(core) = current_core_ref() {
+        core.turn.message();
+    }
+}
+
+/// The running task read or wrote `n` bytes without a [`Spend`].
+#[inline]
+pub(crate) fn count_bytes(n: usize) {
+    if let Some(core) = current_core_ref() {
+        core.turn.bytes(n);
     }
 }
 
@@ -554,10 +609,12 @@ impl Core {
             idle_gap_ns: Cell::new(spin_max),
             turn: Turn {
                 left: Cell::new(TURN),
+                moved: Cell::new(0),
                 cut: Cell::new(false),
-                messages: Cell::new(0),
-                bytes: Cell::new(0),
+                messages: Cell::default(),
+                bytes: Cell::default(),
             },
+            wakes: Cell::new(0),
             tasks_run: Cell::new(0),
             trial: Trial::default(),
             io_failures: Cell::new(0),
@@ -685,6 +742,7 @@ impl Core {
             }
             if task::arrived(h) {
                 self.queue.push(h);
+                self.count_wakes(1);
             }
         }
     }
@@ -716,10 +774,12 @@ impl Core {
     fn drive(&self, f: impl FnOnce(&mut Driver) -> io::Result<()>) -> io::Result<()> {
         let mut driver = self.driver.borrow_mut();
         let end = self.queue.end();
+        let main = self.main_woken.get();
         let r = f(&mut driver);
         // SAFETY: the driver only wakes tasks. They are taken off the queue in `tick`,
         // which nothing calls from in there.
-        unsafe { self.queue.move_new(end, &self.fresh) };
+        let new = unsafe { self.queue.move_new(end, &self.fresh) };
+        self.count_wakes(new + usize::from(self.main_woken.get() && !main));
         let trash = !driver.trash.is_empty();
         let pool = driver.pool().filter(|pool| pool.owes_wakes()).cloned();
         drop(driver);
@@ -750,8 +810,17 @@ impl Core {
     fn fire_timers(&self) {
         let mut timers = self.timers.borrow_mut();
         if !timers.is_empty() {
+            let before = self.queue.len() + usize::from(self.main_woken.get());
             timers.fire(Instant::now());
+            let now = self.queue.len() + usize::from(self.main_woken.get());
+            self.count_wakes(now.saturating_sub(before));
         }
+    }
+
+    /// Tasks were woken, but not by another one of this core.
+    #[inline]
+    fn count_wakes(&self, n: usize) {
+        self.wakes.set(self.wakes.get().wrapping_add(n as u64));
     }
 
     /// Sleep in the kernel until I/O completes, a timer is due, or another
@@ -871,13 +940,11 @@ impl Core {
         }
     }
 
-    /// What this core has got done so far.
+    /// What came to this core so far.
     fn work(&self) -> Work {
-        let bytes = self.driver.try_borrow().map_or(0, |d| d.bytes);
         Work {
-            runs: self.tasks_run.get(),
-            messages: self.turn.messages.get(),
-            bytes: self.turn.bytes.get().wrapping_add(bytes),
+            wakes: self.wakes.get(),
+            moved: [self.turn.messages.get(), self.turn.bytes.get()],
         }
     }
 
@@ -969,6 +1036,9 @@ impl Core {
         // for, even on x86.
         let there =
             self.shared.main_woken.load(Relaxed) && self.shared.main_woken.swap(false, AcqRel);
+        if there {
+            self.count_wakes(1);
+        }
         here || there
     }
 
@@ -2049,10 +2119,15 @@ mod tests {
         assert_eq!(parks.load(Relaxed), 0);
     }
 
+    /// What came to the core that runs the caller, and in how many runs.
+    fn came() -> Work {
+        current_core_ref().unwrap().work()
+    }
+
     #[cfg_attr(miri, ignore = "needs sockets")]
     #[test]
     fn a_core_counts_what_it_moves() {
-        use crate::{io::PollStream, net, sync::mpsc};
+        use crate::{io::PollStream, net};
         const N: usize = 1000;
         let kinds = [
             DriverKind::Auto,
@@ -2063,36 +2138,31 @@ mod tests {
             let Ok(rt) = Builder::new().driver(kind).buffer_ring(8, 4096).build() else {
                 continue;
             };
-            let core: *const Core = &*rt.core;
-            let work = || {
-                // SAFETY: the runtime outlives `block_on`.
-                unsafe { &*core }.work()
-            };
             rt.block_on(async {
                 let l = net::TcpListener::bind("127.0.0.1:0").unwrap();
                 let a = net::TcpStream::connect(l.local_addr().unwrap())
                     .await
                     .unwrap();
                 let (b, _) = l.accept().await.unwrap();
-                // Waiting for a socket to be ready may count a little.
+                // Waiting for a socket to be ready moves nothing.
                 let moved = |before: Work, bytes: usize, by: &str| {
-                    let now = (work().bytes - before.bytes) as usize;
-                    assert!(
-                        (bytes..bytes + 10).contains(&now),
-                        "{now} by {by}, {kind:?}"
-                    );
+                    let [messages, moved] = came().since(before).moved;
+                    assert_eq!(moved.amount, bytes as u64, "{by}, {kind:?}");
+                    assert!(moved.runs <= 2 && messages.amount == 0);
                 };
 
-                let before = work();
+                let before = came();
                 a.write_all(vec![1; N]).await.0.unwrap();
                 moved(before, N, "write_all");
+                crate::yield_now().await;
                 let mut got = 0;
                 while got < N {
                     got += b.read(Vec::with_capacity(N)).await.0.unwrap();
                 }
                 moved(before, 2 * N, "read");
 
-                let before = work();
+                crate::yield_now().await;
+                let before = came();
                 a.write_all(vec![1; N]).await.0.unwrap();
                 let mut stream = b.recv_stream().unwrap();
                 let mut got = 0;
@@ -2102,8 +2172,9 @@ mod tests {
                 drop(stream);
                 moved(before, 2 * N, "recv_stream");
 
+                crate::yield_now().await;
                 let (mut a, mut b) = (PollStream::new(a), PollStream::new(b));
-                let before = work();
+                let before = came();
                 a.write_all(&[1; N]).await.unwrap();
                 moved(before, N, "PollStream::write_all");
                 let mut got = 0;
@@ -2112,13 +2183,77 @@ mod tests {
                 }
                 moved(before, 2 * N, "PollStream::read");
 
-                let (tx, mut rx) = mpsc::channel(8);
-                let before = work();
-                std::thread::spawn(move || (0..5).for_each(|i| tx.try_send(i).unwrap()));
-                while rx.recv().await.is_some() {}
-                assert_eq!(work().messages - before.messages, 5);
+                // A large transfer does not count for more than its first part.
+                crate::yield_now().await;
+                let before = came();
+                a.write_all(&[1; 20_000]).await.unwrap();
+                moved(before, 16_384, "a large write");
             });
         }
+    }
+
+    #[test]
+    fn a_core_counts_messages_and_the_runs_that_move_them() {
+        use crate::sync::mpsc;
+        Builder::new().build().unwrap().block_on(async {
+            let (tx, mut rx) = mpsc::channel(8);
+            (0..5).for_each(|i| tx.try_send(i).unwrap());
+            // All in one turn, whichever way they are taken.
+            crate::yield_now().await;
+            let before = came();
+            assert_eq!(rx.recv().await, Some(0));
+            while let Ok(Some(_)) = rx.try_recv() {}
+            let [messages, bytes] = came().since(before).moved;
+            assert_eq!([messages.amount, messages.runs], [5, 1]);
+            assert_eq!([bytes.amount, bytes.runs], [0, 0]);
+            // And each in a turn of its own.
+            (0..3).for_each(|i| tx.try_send(i).unwrap());
+            for _ in 0..3 {
+                crate::yield_now().await;
+                rx.recv().await.unwrap();
+            }
+            let [messages, _] = came().since(before).moved;
+            assert_eq!([messages.amount, messages.runs], [8, 4]);
+            crate::yield_now().await;
+            tx.send(1).await.unwrap();
+            let [messages, _] = came().since(before).moved;
+            assert_eq!([messages.amount, messages.runs], [9, 5]);
+        });
+    }
+
+    /// What tasks of the same core wake comes from within.
+    #[test]
+    fn a_core_counts_wake_ups_from_outside() {
+        // Woken once, by another thread.
+        async fn woken() {
+            let mut thread = None;
+            std::future::poll_fn(|cx| {
+                if thread.is_some() {
+                    return Poll::Ready(());
+                }
+                let waker = cx.waker().clone();
+                thread = Some(std::thread::spawn(|| waker.wake()));
+                Poll::Pending
+            })
+            .await;
+        }
+        Builder::new().build().unwrap().block_on(async {
+            let before = came().wakes;
+            for _ in 0..10 {
+                crate::spawn(crate::yield_now()).await.unwrap();
+                crate::yield_now().await;
+            }
+            assert_eq!(came().wakes, before);
+            // The time can be over before the sleep begins, but not every time.
+            while came().wakes == before {
+                crate::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(came().wakes, before + 1, "by a timer");
+            woken().await;
+            assert_eq!(came().wakes, before + 2, "the main future");
+            crate::spawn(woken()).await.unwrap();
+            assert_eq!(came().wakes, before + 3, "a task");
+        });
     }
 
     #[cfg_attr(miri, ignore = "its clock counts what it does, not the time")]

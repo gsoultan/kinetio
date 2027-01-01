@@ -310,16 +310,6 @@ pub(crate) struct Scratch {
 const SPARE_QUEUE_MAX: usize = 64;
 
 impl Slot {
-    /// How many bytes the result `res` stands for. Waiting until a descriptor
-    /// is ready has a set of flags for a result; those few do not matter.
-    fn moved(&self, res: i32) -> u64 {
-        if self.result_is_fd {
-            0
-        } else {
-            res.max(0) as u64
-        }
-    }
-
     /// Keep an emptied multishot queue for the slot's next request.
     fn keep_queue(&mut self, mut queue: VecDeque<(i32, u32, u32)>) {
         queue.clear();
@@ -366,8 +356,6 @@ pub(crate) struct Driver {
     pub(crate) abandoned: bool,
     /// Total CQEs processed; used by tests and stats.
     pub(crate) completions: u64,
-    /// Bytes that operations have read and written so far.
-    pub(crate) bytes: u64,
     /// Number of `io_uring_enter` calls that waited.
     pub(crate) parks: u64,
     /// Calls into the kernel's I/O interface that failed.
@@ -395,7 +383,6 @@ impl Driver {
             trash: Vec::new(),
             abandoned: false,
             completions: 0,
-            bytes: 0,
             parks: 0,
             errors: 0,
             last_error: None,
@@ -571,7 +558,6 @@ impl Driver {
                     &mut self.in_flight,
                     self.pool.as_deref(),
                     &mut self.trash,
-                    &mut self.bytes,
                     &cqe,
                 );
             }
@@ -700,7 +686,6 @@ impl Driver {
         let in_flight = &mut self.in_flight;
         let pool = self.pool.as_deref();
         let trash = &mut self.trash;
-        let bytes = &mut self.bytes;
         let mut eventfd_fired = false;
         let mut total = 0;
         loop {
@@ -708,7 +693,7 @@ impl Driver {
                 if cqe.user_data == UD_EVENTFD {
                     eventfd_fired = true;
                 }
-                deliver(chunks, free, in_flight, pool, trash, bytes, cqe);
+                deliver(chunks, free, in_flight, pool, trash, cqe);
             });
             total += n;
             if n == 0 {
@@ -1369,7 +1354,6 @@ fn deliver(
     in_flight: &mut usize,
     pool: Option<&BufPool>,
     trash: &mut Vec<Keep>,
-    bytes: &mut u64,
     cqe: &io_uring_cqe,
 ) {
     let ud = cqe.user_data;
@@ -1383,7 +1367,6 @@ fn deliver(
     let Some(slot) = chunks.get_mut(i / CHUNK).and_then(|c| c.get_mut(i % CHUNK)) else {
         return;
     };
-    *bytes += slot.moved(cqe.res);
     match &mut slot.state {
         SlotState::Multi { waker, queue, done } => {
             // Work out where the data starts now, in completion

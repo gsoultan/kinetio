@@ -301,6 +301,7 @@ mod imp {
         /// Read what there is, or wait until there is something.
         async fn fill(&mut self) -> io::Result<()> {
             if let Some(n) = sys::inotify_take(self.fd, &mut self.buf)? {
+                crate::runtime::count_bytes(n);
                 (self.next, self.end) = (0, n);
             } else {
                 let fd = self.fd;
