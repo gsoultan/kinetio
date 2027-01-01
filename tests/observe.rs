@@ -17,6 +17,8 @@ fn thread_hooks_run_once_per_core() {
     );
     let out = kinetio::Builder::new()
         .workers(2)
+        // A core that polls until the timer is due does not sleep.
+        .spin(Duration::ZERO)
         .on_thread_start(move |_| {
             s1.fetch_add(1, SeqCst);
         })

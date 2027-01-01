@@ -169,6 +169,9 @@ that waits for its replies.
 the lower latency: gaps under half of the limit are then polled without asking
 for the price.
 
+Timers do not wait for the polling: a core that polls until one is due fires it,
+and one that stops before sleeps only for the rest of the time.
+
 Polling is cheap with io_uring: it reads the ring's counters and its
 task-work flag, and enters the kernel only when there is something to
 collect.

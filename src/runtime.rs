@@ -731,23 +731,21 @@ impl Core {
     /// Sleep in the kernel until I/O completes, a timer is due, or another
     /// thread wakes us. Uses no CPU while asleep.
     fn park(&self) {
-        let timeout = self
-            .timers
-            .borrow_mut()
-            .next_deadline()
-            .map(|d| d.saturating_duration_since(Instant::now()));
+        let due = self.timers.borrow_mut().next_deadline();
         let owes_wakes = || self.driver.borrow().pool().is_some_and(|p| p.owes_wakes());
         let r = if self.has_work() || owes_wakes() {
             self.drive(Driver::poll)
         } else {
             // The gap starts here: polling and then sleeping are one spell.
             let t0 = (self.spin_max != 0).then(Instant::now);
-            if t0.is_some_and(|t0| self.spin(timeout, t0)) || !self.fall_asleep() {
+            if t0.is_some_and(|t0| self.spin(due, t0)) || !self.fall_asleep() {
                 Ok(())
             } else {
                 if let Some(h) = &self.hooks.park {
                     h();
                 }
+                // Not before polling, which takes some of this time.
+                let timeout = due.map(|d| d.saturating_duration_since(Instant::now()));
                 let r = self.drive(|d| d.park(timeout));
                 self.shared.remote.set_awake();
                 if let Some(t0) = t0 {
@@ -841,8 +839,9 @@ impl Core {
     }
 
     /// Before sleeping, poll for work for up to `spin_max`, if this core's
-    /// recent idle gaps were short. `t0` is when the core ran out of work.
-    /// Returns whether work arrived.
+    /// recent idle gaps were short. `t0` is when the core ran out of work, and
+    /// `due` when the next timer fires. Returns whether work arrived or a timer
+    /// is due.
     ///
     /// Waking a sleeping thread costs the waker a few microseconds (an
     /// inter-processor interrupt, and a VM exit on virtual machines), which
@@ -850,14 +849,11 @@ impl Core {
     /// When gaps are longer than that this does nothing, so an idle or
     /// lightly loaded core still sleeps at once and burns no CPU. The same
     /// goes for a core that polls in vain (see [`should_poll`](Self::should_poll)).
-    fn spin(&self, timeout: Option<Duration>, t0: Instant) -> bool {
+    fn spin(&self, due: Option<Instant>, t0: Instant) -> bool {
         if !self.should_poll(clock(t0)) {
             return false;
         }
-        let mut budget = self.spin_max;
-        if let Some(t) = timeout {
-            budget = budget.min(t.as_nanos().min(u32::MAX as u128) as u32);
-        }
+        let end = t0 + Duration::from_nanos(self.spin_max.into());
         loop {
             for _ in 0..16 {
                 // Cheap when idle: with io_uring this reads two ring
@@ -874,8 +870,12 @@ impl Core {
                 }
                 std::hint::spin_loop();
             }
-            let spent = t0.elapsed();
-            if spent.as_nanos() >= budget as u128 {
+            let now = Instant::now();
+            if due.is_some_and(|due| due <= now) {
+                self.note_idle(now - t0);
+                return true;
+            }
+            if now >= end {
                 // Nothing came. The sleep that follows adds the rest of the
                 // gap to the estimate.
                 return false;
@@ -1961,6 +1961,36 @@ mod tests {
             assert_eq!(rt.core.should_poll(64_000_000), polls || tries, "{gap}");
             assert_eq!(rt.core.trial.running(), tries, "gap {gap}");
         }
+    }
+
+    #[test]
+    fn a_core_that_polls_until_a_timer_is_due_does_not_sleep() {
+        let parks = Arc::new(AtomicU64::new(0));
+        let count = parks.clone();
+        let rt = Builder::new()
+            .spin(Duration::from_secs(4))
+            .on_park(move || {
+                count.fetch_add(1, Relaxed);
+            })
+            .build()
+            .unwrap();
+        rt.core.idle_gap_ns.set(0);
+        rt.block_on(crate::time::sleep(Duration::from_millis(3)));
+        assert_eq!(parks.load(Relaxed), 0);
+    }
+
+    #[cfg_attr(miri, ignore = "its clock counts what it does, not the time")]
+    #[test]
+    fn polling_before_a_sleep_does_not_delay_timers() {
+        let ms = Duration::from_millis;
+        // It can be late for other reasons, but not every time.
+        assert!((0..50).any(|_| {
+            let rt = Builder::new().spin(ms(10)).build().unwrap();
+            rt.core.idle_gap_ns.set(0);
+            let t0 = Instant::now();
+            rt.block_on(crate::time::sleep(ms(20)));
+            t0.elapsed() < ms(30)
+        }));
     }
 
     /// Once a task is in the queue of another core, that core may run it,
