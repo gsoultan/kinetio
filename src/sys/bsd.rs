@@ -113,6 +113,22 @@ extern "C" {
     ) -> c_int;
     fn recv(fd: c_int, buf: *mut u8, len: usize, flags: c_int) -> isize;
     fn send(fd: c_int, buf: *const u8, len: usize, flags: c_int) -> isize;
+    fn sendto(
+        fd: c_int,
+        buf: *const u8,
+        len: usize,
+        flags: c_int,
+        addr: *const u8,
+        addr_len: u32,
+    ) -> isize;
+    fn recvfrom(
+        fd: c_int,
+        buf: *mut u8,
+        len: usize,
+        flags: c_int,
+        addr: *mut u8,
+        addr_len: *mut u32,
+    ) -> isize;
     fn recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> isize;
     fn sendmsg(fd: c_int, msg: *const msghdr, flags: c_int) -> isize;
     #[link_name = "shutdown"]
@@ -908,6 +924,35 @@ pub unsafe fn raw_recv(fd: i32, buf: *mut u8, len: usize, flags: u32) -> isize {
 pub unsafe fn raw_send(fd: i32, buf: *const u8, len: usize, flags: u32) -> isize {
     // SAFETY: the caller upholds this function's safety contract.
     unsafe { raw(send(fd, buf, len, flags as c_int)) }
+}
+
+/// `send` to an address of `addr_len` bytes, or to the peer if `addr` is null.
+#[inline(always)]
+pub unsafe fn raw_sendto(
+    fd: i32,
+    buf: *const u8,
+    len: usize,
+    flags: u32,
+    addr: *const u8,
+    addr_len: u32,
+) -> isize {
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw(sendto(fd, buf, len, flags as c_int, addr, addr_len)) }
+}
+
+/// `recv` that also writes the sender to `addr`, unless that is null. `addr_len`
+/// says how much room there is and then how long the address is.
+#[inline(always)]
+pub unsafe fn raw_recvfrom(
+    fd: i32,
+    buf: *mut u8,
+    len: usize,
+    flags: u32,
+    addr: *mut u8,
+    addr_len: *mut u32,
+) -> isize {
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe { raw(recvfrom(fd, buf, len, flags as c_int, addr, addr_len)) }
 }
 
 #[inline(always)]

@@ -520,6 +520,84 @@ fn wants_write(sqe: &io_uring_sqe) -> bool {
     }
 }
 
+/// Send what an `IORING_OP_SENDMSG` describes, without waiting. With a single
+/// buffer and no control data that is a `sendto`, which spares the kernel two
+/// structures to fetch and check.
+///
+/// # Safety
+/// The request must be valid, as for the kernel.
+unsafe fn send_msg(s: &io_uring_sqe) -> isize {
+    let flags = s.op_flags | sys::MSG_DONTWAIT | sys::MSG_NOSIGNAL;
+    // SAFETY: the caller promises that the request is valid, so the header is,
+    // and the buffers and the address it points to are as long as it says.
+    unsafe {
+        let msg = s.addr as *const sys::msghdr;
+        let m = &*msg;
+        if m.msg_iovlen != 1 || m.msg_controllen != 0 {
+            return sys::raw_sendmsg(s.fd, msg, flags);
+        }
+        let buf = &*m.msg_iov;
+        let (addr, addr_len) = (m.msg_name, m.msg_namelen);
+        sys::raw_sendto(s.fd, buf.iov_base, buf.iov_len, flags, addr, addr_len)
+    }
+}
+
+/// Receive what an `IORING_OP_RECVMSG` describes, without waiting. Like
+/// [`send_msg`], that is a `recvfrom` if possible, which takes a third less time.
+/// The header does not learn then whether the message was cut.
+///
+/// # Safety
+/// The request must be valid, as for the kernel.
+unsafe fn recv_msg(s: &io_uring_sqe) -> isize {
+    let flags = s.op_flags | sys::MSG_DONTWAIT;
+    // SAFETY: as in `send_msg`, and nothing else uses the header until the
+    // request completes.
+    unsafe {
+        let msg = s.addr as *mut sys::msghdr;
+        let m = &mut *msg;
+        if m.msg_iovlen != 1 || m.msg_controllen != 0 {
+            return sys::raw_recvmsg(s.fd, msg, flags);
+        }
+        let buf = &*m.msg_iov;
+        let (addr, addr_len) = (m.msg_name, &mut m.msg_namelen);
+        sys::raw_recvfrom(s.fd, buf.iov_base, buf.iov_len, flags, addr, addr_len)
+    }
+}
+
+/// Run a request to send or receive a message right now, for a driver that
+/// would give it to the kernel. `-EAGAIN` if it has to wait.
+///
+/// # Safety
+/// The request must be valid, as for the kernel.
+pub(super) unsafe fn message_now(s: &io_uring_sqe) -> i32 {
+    loop {
+        // SAFETY: the caller promises that the request is valid.
+        let r = unsafe {
+            match s.opcode {
+                IORING_OP_SENDMSG => send_msg(s),
+                IORING_OP_RECVMSG => recv_msg(s),
+                IORING_OP_SEND => sys::raw_send(
+                    s.fd,
+                    s.addr as *const u8,
+                    s.len as usize,
+                    s.op_flags | sys::MSG_DONTWAIT | sys::MSG_NOSIGNAL,
+                ),
+                IORING_OP_RECV => sys::raw_recv(
+                    s.fd,
+                    s.addr as *mut u8,
+                    s.len as usize,
+                    s.op_flags | sys::MSG_DONTWAIT,
+                ),
+                // For the kernel then.
+                _ => -(sys::EAGAIN as isize),
+            }
+        };
+        if r != -(sys::EINTR as isize) {
+            return r as i32;
+        }
+    }
+}
+
 impl Driver {
     /// The readiness backend. Every caller runs on that backend (they are
     /// reached only from its arms in `driver/mod.rs`), so this is never
@@ -672,16 +750,8 @@ impl Driver {
                         s.len as usize,
                         s.op_flags | sys::MSG_DONTWAIT | sys::MSG_NOSIGNAL,
                     ),
-                    IORING_OP_SENDMSG => sys::raw_sendmsg(
-                        fd,
-                        s.addr as *const sys::msghdr,
-                        s.op_flags | sys::MSG_DONTWAIT | sys::MSG_NOSIGNAL,
-                    ),
-                    IORING_OP_RECVMSG => sys::raw_recvmsg(
-                        fd,
-                        s.addr as *mut sys::msghdr,
-                        s.op_flags | sys::MSG_DONTWAIT,
-                    ),
+                    IORING_OP_SENDMSG => send_msg(&s),
+                    IORING_OP_RECVMSG => recv_msg(&s),
                     // An offset of -1 means "current position", as in io_uring;
                     // anything else is a positioned read unless the fd cannot
                     // seek (a socket or pipe).

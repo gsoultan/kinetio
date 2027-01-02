@@ -3,8 +3,10 @@ use std::net::{SocketAddr, ToSocketAddrs};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
+use super::datagram::{self, Tries};
 use crate::buf::{IoBuf, IoBufMut};
 use crate::driver::{close_fd, Op};
+use crate::runtime::count_messages;
 use crate::sys::{self, uring::*, SockAddrBuf};
 use crate::BufResult;
 
@@ -23,6 +25,7 @@ pub struct UdpSocket {
     /// cutting to the kernel: one of the `GSO_*` states.
     #[cfg(target_os = "linux")]
     gso: AtomicU8,
+    tries: Tries,
 }
 
 #[cfg(target_os = "linux")]
@@ -68,6 +71,7 @@ impl UdpSocket {
             fd,
             #[cfg(target_os = "linux")]
             gso: AtomicU8::new(GSO_UNKNOWN),
+            tries: Tries::default(),
         }
     }
 
@@ -253,7 +257,8 @@ impl UdpSocket {
     ) -> BufResult<usize, B> {
         debug_assert!(at + len <= buf.bytes_init());
         let fd = self.fd;
-        let op = Op::submit(buf, |buf, slot| {
+        // A datagram can nearly always be sent at once.
+        let (op, _) = Op::submit_message(buf, true, |buf, slot| {
             let (addr, addr_len) = SockAddrBuf::from_std(target);
             let sc = slot.scratch();
             // SAFETY: the scratch cells belong to this op's slot, which nothing else uses until
@@ -287,7 +292,12 @@ impl UdpSocket {
             sqe
         });
         let (c, buf) = op.await;
-        (c.result().map(|n| n as usize), buf)
+        let sent = c.result().map(|n| n as usize);
+        if sent.is_ok() {
+            let size = segment.map_or(len, usize::from);
+            count_messages(len.div_ceil(size.max(1)).max(1));
+        }
+        (sent, buf)
     }
 
     /// Receive one datagram into the uninitialised tail of `buf`. Returns
@@ -346,36 +356,38 @@ impl UdpSocket {
 
     async fn recv_msg<B: IoBufMut>(&self, buf: B, merged: bool) -> BufResult<Segments, B> {
         let fd = self.fd;
-        let op = Op::submit(buf, |buf, slot| {
-            let init = buf.bytes_init();
-            let sc = slot.scratch();
-            // SAFETY: as in `send_part`; `init <= bytes_total`, so the iovec covers only the
-            // buffer's unused tail.
-            unsafe {
-                *sc.iov.get() = sys::iovec {
-                    iov_base: buf.stable_mut_ptr().add(init),
-                    iov_len: buf.bytes_total() - init,
-                };
-                let msg = &mut *sc.msg.get();
-                *msg = sys::msghdr::zeroed();
-                msg.msg_name = sc.addr.get() as *mut u8;
-                msg.msg_namelen = std::mem::size_of::<SockAddrBuf>() as u32;
-                msg.msg_iov = sc.iov.get();
-                msg.msg_iovlen = 1;
-                #[cfg(target_os = "linux")]
-                if merged {
-                    // Cleared, so that no old value is taken for a new one.
-                    *sc.control.get() = sys::UdpControl::zeroed();
-                    msg.msg_control = sc.control.get() as *mut u8;
-                    msg.msg_controllen = std::mem::size_of::<sys::UdpControl>();
+        let op = self.tries.receive(|tried| {
+            Op::submit_message(buf, tried, |buf, slot| {
+                let init = buf.bytes_init();
+                let sc = slot.scratch();
+                // SAFETY: as in `send_part`; `init <= bytes_total`, so the iovec covers only the
+                // buffer's unused tail.
+                unsafe {
+                    *sc.iov.get() = sys::iovec {
+                        iov_base: buf.stable_mut_ptr().add(init),
+                        iov_len: buf.bytes_total() - init,
+                    };
+                    let msg = &mut *sc.msg.get();
+                    *msg = sys::msghdr::zeroed();
+                    msg.msg_name = sc.addr.get() as *mut u8;
+                    msg.msg_namelen = std::mem::size_of::<SockAddrBuf>() as u32;
+                    msg.msg_iov = sc.iov.get();
+                    msg.msg_iovlen = 1;
+                    #[cfg(target_os = "linux")]
+                    if merged {
+                        // Cleared, so that no old value is taken for a new one.
+                        *sc.control.get() = sys::UdpControl::zeroed();
+                        msg.msg_control = sc.control.get() as *mut u8;
+                        msg.msg_controllen = std::mem::size_of::<sys::UdpControl>();
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = merged;
                 }
-                #[cfg(not(target_os = "linux"))]
-                let _ = merged;
-            }
-            let mut sqe = io_uring_sqe::new(IORING_OP_RECVMSG, fd);
-            sqe.addr = sc.msg.get() as u64;
-            sqe.len = 1;
-            sqe
+                let mut sqe = io_uring_sqe::new(IORING_OP_RECVMSG, fd);
+                sqe.addr = sc.msg.get() as u64;
+                sqe.len = 1;
+                sqe
+            })
         });
         let scratch = op.scratch_ptr();
         let (c, mut buf) = op.await;
@@ -404,6 +416,7 @@ impl UdpSocket {
                 match from {
                     Ok(from) => {
                         let segment = segment.max(1);
+                        count_messages(len.div_ceil(segment).max(1));
                         (Ok(Segments { len, segment, from }), buf)
                     }
                     Err(e) => (Err(e), buf),
@@ -416,7 +429,7 @@ impl UdpSocket {
     /// Send to the connected peer.
     pub async fn send<B: IoBuf>(&self, buf: B) -> BufResult<usize, B> {
         let fd = self.fd;
-        let op = Op::submit(buf, |buf, _| {
+        let (op, _) = Op::submit_message(buf, true, |buf, _| {
             let mut sqe = io_uring_sqe::new(IORING_OP_SEND, fd);
             sqe.addr = buf.stable_ptr() as u64;
             sqe.len = buf.bytes_init().min(u32::MAX as usize) as u32;
@@ -424,32 +437,16 @@ impl UdpSocket {
             sqe
         });
         let (c, buf) = op.await;
-        (c.result().map(|n| n as usize), buf)
+        let sent = c.result().map(|n| n as usize);
+        if sent.is_ok() {
+            count_messages(1);
+        }
+        (sent, buf)
     }
 
     /// Receive one datagram from the connected peer.
     pub async fn recv<B: IoBufMut>(&self, buf: B) -> BufResult<usize, B> {
-        let fd = self.fd;
-        let op = Op::submit(buf, |buf, _| {
-            let init = buf.bytes_init();
-            let mut sqe = io_uring_sqe::new(IORING_OP_RECV, fd);
-            // SAFETY: `init <= bytes_total`, so the pointer stays within (or one past) the
-            // buffer.
-            sqe.addr = unsafe { buf.stable_mut_ptr().add(init) } as u64;
-            sqe.len = (buf.bytes_total() - init).min(u32::MAX as usize) as u32;
-            sqe
-        });
-        let (c, mut buf) = op.await;
-        match c.result() {
-            Ok(n) => {
-                let init = buf.bytes_init();
-                // SAFETY: the kernel wrote `n` bytes right after the initialised part, and `n`
-                // is at most the room we offered.
-                unsafe { buf.set_init(init + n as usize) };
-                (Ok(n as usize), buf)
-            }
-            Err(e) => (Err(e), buf),
-        }
+        datagram::recv(self.fd, &self.tries, buf).await
     }
 
     /// The address the socket is bound to.

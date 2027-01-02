@@ -22,6 +22,11 @@
 //! corrupted echoes). Where the clients are close to 100% busy, they set the
 //! limit and not the server: such a row says how fast the load generator is.
 //! With `RATE` or `AWAKE` they never sleep, so there it says nothing.
+//!
+//! "Slowest tenth" is how many requests the tenth of the connections with the
+//! fewest got answered, as a share of what it would be if all got as many. A
+//! server that serves some connections over and over and lets others wait finds
+//! more in its caches and gets more done; this shows at whose expense.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -139,11 +144,14 @@ struct ClientStats {
     lat: Vec<Duration>,
     /// CPU time used while measuring.
     cpu: Duration,
+    /// Requests by connection.
+    by_conn: Vec<u64>,
 }
 
 struct Conn {
     s: TcpStream,
     got: usize,
+    requests: u64,
     sent_at: Instant,
     buf: [u8; REPLY_MAX],
     dead: bool,
@@ -207,6 +215,7 @@ fn client(
                 cs.push(Conn {
                     s,
                     got: 0,
+                    requests: 0,
                     sent_at: Instant::now(),
                     buf: [0; REPLY_MAX],
                     dead: false,
@@ -306,6 +315,7 @@ fn client(
                             }
                             if measuring.load(Ordering::Relaxed) {
                                 st.requests += 1;
+                                c.requests += 1;
                                 st.lat.push(c.sent_at.elapsed());
                             }
                             if rate.is_some() {
@@ -337,7 +347,17 @@ fn client(
         st.cpu = cpu_time() - from;
     }
     sys::close(ep);
+    st.by_conn = cs.iter().map(|c| c.requests).collect();
     st
+}
+
+/// What the tenth of the connections with the fewest requests got, as a share
+/// of an equal part.
+fn slowest_tenth(mut by_conn: Vec<u64>) -> f64 {
+    by_conn.sort_unstable();
+    let n = by_conn.len().div_ceil(10);
+    let mean = |c: &[u64]| c.iter().sum::<u64>() as f64 / c.len().max(1) as f64;
+    mean(&by_conn[..n]) / mean(&by_conn).max(1e-9)
 }
 
 pub(crate) struct LoadResult {
@@ -351,6 +371,8 @@ pub(crate) struct LoadResult {
     pub(crate) peak_rss_mb: f64,
     /// Share of their cores' time that the clients used, 0..1.
     pub(crate) clients_busy: f64,
+    /// See [`slowest_tenth`].
+    pub(crate) slowest_tenth: f64,
     pub(crate) errors: u64,
 }
 
@@ -399,12 +421,14 @@ pub(crate) fn run_one(
     done.store(true, Ordering::SeqCst);
     let (mut requests, mut errors, mut lat) = (0u64, 0u64, Vec::new());
     let mut clients_cpu = Duration::ZERO;
+    let mut by_conn = Vec::new();
     for h in handles {
         let st = h.join().unwrap();
         requests += st.requests;
         errors += st.errors;
         clients_cpu += st.cpu;
         lat.extend(st.lat);
+        by_conn.extend(st.by_conn);
     }
     server.stop();
     lat.sort_unstable();
@@ -422,6 +446,7 @@ pub(crate) fn run_one(
         rss_per_conn_kb: rss_loaded.saturating_sub(rss_idle) as f64 / conns as f64,
         peak_rss_mb: peak as f64 / 1024.0,
         clients_busy: clients_cpu.as_secs_f64() / elapsed.as_secs_f64() / threads as f64,
+        slowest_tenth: slowest_tenth(by_conn),
         errors,
     }
 }
@@ -443,8 +468,8 @@ pub fn bench_load(quick: bool) {
             "\n## Load: {conns} connections, {MSG}-byte echo, server process on {workers} core(s), load generator on {}\n",
             ncpu.saturating_sub(workers).max(1)
         );
-        println!("| runtime | requests/s | p50 | p99 | server CPU/request | server RSS/connection | server peak RSS | clients busy | errors |");
-        println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+        println!("| runtime | requests/s | p50 | p99 | server CPU/request | server RSS/connection | server peak RSS | clients busy | slowest tenth | errors |");
+        println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
         for rt in [
             "kinetio",
             "kinetio-ring",
@@ -458,7 +483,7 @@ pub fn bench_load(quick: bool) {
             }
             let r = run_one(rt, workers, conns, dur, Proto::Echo);
             println!(
-                "| {} | {:.0} | {:.0} µs | {:.0} µs | {:.2} µs | {:.1} KiB | {:.1} MiB | {:.0}% | {} |",
+                "| {} | {:.0} | {:.0} µs | {:.0} µs | {:.2} µs | {:.1} KiB | {:.1} MiB | {:.0}% | {:.0}% | {} |",
                 parse_rt(rt).name(),
                 r.rps,
                 r.p50.as_secs_f64() * 1e6,
@@ -467,6 +492,7 @@ pub fn bench_load(quick: bool) {
                 r.rss_per_conn_kb,
                 r.peak_rss_mb,
                 r.clients_busy * 100.0,
+                r.slowest_tenth * 100.0,
                 r.errors,
             );
         }

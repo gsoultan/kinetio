@@ -1,5 +1,6 @@
 //! Networking: TCP, UDP and Unix sockets over io_uring (or epoll).
 
+mod datagram;
 pub mod dns;
 #[cfg(target_os = "linux")]
 mod group;
@@ -27,6 +28,21 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 
 use crate::driver::close_fd;
+#[cfg(unix)]
+use crate::driver::Op;
+#[cfg(unix)]
+use crate::sys::uring::*;
+
+/// Wait until `fd` takes more to send, or has an error to report.
+#[cfg(unix)]
+async fn writable(fd: i32) -> io::Result<()> {
+    let op = Op::submit((), |_, _| {
+        let mut sqe = io_uring_sqe::new(IORING_OP_POLL_ADD, fd);
+        sqe.op_flags = POLLOUT;
+        sqe
+    });
+    op.await.0.result().map(|_| ())
+}
 
 /// An owned socket fd, closed through the ring when dropped. `-1` once the
 /// fd has been handed out with `into_raw_fd`.

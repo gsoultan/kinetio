@@ -1296,6 +1296,55 @@ pub unsafe fn raw_write(fd: i32, buf: *const u8, len: usize) -> isize {
     unsafe { raw6(nr::WRITE, fd as usize, buf as usize, len, 0, 0, 0) }
 }
 
+/// `send` to an address of `addr_len` bytes, or to the peer if `addr` is null.
+#[inline(always)]
+pub unsafe fn raw_sendto(
+    fd: i32,
+    buf: *const u8,
+    len: usize,
+    flags: u32,
+    addr: *const u8,
+    addr_len: u32,
+) -> isize {
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::SENDTO,
+            fd as usize,
+            buf as usize,
+            len,
+            flags as usize,
+            addr as usize,
+            addr_len as usize,
+        )
+    }
+}
+
+/// `recv` that also writes the sender to `addr`, unless that is null. `addr_len`
+/// says how much room there is and then how long the address is.
+#[inline(always)]
+pub unsafe fn raw_recvfrom(
+    fd: i32,
+    buf: *mut u8,
+    len: usize,
+    flags: u32,
+    addr: *mut u8,
+    addr_len: *mut u32,
+) -> isize {
+    // SAFETY: the caller upholds this function's safety contract.
+    unsafe {
+        raw6(
+            nr::RECVFROM,
+            fd as usize,
+            buf as usize,
+            len,
+            flags as usize,
+            addr as usize,
+            addr_len as usize,
+        )
+    }
+}
+
 #[inline(always)]
 pub unsafe fn raw_sendmsg(fd: i32, msg: *const msghdr, flags: u32) -> isize {
     // SAFETY: the caller upholds this function's safety contract.

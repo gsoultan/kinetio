@@ -55,6 +55,28 @@ const SPIN_LONG: Duration = Duration::from_micros(200);
 /// polls only the short ones.
 const SPIN_GAP_SHARE: u32 = 2;
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has read the clock for its core.
+    static CLOCK_READ: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The time. To read it takes about as long as to run a short task.
+#[inline]
+fn now() -> Instant {
+    #[cfg(test)]
+    CLOCK_READ.set(CLOCK_READ.get() + 1);
+    Instant::now()
+}
+
+/// Reading the clock costs about as much as running a task, so a busy core
+/// looks at its timers every 16 passes, as Tokio does every 61 polls.
+const TIMERS_EVERY: u32 = 16;
+
+/// The idle gap of a core that gets new work from the first call into the
+/// kernel: about how long the call takes.
+const LOOK: Duration = Duration::from_micros(1);
+
 /// Nanoseconds from the first call in this process to `t`.
 fn clock(t: Instant) -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -173,6 +195,8 @@ pub(crate) struct Core {
     wakes: Cell<u64>,
     /// Whether polling is worth it when the gaps alone do not tell.
     trial: Trial,
+    /// Whether the core polled when it last ran out of work.
+    polls: Cell<bool>,
     /// Failed calls into the kernel's I/O interface in a row.
     io_failures: Cell<u32>,
 }
@@ -243,7 +267,8 @@ pub(crate) struct Turn {
     moved: Cell<u32>,
     /// A task was stopped since the scheduler last looked.
     cut: Cell<bool>,
-    /// Messages that all tasks took from channels and sent so far.
+    /// Messages that all tasks took from channels and datagram sockets and sent
+    /// so far.
     messages: Cell<Moved>,
     /// Bytes that they read and wrote, as far as they count.
     bytes: Cell<Moved>,
@@ -261,11 +286,12 @@ impl Turn {
         self.moved.set(0);
     }
 
-    /// The task took a message from a channel, or sent one.
+    /// The task took `n` messages from a channel or a datagram socket, or sent
+    /// them.
     #[inline(always)]
-    fn message(&self) {
+    fn messages(&self, n: u64) {
         let mut all = self.messages.get();
-        all.amount = all.amount.wrapping_add(1);
+        all.amount = all.amount.wrapping_add(n);
         if self.moved.get() == 0 {
             self.moved.set(1);
             all.runs = all.runs.wrapping_add(1);
@@ -321,7 +347,7 @@ impl Spend {
     pub(crate) fn message(self) {
         if let Some(turn) = self.0 {
             turn.take();
-            turn.message();
+            turn.messages(1);
         }
     }
 
@@ -335,11 +361,11 @@ impl Spend {
     }
 }
 
-/// The running task took a message without a [`Spend`].
+/// The running task took or sent `n` messages without a [`Spend`].
 #[inline]
-pub(crate) fn count_message() {
+pub(crate) fn count_messages(n: usize) {
     if let Some(core) = current_core_ref() {
-        core.turn.message();
+        core.turn.messages(n as u64);
     }
 }
 
@@ -617,6 +643,7 @@ impl Core {
             wakes: Cell::new(0),
             tasks_run: Cell::new(0),
             trial: Trial::default(),
+            polls: Cell::new(false),
             io_failures: Cell::new(0),
         });
         CORES.with(|c| c.set(&*core));
@@ -680,11 +707,9 @@ impl Core {
                 self.drive(Driver::poll)
             };
             self.check_driver(r);
-            // Reading the clock costs about as much as running a task, so a
-            // busy core looks at its timers every 16 passes, as Tokio does
-            // every 61 polls. An idle core checks them on every wake-up.
-            if long || ticks % 16 == 0 {
-                self.fire_timers();
+            // An idle core checks its timers on every wake-up.
+            if long || ticks % TIMERS_EVERY == 0 {
+                self.fire_timers(None);
             }
         }
     }
@@ -806,14 +831,16 @@ impl Core {
         }
     }
 
+    /// Wake the tasks whose timers are due. `at` is the time, if the caller has
+    /// just read it.
     #[inline]
-    fn fire_timers(&self) {
+    fn fire_timers(&self, at: Option<Instant>) {
         let mut timers = self.timers.borrow_mut();
         if !timers.is_empty() {
             let before = self.queue.len() + usize::from(self.main_woken.get());
-            timers.fire(Instant::now());
-            let now = self.queue.len() + usize::from(self.main_woken.get());
-            self.count_wakes(now.saturating_sub(before));
+            timers.fire(at.unwrap_or_else(now));
+            let after = self.queue.len() + usize::from(self.main_woken.get());
+            self.count_wakes(after.saturating_sub(before));
         }
     }
 
@@ -826,34 +853,65 @@ impl Core {
     /// Sleep in the kernel until I/O completes, a timer is due, or another
     /// thread wakes us. Uses no CPU while asleep.
     fn park(&self) {
-        let due = self.timers.borrow_mut().next_deadline();
         let owes_wakes = || self.driver.borrow().pool().is_some_and(|p| p.owes_wakes());
-        let r = if self.has_work() || owes_wakes() {
-            self.drive(Driver::poll)
-        } else {
-            // The gap starts here: polling and then sleeping are one spell.
-            let t0 = (self.spin_max != 0).then(Instant::now);
-            if t0.is_some_and(|t0| self.spin(due, t0)) || !self.fall_asleep() {
-                Ok(())
-            } else {
-                if let Some(h) = &self.hooks.park {
-                    h();
-                }
-                // Not before polling, which takes some of this time.
-                let timeout = due.map(|d| d.saturating_duration_since(Instant::now()));
-                let r = self.drive(|d| d.park(timeout));
-                self.shared.remote.set_awake();
-                if let Some(t0) = t0 {
-                    self.note_idle(t0.elapsed());
-                }
-                if let Some(h) = &self.hooks.unpark {
-                    h();
-                }
-                r
-            }
-        };
+        if self.has_work() || owes_wakes() {
+            let r = self.drive(Driver::poll);
+            self.check_driver(r);
+            self.fire_timers(None);
+            return;
+        }
+        if self.polls.get() && !self.trial.running() && self.look() {
+            return;
+        }
+        let due = self.timers.borrow_mut().next_deadline();
+        // The gap starts here: polling and then sleeping are one spell.
+        let t0 = (self.spin_max != 0).then(now);
+        // The last time the clock was read.
+        let mut at = t0;
+        let mut work = false;
+        if let Some(t0) = t0 {
+            let (found, end) = self.spin(due, t0);
+            (work, at) = (found, Some(end));
+        }
+        if work || !self.fall_asleep() {
+            self.check_driver(Ok(()));
+            self.fire_timers(at);
+            return;
+        }
+        if let Some(h) = &self.hooks.park {
+            h();
+            at = None;
+        }
+        // Not before polling, which takes some of this time.
+        let timeout = due.map(|due| due.saturating_duration_since(at.unwrap_or_else(now)));
+        let r = self.drive(|d| d.park(timeout));
+        self.shared.remote.set_awake();
+        at = (t0.is_some() || due.is_some()).then(now);
+        if let (Some(t0), Some(at)) = (t0, at) {
+            self.note_idle(at - t0);
+        }
+        if let Some(h) = &self.hooks.unpark {
+            h();
+        }
         self.check_driver(r);
-        self.fire_timers();
+        self.fire_timers(at);
+    }
+
+    /// For a core that polls anyway when it has nothing to do: ask the kernel
+    /// first, and read the clock only if there is nothing. Often there is, such
+    /// as the result of a send that was just queued. Returns whether there was.
+    fn look(&self) -> bool {
+        let r = self.drive(Driver::poll_now);
+        let failed = r.is_err();
+        self.check_driver(r);
+        if !self.has_work() {
+            return failed;
+        }
+        self.note_idle(LOOK);
+        if self.ticks.get() % TIMERS_EVERY == 0 {
+            self.fire_timers(None);
+        }
+        true
     }
 
     /// Whether there is something to do besides I/O and timers.
@@ -950,7 +1008,8 @@ impl Core {
 
     /// Before sleeping, poll for work for up to `spin_max` or `spin_long`, if
     /// that is worth it. `t0` is when the core ran out of work, and `due` when
-    /// the next timer fires. Returns whether work arrived or a timer is due.
+    /// the next timer fires. Returns whether work arrived or a timer is due,
+    /// and the time.
     ///
     /// Waking a sleeping thread costs the waker a few microseconds (an
     /// inter-processor interrupt, and a VM exit on virtual machines), which
@@ -958,9 +1017,11 @@ impl Core {
     /// When gaps are longer than that this does nothing, so an idle or
     /// lightly loaded core still sleeps at once and burns no CPU. The same
     /// goes for a core that polls in vain (see [`polling`](Self::polling)).
-    fn spin(&self, due: Option<Instant>, t0: Instant) -> bool {
-        let limit = match self.polling(clock(t0)) {
-            Polling::No => return false,
+    fn spin(&self, due: Option<Instant>, t0: Instant) -> (bool, Instant) {
+        let polling = self.polling(clock(t0));
+        self.polls.set(polling != Polling::No);
+        let limit = match polling {
+            Polling::No => return (false, t0),
             Polling::Short => self.spin_max,
             Polling::Long => self.spin_long,
         };
@@ -973,23 +1034,24 @@ impl Core {
                 let r = self.drive(Driver::poll_now);
                 if let Err(e) = r {
                     self.driver_failed(&e);
-                    return false;
+                    return (false, now());
                 }
                 if self.has_work() {
-                    self.note_idle(t0.elapsed());
-                    return true;
+                    let now = now();
+                    self.note_idle(now - t0);
+                    return (true, now);
                 }
                 std::hint::spin_loop();
             }
-            let now = Instant::now();
+            let now = now();
             if due.is_some_and(|due| due <= now) {
                 self.note_idle(now - t0);
-                return true;
+                return (true, now);
             }
             if now >= end {
                 // Nothing came. The sleep that follows adds the rest of the
                 // gap to the estimate.
-                return false;
+                return (false, now);
             }
         }
     }
@@ -2096,7 +2158,7 @@ mod tests {
             rt.core.idle_gap_ns.set(30_000);
             // No work comes.
             let t0 = Instant::now();
-            assert!(!rt.core.spin(None, t0));
+            assert!(!rt.core.spin(None, t0).0);
             assert!(t0.elapsed() >= Duration::from_nanos(limit));
         }
         let rt = own().build().unwrap();
@@ -2117,6 +2179,83 @@ mod tests {
         rt.core.idle_gap_ns.set(0);
         rt.block_on(crate::time::sleep(Duration::from_millis(3)));
         assert_eq!(parks.load(Relaxed), 0);
+    }
+
+    /// What a task waits for is often there as soon as the kernel is asked. Other
+    /// systems than Linux take their time to hand it over.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "needs sockets")]
+    #[test]
+    fn a_core_that_is_never_idle_seldom_reads_the_clock() {
+        for kind in [DriverKind::Auto, DriverKind::Epoll] {
+            let rt = Builder::new().driver(kind).build().unwrap();
+            rt.core.trial.settle(Polling::Short);
+            rt.core.idle_gap_ns.set(0);
+            rt.block_on(async {
+                // Something that needs the clock, now and then.
+                let timer = spawn(crate::time::sleep(Duration::from_secs(3600)));
+                let l = crate::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let a = crate::net::TcpStream::connect(l.local_addr().unwrap());
+                let (a, b) = (a.await.unwrap(), l.accept().await.unwrap().0);
+                let (mut msg, mut buf) = (vec![1; 8], Vec::with_capacity(8));
+                let before = CLOCK_READ.get();
+                for _ in 0..1000 {
+                    msg = a.write_all(msg).await.1;
+                    buf.clear();
+                    buf = b.read(buf).await.1;
+                    assert_eq!(buf, msg);
+                }
+                let read = CLOCK_READ.get() - before;
+                assert!(read <= 500, "{read} times, {kind:?}");
+                timer.abort();
+            });
+        }
+    }
+
+    /// Nor does a datagram that is already there have to wait for the next pass.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "needs sockets")]
+    #[test]
+    fn datagrams_that_are_there_take_no_pass_of_the_scheduler() {
+        use crate::net::{UdpSocket, UnixDatagram};
+        let ticks = || current_core_ref().unwrap().ticks.get();
+        // No task may go on for ever, and the kernel may be late at times.
+        let few = |before: u32, what: &str| {
+            let ticks = ticks() - before;
+            assert!((4000 / TURN..1000).contains(&ticks), "{what}: {ticks}");
+        };
+        for kind in [DriverKind::Auto, DriverKind::Epoll] {
+            let rt = Builder::new().driver(kind).build().unwrap();
+            rt.block_on(async {
+                let bind = || UdpSocket::bind("127.0.0.1:0").unwrap();
+                let (a, b) = (bind(), bind());
+                let (to_a, to_b) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+                let mut buf = vec![1; 8];
+                let before = ticks();
+                for _ in 0..1000 {
+                    for (from, to, addr) in [(&a, &b, to_b), (&b, &a, to_a)] {
+                        buf = from.send_to(buf, addr).await.1;
+                        buf.clear();
+                        let (got, back) = to.recv_from(buf).await;
+                        assert_eq!(got.unwrap(), (8, from.local_addr().unwrap()));
+                        buf = back;
+                    }
+                }
+                few(before, "UDP");
+
+                let (a, b) = UnixDatagram::pair().unwrap();
+                let before = ticks();
+                for _ in 0..1000 {
+                    for (from, to) in [(&a, &b), (&b, &a)] {
+                        buf = from.send(buf).await.1;
+                        buf.clear();
+                        buf = to.recv(buf).await.1;
+                        assert_eq!(buf, [1; 8]);
+                    }
+                }
+                few(before, "Unix");
+            });
+        }
     }
 
     /// What came to the core that runs the caller, and in how many runs.
@@ -2219,6 +2358,59 @@ mod tests {
             let [messages, _] = came().since(before).moved;
             assert_eq!([messages.amount, messages.runs], [9, 5]);
         });
+    }
+
+    #[cfg_attr(miri, ignore = "needs sockets")]
+    #[test]
+    fn a_core_counts_datagrams_as_messages() {
+        use crate::net::UdpSocket;
+        let kinds = [
+            DriverKind::Auto,
+            #[cfg(target_os = "linux")]
+            DriverKind::Epoll,
+        ];
+        for kind in kinds {
+            let rt = Builder::new().driver(kind).build().unwrap();
+            rt.block_on(async {
+                let before = came();
+                let moved = || came().since(before).moved.map(|m| m.amount);
+                let bind = || UdpSocket::bind("127.0.0.1:0").unwrap();
+                let (a, b) = (bind(), bind());
+                let to = b.local_addr().unwrap();
+                let room = || Vec::with_capacity(8);
+                a.send_to(vec![1; 8], to).await.0.unwrap();
+                // Cut into five.
+                a.send_segments(vec![1; 9], 2, to).await.0.unwrap();
+                assert_eq!(moved(), [6, 0], "sent, {kind:?}");
+                b.recv_from(room()).await.0.unwrap();
+                b.recv_segments(room()).await.0.unwrap();
+                assert_eq!(moved(), [8, 0], "received, {kind:?}");
+                let (a, b) = (bind(), bind());
+                a.connect(b.local_addr().unwrap()).unwrap();
+                b.connect(a.local_addr().unwrap()).unwrap();
+                a.send(vec![1; 8]).await.0.unwrap();
+                b.recv(room()).await.0.unwrap();
+                assert_eq!(moved(), [10, 0], "connected, {kind:?}");
+
+                #[cfg(unix)]
+                {
+                    use crate::net::UnixDatagram;
+                    let (a, b) = UnixDatagram::pair().unwrap();
+                    a.send(vec![1; 8]).await.0.unwrap();
+                    b.recv(room()).await.0.unwrap();
+                    assert_eq!(moved(), [12, 0], "Unix, {kind:?}");
+                    let name = format!("kinetio-{}-{kind:?}", std::process::id());
+                    let path = std::env::temp_dir().join(name);
+                    let b = UnixDatagram::bind(&path).unwrap();
+                    let a = UnixDatagram::unbound().unwrap();
+                    let sent = a.send_to(vec![1; 8], &path).await.0;
+                    std::fs::remove_file(&path).unwrap();
+                    sent.unwrap();
+                    b.recv_from(room()).await.0.unwrap();
+                    assert_eq!(moved(), [14, 0], "Unix with a path, {kind:?}");
+                }
+            });
+        }
     }
 
     /// What tasks of the same core wake comes from within.

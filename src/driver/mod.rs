@@ -492,6 +492,45 @@ impl Driver {
         }
     }
 
+    /// Like [`push`](Self::push), for a message on a datagram socket, but try it
+    /// with a system call first. If nothing has to wait, that takes less time than
+    /// the way through the ring. Returns whether the ring was not needed.
+    ///
+    /// A send with `MSG_DONTWAIT` never waits, but fails with `EAGAIN`.
+    ///
+    /// # Safety
+    /// The request must be valid, as for the kernel.
+    pub(crate) unsafe fn push_tried(&mut self, sqe: &io_uring_sqe) -> bool {
+        #[cfg(unix)]
+        {
+            let send = matches!(sqe.opcode, IORING_OP_SEND | IORING_OP_SENDMSG);
+            let once = send && sqe.op_flags & sys::MSG_DONTWAIT != 0;
+            let uring = match &self.backend {
+                // What is queued takes a system call anyway, and a send can go with it.
+                Backend::Uring(ring) if send && ring.pending() > 0 => {
+                    self.push(sqe);
+                    return false;
+                }
+                Backend::Uring(_) => true,
+                _ => false,
+            };
+            if uring || once {
+                // SAFETY: the caller promises that the request is valid.
+                let res = unsafe { epoll::message_now(sqe) };
+                if res != -sys::EAGAIN || once {
+                    self.completions += 1;
+                    self.finish(sqe.user_data, res);
+                    return true;
+                }
+                self.push(sqe);
+                return false;
+            }
+        }
+        // The others try everything first.
+        self.push(sqe);
+        true
+    }
+
     /// The submission queue is full: hand it to the kernel, collect
     /// completions, and queue `sqe` in the room that frees up.
     ///
@@ -546,22 +585,25 @@ impl Driver {
                     sys::close(sqe.fd);
                 }
             }
-            ud => {
-                let cqe = io_uring_cqe {
-                    user_data: ud,
-                    res: -errno,
-                    flags: 0,
-                };
-                deliver(
-                    &mut self.chunks,
-                    &mut self.free,
-                    &mut self.in_flight,
-                    self.pool.as_deref(),
-                    &mut self.trash,
-                    &cqe,
-                );
-            }
+            ud => self.finish(ud, -errno),
         }
+    }
+
+    /// Finish the operation in a slot with the result `res`, without the ring.
+    fn finish(&mut self, user_data: u64, res: i32) {
+        let cqe = io_uring_cqe {
+            user_data,
+            res,
+            flags: 0,
+        };
+        deliver(
+            &mut self.chunks,
+            &mut self.free,
+            &mut self.in_flight,
+            self.pool.as_deref(),
+            &mut self.trash,
+            &cqe,
+        );
     }
 
     /// Remember that the kernel interface returned an error.
@@ -1138,23 +1180,51 @@ impl<T: 'static> Op<T> {
     /// Outside a runtime the operation is not started: awaiting it yields
     /// an error ("not inside a kinetio runtime") and hands `data` back.
     pub(crate) fn submit(data: T, build: impl FnOnce(&mut T, &mut Slot) -> io_uring_sqe) -> Op<T> {
+        Self::start(data, build, Driver::push).0
+    }
+
+    /// The same for a message on a datagram socket. If `tried`, a system call
+    /// tries it first (see [`Driver::push_tried`]). Returns whether that did it.
+    pub(crate) fn submit_message(
+        data: T,
+        tried: bool,
+        build: impl FnOnce(&mut T, &mut Slot) -> io_uring_sqe,
+    ) -> (Op<T>, bool) {
+        if tried {
+            // SAFETY: `build` makes requests that are valid for the kernel: what
+            // they point to belongs to `data` and the slot.
+            Self::start(data, build, |d, sqe| unsafe { d.push_tried(sqe) })
+        } else {
+            let (op, _) = Self::start(data, build, Driver::push);
+            (op, false)
+        }
+    }
+
+    #[inline(always)]
+    fn start<R: Default>(
+        data: T,
+        build: impl FnOnce(&mut T, &mut Slot) -> io_uring_sqe,
+        push: impl FnOnce(&mut Driver, &io_uring_sqe) -> R,
+    ) -> (Op<T>, R) {
         let mut data = Some(data);
+        let mut pushed = R::default();
         let started = runtime::start_on_driver(|d| {
             let idx = d.alloc_slot();
             if let Some(data) = data.as_mut() {
                 let mut sqe = build(data, d.slot(idx));
                 sqe.user_data = idx as u64;
-                d.push(&sqe);
+                pushed = push(d, &sqe);
             }
             idx
         });
         let (home, idx) = started.unwrap_or((Home::NONE, NOT_STARTED));
-        Op {
+        let op = Op {
             idx,
             home,
             data,
             _not_send: PhantomData,
-        }
+        };
+        (op, pushed)
     }
 
     /// The slot's scratch memory. Slots never move. It stays valid until a later submission

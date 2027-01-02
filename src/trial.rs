@@ -78,8 +78,8 @@ const PRICE: f64 = 0.2;
 pub(crate) struct Work {
     /// How often I/O, a timer or another thread made a task run.
     pub(crate) wakes: u64,
-    /// Messages that tasks took from other threads or sent to them, and bytes
-    /// that they read or wrote.
+    /// Messages that tasks took from other threads or sent to them, datagrams
+    /// included, and bytes that they read from streams or wrote.
     pub(crate) moved: [Moved; 2],
 }
 
