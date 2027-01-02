@@ -1162,7 +1162,8 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::future::{poll_fn, Future};
     use std::io;
-    use std::os::fd::{AsRawFd, IntoRawFd};
+    use std::mem::ManuallyDrop;
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
     use std::pin::{pin, Pin};
     use std::rc::Rc;
     use std::task::Poll;
@@ -1323,9 +1324,22 @@ mod tests {
         assert!(first);
     }
 
-    /// Let the driver see what has happened in the meantime.
-    async fn events_arrive() {
-        crate::time::sleep(Duration::from_millis(20)).await;
+    /// Wait until there is something to read from `s`, and the driver has seen
+    /// it. That can take a while: TCP holds a small message back as long as the
+    /// one before is not acknowledged, and the other side may wait with that.
+    async fn arrives(s: &impl AsRawFd) {
+        // SAFETY: the descriptor is open, and `ManuallyDrop` keeps it so.
+        let s = unsafe { std::net::TcpStream::from_raw_fd(s.as_raw_fd()) };
+        let s = ManuallyDrop::new(s);
+        for _ in 0..5000 {
+            let there = s.peek(&mut [0]).is_ok();
+            // While this sleeps, the driver looks for events.
+            crate::time::sleep(Duration::from_millis(1)).await;
+            if there {
+                return;
+            }
+        }
+        panic!("nothing arrives");
     }
 
     /// With many sockets ready at once, data is fetched right before the
@@ -1359,7 +1373,7 @@ mod tests {
                         seen.borrow_mut().push(sys::RECEIVES.with(Cell::get));
                     }));
                 }
-                events_arrive().await;
+                crate::yield_now().await;
                 let before = sys::RECEIVES.with(Cell::get);
                 for a in &peers {
                     a.write_all(b"hello".to_vec()).await.0.unwrap();
@@ -1386,7 +1400,7 @@ mod tests {
                     let mut read = pin!(b.read(Vec::with_capacity(100)));
                     starts_to_wait(&mut read).await;
                     a.write_all(b"hello".to_vec()).await.0.unwrap();
-                    events_arrive().await;
+                    arrives(&b).await;
                 }
                 let read = timeout(Duration::from_secs(5), b.read(Vec::with_capacity(100)));
                 let (n, data) = read.await.expect("the data is gone");
@@ -1410,7 +1424,7 @@ mod tests {
                     let mut read = pin!(b.recv_from(Vec::with_capacity(100)));
                     starts_to_wait(&mut read).await;
                     a.send_to(b"hello".to_vec(), to).await.0.unwrap();
-                    events_arrive().await;
+                    arrives(&b).await;
                 }
                 let read = timeout(Duration::from_secs(5), b.recv_from(Vec::with_capacity(100)));
                 let (n, data) = read.await.expect("the datagram is gone");
@@ -1431,7 +1445,7 @@ mod tests {
             starts_to_wait(&mut first).await;
             for _ in 0..3 {
                 a.write_all(b"hello".to_vec()).await.0.unwrap();
-                events_arrive().await;
+                arrives(&b).await;
                 let other = timeout(Duration::from_secs(5), b.read(Vec::with_capacity(100)));
                 let (n, data) = other.await.expect("the first has it already");
                 n.unwrap();
@@ -1460,7 +1474,7 @@ mod tests {
                     spawn(async move { b.read(Vec::with_capacity(5)).await })
                 })
                 .collect();
-            events_arrive().await;
+            crate::yield_now().await;
             a.write_all(vec![7; 50]).await.0.unwrap();
             for t in tasks {
                 let end = timeout(Duration::from_secs(5), t).await;
@@ -1487,7 +1501,7 @@ mod tests {
             });
             starts_to_wait(&mut read).await;
             a.write_all(b"hello".to_vec()).await.0.unwrap();
-            events_arrive().await;
+            arrives(&fd).await;
             crate::driver::close_fd(fd);
             let (c, d) = pair().await;
             for (from, to) in [(&c, &d), (&d, &c)] {
