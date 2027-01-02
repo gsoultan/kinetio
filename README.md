@@ -116,6 +116,14 @@ On 2 of the 4 cores, hyper on kinetio's `RingStream` serves 494k requests/s at
 less CPU per request
 ([multi-core numbers](docs/BENCHMARKS.md#http-with-hyper-on-several-cores)).
 
+In a plain TCP echo with clients that never sleep, kinetio answers 4 to 8% more
+requests than Tokio with 8 and 100 connections on one core, 8 to 17% more on two,
+and 2.4 times as many with a single connection. Tokio answers more on one core
+with more connections than it can serve (4% with 1,000), but lets some of them
+wait long for it. At low rates it needs 5 to 10% less CPU per request
+([all numbers](docs/BENCHMARKS.md#servers-that-get-load-in-turn), also against
+Monoio, compio, glommio and smol).
+
 The TCP load generator shares the same 4 vCPUs, so those rows are bounded by
 the clients and loopback TCP; see the notes in the benchmark file. That file
 also has the epoll backend's numbers and a multi-core echo comparison

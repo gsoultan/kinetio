@@ -520,6 +520,15 @@ fn wants_write(sqe: &io_uring_sqe) -> bool {
     }
 }
 
+/// Whether an operation takes data from the fd.
+#[inline]
+fn reads(sqe: &io_uring_sqe) -> bool {
+    matches!(
+        sqe.opcode,
+        IORING_OP_RECV | IORING_OP_RECVMSG | IORING_OP_READ | IORING_OP_READ_FIXED
+    )
+}
+
 /// Send what an `IORING_OP_SENDMSG` describes, without waiting. With a single
 /// buffer and no control data that is a `sendto`, which spares the kernel two
 /// structures to fetch and check.
@@ -1041,6 +1050,47 @@ impl Driver {
         }
     }
 
+    /// The fd of a waiting slot has become readable. If the slot is a read,
+    /// and the only one there, wake its task and let that try it, in
+    /// [`epoll_take_up`](Self::epoll_take_up). False if the driver has to.
+    ///
+    /// With many sockets ready at once, a task then finds its data in the
+    /// cache, and the kernel gets its memory back little by little, not all
+    /// at once (for which Linux interrupts the core that sent it). And a read
+    /// that is dropped before the task gets there has not taken anything.
+    fn epoll_leave_to_task(&mut self, idx: u32) -> bool {
+        let slot = self.slot(idx);
+        // The next one in line must not depend on when that task runs.
+        if slot.next_waiter != NONE || !reads(&slot.sqe) {
+            return false;
+        }
+        if slot.due {
+            return true;
+        }
+        let (SlotState::Pending { waker } | SlotState::Multi { waker, .. }) = &mut slot.state
+        else {
+            return false;
+        };
+        let Some(waker) = waker.take() else {
+            return false;
+        };
+        slot.due = true;
+        crate::task::wake(waker);
+        true
+    }
+
+    /// The task of a read that was left to it is here: try it now. The slot
+    /// has kept its place in the fd's list, so nothing that happened to the
+    /// fd in between has passed it by.
+    pub(super) fn epoll_take_up(&mut self, idx: u32) {
+        let slot = self.slot(idx);
+        slot.due = false;
+        if slot.state.in_flight() {
+            let fd = slot.sqe.fd;
+            self.epoll_retry(fd, false);
+        }
+    }
+
     /// Wait for readiness (up to `timeout`; `None` blocks) and run whatever
     /// became possible.
     pub(super) fn epoll_wait(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
@@ -1081,7 +1131,10 @@ impl Driver {
                 if read {
                     e.read = Readiness::News;
                     e.unread = unread;
-                    self.epoll_retry(fd, false);
+                    let first = e.read_head;
+                    if first != NONE && !self.epoll_leave_to_task(first) {
+                        self.epoll_retry(fd, false);
+                    }
                 }
                 if write {
                     self.ep_set(fd, true, Readiness::News);
@@ -1102,13 +1155,18 @@ mod tests {
     use super::{closing, Epoll, Kind};
     use crate::driver::Op;
     use crate::io::{PollStream, RingStream};
-    use crate::net::{TcpListener, TcpStream};
+    use crate::net::{TcpListener, TcpStream, UdpSocket};
     use crate::sys::{self, uring::*};
     use crate::time::timeout;
     use crate::{spawn, Builder, DriverKind};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::future::{poll_fn, Future};
     use std::io;
-    use std::os::fd::AsRawFd;
+    use std::mem::ManuallyDrop;
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+    use std::pin::{pin, Pin};
+    use std::rc::Rc;
+    use std::task::Poll;
     use std::time::Duration;
 
     #[cfg(target_os = "linux")]
@@ -1258,5 +1316,200 @@ mod tests {
             // One here and one there, and a few until both have settled.
             assert!(calls < 2 * MESSAGES + 10, "{by}: {calls} calls");
         }
+    }
+
+    /// Poll `f` once, which must not be done yet.
+    async fn starts_to_wait<F: Future + Unpin>(f: &mut F) {
+        let first = poll_fn(|cx| Poll::Ready(Pin::new(&mut *f).poll(cx).is_pending())).await;
+        assert!(first);
+    }
+
+    /// Wait until there is something to read from `s`, and the driver has seen
+    /// it. That can take a while: TCP holds a small message back as long as the
+    /// one before is not acknowledged, and the other side may wait with that.
+    async fn arrives(s: &impl AsRawFd) {
+        // SAFETY: the descriptor is open, and `ManuallyDrop` keeps it so.
+        let s = unsafe { std::net::TcpStream::from_raw_fd(s.as_raw_fd()) };
+        let s = ManuallyDrop::new(s);
+        for _ in 0..5000 {
+            let there = s.peek(&mut [0]).is_ok();
+            // While this sleeps, the driver looks for events.
+            crate::time::sleep(Duration::from_millis(1)).await;
+            if there {
+                return;
+            }
+        }
+        panic!("nothing arrives");
+    }
+
+    /// With many sockets ready at once, data is fetched right before the
+    /// task that waits for it runs, not for all of them in advance. It is
+    /// still in the cache then, and the kernel gets its memory back sooner.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not say what a socket is")]
+    fn a_read_happens_when_its_task_runs() {
+        for by in ["TcpStream", "RecvStream"] {
+            let rt = Builder::new()
+                .driver(HERE)
+                .buffer_ring(4, 4096)
+                .build()
+                .unwrap();
+            let seen = rt.block_on(async move {
+                let seen = Rc::new(RefCell::new(Vec::new()));
+                let (mut peers, mut tasks) = (Vec::new(), Vec::new());
+                for _ in 0..3 {
+                    let (a, b) = pair().await;
+                    peers.push(a);
+                    let seen = seen.clone();
+                    tasks.push(spawn(async move {
+                        let n = match by {
+                            "TcpStream" => b.read(Vec::with_capacity(100)).await.0.unwrap(),
+                            _ => {
+                                let mut data = b.recv_stream().unwrap();
+                                data.next().await.unwrap().unwrap().len()
+                            }
+                        };
+                        assert_eq!(n, 5);
+                        seen.borrow_mut().push(sys::RECEIVES.with(Cell::get));
+                    }));
+                }
+                crate::yield_now().await;
+                let before = sys::RECEIVES.with(Cell::get);
+                for a in &peers {
+                    a.write_all(b"hello".to_vec()).await.0.unwrap();
+                }
+                for t in tasks {
+                    t.await.unwrap();
+                }
+                let seen = seen.borrow();
+                seen.iter().map(|n| n - before).collect::<Vec<_>>()
+            });
+            assert_eq!(seen, [1, 2, 3], "{by}");
+        }
+    }
+
+    /// A read that is dropped has not taken anything, whatever has come
+    /// since it began to wait.
+    #[test]
+    fn a_read_that_is_given_up_takes_nothing() {
+        let rt = Builder::new().driver(HERE).build().unwrap();
+        rt.block_on(async {
+            let (a, b) = pair().await;
+            for _ in 0..3 {
+                {
+                    let mut read = pin!(b.read(Vec::with_capacity(100)));
+                    starts_to_wait(&mut read).await;
+                    a.write_all(b"hello".to_vec()).await.0.unwrap();
+                    arrives(&b).await;
+                }
+                let read = timeout(Duration::from_secs(5), b.read(Vec::with_capacity(100)));
+                let (n, data) = read.await.expect("the data is gone");
+                n.unwrap();
+                assert_eq!(data, b"hello");
+            }
+        });
+    }
+
+    /// The same for datagrams.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no datagram sockets")]
+    fn a_receive_that_is_given_up_takes_no_datagram() {
+        let rt = Builder::new().driver(HERE).build().unwrap();
+        rt.block_on(async {
+            let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let to = b.local_addr().unwrap();
+            for _ in 0..3 {
+                {
+                    let mut read = pin!(b.recv_from(Vec::with_capacity(100)));
+                    starts_to_wait(&mut read).await;
+                    a.send_to(b"hello".to_vec(), to).await.0.unwrap();
+                    arrives(&b).await;
+                }
+                let read = timeout(Duration::from_secs(5), b.recv_from(Vec::with_capacity(100)));
+                let (n, data) = read.await.expect("the datagram is gone");
+                n.unwrap();
+                assert_eq!(data, b"hello");
+            }
+        });
+    }
+
+    /// Between the event and the turn of the task that waits for it, another
+    /// one may take the data. Then the first waits for more.
+    #[test]
+    fn a_read_that_finds_nothing_waits_again() {
+        let rt = Builder::new().driver(HERE).build().unwrap();
+        rt.block_on(async {
+            let (a, b) = pair().await;
+            let mut first = pin!(b.read(Vec::with_capacity(100)));
+            starts_to_wait(&mut first).await;
+            for _ in 0..3 {
+                a.write_all(b"hello".to_vec()).await.0.unwrap();
+                arrives(&b).await;
+                let other = timeout(Duration::from_secs(5), b.read(Vec::with_capacity(100)));
+                let (n, data) = other.await.expect("the first has it already");
+                n.unwrap();
+                assert_eq!(data, b"hello");
+                starts_to_wait(&mut first).await;
+            }
+            a.write_all(b"again".to_vec()).await.0.unwrap();
+            let (n, data) = timeout(Duration::from_secs(5), first)
+                .await
+                .expect("the first never ends");
+            n.unwrap();
+            assert_eq!(data, b"again");
+        });
+    }
+
+    /// Many tasks that read from one socket all get their part.
+    #[test]
+    fn all_who_read_from_one_socket_get_something() {
+        let rt = Builder::new().driver(HERE).build().unwrap();
+        rt.block_on(async {
+            let (a, b) = pair().await;
+            let b = Rc::new(b);
+            let tasks: Vec<_> = (0..10)
+                .map(|_| {
+                    let b = b.clone();
+                    spawn(async move { b.read(Vec::with_capacity(5)).await })
+                })
+                .collect();
+            crate::yield_now().await;
+            a.write_all(vec![7; 50]).await.0.unwrap();
+            for t in tasks {
+                let end = timeout(Duration::from_secs(5), t).await;
+                let (n, data) = end.expect("a reader never ends").unwrap();
+                n.unwrap();
+                assert_eq!(data, [7; 5]);
+            }
+        });
+    }
+
+    /// A socket that is closed while a read has yet to be tried takes the
+    /// read along. Most likely its number belongs to another one by then.
+    #[test]
+    fn a_read_does_not_move_to_the_next_socket() {
+        let rt = Builder::new().driver(HERE).build().unwrap();
+        rt.block_on(async {
+            let (a, b) = pair().await;
+            let fd = b.into_raw_fd();
+            let mut read = Op::submit(Vec::with_capacity(100), |buf: &mut Vec<u8>, _| {
+                let mut sqe = io_uring_sqe::new(IORING_OP_RECV, fd);
+                sqe.addr = buf.as_mut_ptr() as u64;
+                sqe.len = 100;
+                sqe
+            });
+            starts_to_wait(&mut read).await;
+            a.write_all(b"hello".to_vec()).await.0.unwrap();
+            arrives(&fd).await;
+            crate::driver::close_fd(fd);
+            let (c, d) = pair().await;
+            for (from, to) in [(&c, &d), (&d, &c)] {
+                from.write_all(b"other".to_vec()).await.0.unwrap();
+                assert!(ready(to, POLLIN).await);
+            }
+            let (c, _) = read.await;
+            assert_eq!(c.res, -sys::EBADF);
+        });
     }
 }

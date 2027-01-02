@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use kinetio::sys::{self, epoll_event};
 
-use super::{multi_server, reuseport_listener, Mrt, MSG};
+use super::{multi_server, others, reuseport_listener, Mrt, MSG};
 
 fn parse_rt(name: &str) -> Mrt {
     match name {
@@ -58,30 +58,54 @@ pub fn serve(rt: &str, workers: usize) {
     if let Some(kind) = rt.strip_prefix("hyper-") {
         return super::http::serve(kind, workers);
     }
-    let rt = parse_rt(rt);
+    let other = others::name(rt).map(|_| rt.to_string());
     let first = reuseport_listener("127.0.0.1:0".parse().unwrap());
     let addr = first.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let ready = Arc::new(std::sync::Barrier::new(workers + 1));
     let (s2, r2) = (stop.clone(), ready.clone());
-    let server = std::thread::spawn(move || multi_server(rt, workers, addr, first, r2, s2));
+    let server = match other {
+        Some(rt) => {
+            others::serve(&rt, workers, addr, first, r2);
+            None
+        }
+        None => {
+            let rt = parse_rt(rt);
+            Some(std::thread::spawn(move || {
+                multi_server(rt, workers, addr, first, r2, s2)
+            }))
+        }
+    };
     ready.wait();
     println!("{addr}");
     std::io::stdout().flush().unwrap();
     let mut sink = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut sink);
     stop.store(true, Ordering::SeqCst);
-    server.join().unwrap();
+    // The others run until the process ends.
+    if let Some(server) = server {
+        server.join().unwrap();
+    }
 }
 
-struct Proc {
+pub(crate) struct Proc {
     child: Child,
-    addr: SocketAddr,
+    pub(crate) addr: SocketAddr,
 }
 
 impl Proc {
-    fn start(rt: &str, workers: usize) -> Proc {
-        let mut child = Command::new(std::env::current_exe().unwrap())
+    /// Start the server `spec`: the name of a runtime, then any number of
+    /// `,VARIABLE=value` for its environment, then `@/path/to/kinetio-bench` if
+    /// another build than this one is to serve.
+    pub(crate) fn start(spec: &str, workers: usize) -> Proc {
+        let (spec, exe) = match spec.split_once('@') {
+            Some((spec, exe)) => (spec, exe.into()),
+            None => (spec, std::env::current_exe().unwrap()),
+        };
+        let mut parts = spec.split(',');
+        let rt = parts.next().unwrap();
+        let mut child = Command::new(exe)
+            .envs(parts.filter_map(|p| p.split_once('=')))
             .args(["serve", rt, &workers.to_string()])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -118,7 +142,17 @@ impl Proc {
         (t(11), t(12))
     }
 
-    fn stop(mut self) {
+    /// CPU time of the whole server process so far, to the nanosecond.
+    pub(crate) fn cpu_time(&self) -> Duration {
+        let threads = std::fs::read_dir(format!("/proc/{}/task", self.child.id())).unwrap();
+        let used = threads.filter_map(|t| {
+            let s = std::fs::read_to_string(t.ok()?.path().join("schedstat")).ok()?;
+            s.split_whitespace().next()?.parse::<u64>().ok()
+        });
+        Duration::from_nanos(used.sum())
+    }
+
+    pub(crate) fn stop(mut self) {
         drop(self.child.stdin.take());
         let _ = self.child.wait();
     }
@@ -159,14 +193,27 @@ struct Conn {
 
 /// When a client thread's next request is due: at random, `gap` apart on
 /// average.
-struct Schedule {
+pub(crate) struct Schedule {
     due: Instant,
     gap: f64,
     seed: u64,
 }
 
 impl Schedule {
-    fn next(&mut self) -> Instant {
+    pub(crate) fn new(gap: f64, seed: u64) -> Schedule {
+        Schedule {
+            due: Instant::now(),
+            gap,
+            // Seeds that differ little must not start alike.
+            seed: (seed | 1 << 63).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        }
+    }
+
+    pub(crate) fn is_due(&self) -> bool {
+        self.due <= Instant::now()
+    }
+
+    pub(crate) fn next(&mut self) -> Instant {
         let due = self.due;
         self.seed ^= self.seed << 13;
         self.seed ^= self.seed >> 7;
@@ -256,11 +303,7 @@ fn client(
         }
     };
     let mut free = VecDeque::new();
-    let mut schedule = rate.map(|r| Schedule {
-        due: Instant::now(),
-        gap: 1.0 / r,
-        seed: 0x9e37_79b9_7f4a_7c15 ^ (ep as u64) << 32 ^ conns as u64,
-    });
+    let mut schedule = rate.map(|r| Schedule::new(1.0 / r, (ep as u64) << 32 ^ conns as u64));
     for (i, c) in cs.iter_mut().enumerate() {
         match schedule {
             Some(_) => free.push_back(i),
@@ -282,7 +325,7 @@ fn client(
             }
         }
         if let Some(schedule) = &mut schedule {
-            while schedule.due <= Instant::now() {
+            while schedule.is_due() {
                 let Some(i) = free.pop_front() else {
                     break;
                 };
@@ -477,14 +520,17 @@ pub fn bench_load(quick: bool) {
             "kinetio-epoll-pool",
             "tokio",
             "monoio",
-        ] {
+        ]
+        .into_iter()
+        .chain(others::ALL)
+        {
             if only.as_deref().is_some_and(|o| o != rt) {
                 continue;
             }
             let r = run_one(rt, workers, conns, dur, Proto::Echo);
             println!(
                 "| {} | {:.0} | {:.0} µs | {:.0} µs | {:.2} µs | {:.1} KiB | {:.1} MiB | {:.0}% | {:.0}% | {} |",
-                parse_rt(rt).name(),
+                others::name(rt).unwrap_or_else(|| parse_rt(rt).name()),
                 r.rps,
                 r.p50.as_secs_f64() * 1e6,
                 r.p99.as_secs_f64() * 1e6,

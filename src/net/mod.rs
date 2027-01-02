@@ -9,6 +9,7 @@ mod send_file;
 mod share;
 mod stream;
 mod tcp;
+mod tries;
 mod udp;
 #[cfg(unix)]
 mod unix;

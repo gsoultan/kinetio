@@ -21,6 +21,9 @@
 //!   own process, with a runtime-neutral epoll load generator. Adds server
 //!   memory per connection and an error count (see `load.rs`).
 //!
+//! * `turns RUNTIME..`: servers that get load in turn, in slices of a few
+//!   milliseconds, to tell apart what differs by a few percent (see `turns.rs`).
+//!
 //! * `tcpmulti`: one TCP port on several cores, connections spread by hash
 //!   or steered by CPU with `TcpGroup` (see `tcpmulti.rs`).
 //!
@@ -45,7 +48,9 @@ mod grpc;
 mod http;
 mod iofeat;
 mod load;
+mod others;
 mod tcpmulti;
+mod turns;
 mod udpmulti;
 mod udpseg;
 mod uneven;
@@ -1261,6 +1266,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("serve") {
         load::serve(&args[1], args[2].parse().unwrap());
+        return;
+    }
+    if args.first().map(String::as_str) == Some("turns") {
+        turns::bench_turns(&args[1..]);
         return;
     }
     let quick = args.iter().any(|a| a == "--quick");
